@@ -2,6 +2,8 @@
 
 **Deep Unified Neural Network Optimizer — turn a single NVIDIA RTX 5090 (32 GB), RTX PRO 6000 Blackwell (96 GB), Google Colab G4, or Apple Silicon Mac (Metal 4) into a fast, crash-free local coding powerhouse at full 262K context — with `0 B` inference SSD writes by default.**
 
+> **Core Thesis — Intelligence Through Inference:** DUNNO Engine unlocks higher real-world intelligence strictly through **inference-time engineering** — decoding, KV-preserving long-horizon memory, speculative execution, and serving optimization — **regardless of the underlying weights** (zero fine-tuning, zero LoRA, zero benchmaxing).
+
 **DUNNO Engine** (**Release [`1.0.0`](./VERSION)** — see [`VERSIONING.md`](./VERSIONING.md)) is an open-source inference engine and deployment stack built around our verified winning default **DUNNO Minimal (`max`, `210K`)** (CUDA SM120 engine patches `0054`–`0082` excluding omitted `0064` + Apple Silicon Metal 4 engine + **`proxy/dunno_proxy.py`** `PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, uniform `T=1.0`, `REASONING_EFFORT=max`, and `--prompt-cache-disk` OFF) for **single-weight `Inkling-2-Mini-Derisked`** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 + Suffix-Lookup hybrid speculative decoding) plus multi-model Apple Silicon Metal support (`Qwen4-35B-A3B-NVFP4` & `Cyber-Frost-35B-NVFP4`).
 
 > **Credits & Inspiration — Standing on the Shoulders of Open-Source Giants:**
