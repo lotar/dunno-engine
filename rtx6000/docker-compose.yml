@@ -30,9 +30,17 @@ services:
       DUNNO_MEMORY_RESERVE_GIB: "${DUNNO_MEMORY_RESERVE_GIB:-4}"
       CUDA_CACHE_PATH: "/cache/nv"
       # --- Memory & All-VRAM Shared Paged KV (96 GB VRAM) ---
+      # Verified 39/51 exact numerics defaults: e4m3 KV, exact BF16 attention weights, exact expert activations.
+      # Opt-in higher-precision KV: RING_KV_BF16=1 (40 sliding rings BF16, patch 0083) or FULL_KV_BF16=1 (8 global caches BF16).
+      # Opt-in lossy speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — never silent defaults.
       DUNNO_INKLING2_SHARED_KV: "1"
       DUNNO_INKLING2_KV_HOST_GIB: "${KV_HOST_GIB:-0}"
-      DUNNO_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-1}"
+      DUNNO_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-0}"
+      DUNNO_INKLING2_RING_KV_BF16: "${RING_KV_BF16:-0}"
+      DUNNO_INKLING2_ATTN_FP8: "${DUNNO_INKLING2_ATTN_FP8:-0}"
+      DUNNO_INKLING2_ATTN_FP8_TC: "${DUNNO_INKLING2_ATTN_FP8_TC:-0}"
+      DUNNO_INKLING2_PREFILL_TC: "${DUNNO_INKLING2_PREFILL_TC:-0}"
+      DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX: "${DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX:-0}"
       DUNNO_REASONING_FIELD: "${DUNNO_REASONING_FIELD:-both}"
       DUNNO_INKLING2_THINK_WARN_MAX: "${THINK_WARN_MAX:-32768}"
       # --- SM120 Calibrated Speculative Cost Curve (RTX PRO 6000 Measured Exact) ---

@@ -2,7 +2,8 @@
 # Bare-metal DUNNO 1.0.0 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
 # for Google Colab G4 (RTX PRO 6000 Blackwell, sm_120).
 # Defaults: DUNNO Minimal (max, 210K) — Blackfrost-AI/Inkling-2-Mini-Derisked, 8 concurrent streams x 256k context,
-# --reasoning-effort max, uniform T=1.0, fp8 KV + BF16 full-attn KV, DFlash2 + Suffix spec,
+# --reasoning-effort max, uniform T=1.0, verified 39/51 exact numerics (fp8 KV, exact BF16 attention weights & exact expert activations;
+# FULL_KV_BF16/RING_KV_BF16/ATTN_FP8/ATTN_FP8_TC/PREFILL_TC all default OFF), DFlash2 + Suffix spec,
 # START_PROXY=1, PROXY_MINIMAL_MODE=1, CONTEXT_COMPACT_TOKEN_LIMIT=210000, 0 B disk cache writes.
 #
 # Prerequisites:
@@ -295,15 +296,20 @@ start_server() {
     export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
   fi
 
-  # Verified DUNNO RTX PRO 6000 (sm_120) tuning — DUNNO Minimal max (0069 ANSWER_TEMP unset, 0 B disk cache writes)
+  # Verified DUNNO RTX PRO 6000 (sm_120) tuning — exact 39/51 numerics defaults
+  # (e4m3 KV, exact BF16 attention weights, exact expert activations; 0069 ANSWER_TEMP unset, 0 B disk cache writes).
+  # Opt-in higher-precision KV: DUNNO_INKLING2_RING_KV_BF16=1 (patch 0083) or DUNNO_INKLING2_FULL_KV_BF16=1.
+  # Opt-in lossy speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — never silent defaults.
   export CUDA_CACHE_PATH="$CACHE_DIR/nv"
   export DUNNO_MEMORY_RESERVE_GIB="${DUNNO_MEMORY_RESERVE_GIB:-4}"
   export DUNNO_INKLING2_SHARED_KV="${DUNNO_INKLING2_SHARED_KV:-1}"
   export DUNNO_INKLING2_KV_HOST_GIB="${DUNNO_INKLING2_KV_HOST_GIB:-0}"
-  export DUNNO_INKLING2_FULL_KV_BF16="${DUNNO_INKLING2_FULL_KV_BF16:-1}"
-  export DUNNO_INKLING2_ATTN_FP8="${DUNNO_INKLING2_ATTN_FP8:-1}"
-  export DUNNO_INKLING2_ATTN_FP8_TC="${DUNNO_INKLING2_ATTN_FP8_TC:-1}"
-  export DUNNO_INKLING2_PREFILL_TC="${DUNNO_INKLING2_PREFILL_TC:-1}"
+  export DUNNO_INKLING2_FULL_KV_BF16="${DUNNO_INKLING2_FULL_KV_BF16:-0}"
+  export DUNNO_INKLING2_RING_KV_BF16="${DUNNO_INKLING2_RING_KV_BF16:-0}"
+  export DUNNO_INKLING2_ATTN_FP8="${DUNNO_INKLING2_ATTN_FP8:-0}"
+  export DUNNO_INKLING2_ATTN_FP8_TC="${DUNNO_INKLING2_ATTN_FP8_TC:-0}"
+  export DUNNO_INKLING2_PREFILL_TC="${DUNNO_INKLING2_PREFILL_TC:-0}"
+  export DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX="${DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX:-0}"
   export DUNNO_INKLING2_SLIDING_V2="${DUNNO_INKLING2_SLIDING_V2:-1}"
   export DUNNO_INKLING2_CONV_V2="${DUNNO_INKLING2_CONV_V2:-1}"
   export DUNNO_INKLING2_QKV_V2="${DUNNO_INKLING2_QKV_V2:-1}"

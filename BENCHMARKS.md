@@ -112,6 +112,8 @@ All `HARD-51` results below use stock `mini-swe-agent 2.4.6` with **authoritativ
 | **DUNNO Direct (`auto`, ZERO proxy)** | **1× RTX 5090 (26) + 1× RTX PRO 6000 (25)** | **`Inkling-2-Mini-Derisked`** | **`auto`** | **`35 / 51 (68.63%)`** | **`1.008` calls/req** (`4,943` passthrough, `0` arbiters/compactions), **`51/51` shared=fresh parity**, **`0` infra exceptions**; **`854.3s` med trial wall**. 5090 half: **`20/26 (76.92%)`** (`272.3 tok/s` med decode, `209 ms` TTFT, `98.37%` KV hit, `0` `GraphNotPermitted`); 6000 half: **`15/25 (60.00%)`**. **`+1`** vs upstream Stock TF `v3.5`, within `1` task of Sonnet 5.5 `xhigh` with ZERO proxy overhead, **`+8`** vs Haiku 5.5 (`27/51`). |
 
 > **\*Solvable denominator footnote (`39/49 = 79.59%`):** Excludes 2 upstream-unsolvable tasks (`teleport-7744f72c` and `flipt-c188284f`) whose stock `no-network` containers lack cached Go modules required to build/test.
+>
+> **Numerics Provenance Disclosure (`39/51` Exact Alignment):** The `39/51` `HARD-51` record ran with `--kv-cache fp8` and **exact lossless attention weights & exact expert activations** (`DUNNO_INKLING2_ATTN_FP8=0`, `DUNNO_INKLING2_ATTN_FP8_TC=0`, `DUNNO_INKLING2_PREFILL_TC=0`, `DUNNO_INKLING2_FULL_KV_BF16=0`, `DUNNO_INKLING2_RING_KV_BF16=0` — all 48 visits e4m3 KV). Shipped `rtx5090/`, `rtx6000/`, and `colab/dunno_colab_g4.sh` defaults match these exact verified numerics. Lossy speed flags (`ATTN_FP8`, `ATTN_FP8_TC`, `PREFILL_TC`) are strictly opt-in and can be audited against all-BF16 reference `R` using [`benchmarks/verify_numerics_kl.py`](benchmarks/verify_numerics_kl.py).
 
 ---
 

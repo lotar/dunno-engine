@@ -49,6 +49,9 @@ Key capabilities in the ordered stack:
 
 ```bash
 # --- Memory & Shared Paged KV (32 GB VRAM + Host RAM Spill) ---
+# Exact verified 39/51 numerics defaults: e4m3 KV, exact BF16 attention weights, exact expert activations.
+# Opt-in higher-precision KV: RING_KV_BF16=1 (+86 MB/slot for 40 sliding rings, patch 0083) or FULL_KV_BF16=1 (+4.16 GB/slot).
+# Lossy opt-in speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — see Section 6B before opting in.
 DUNNO_MEMORY_RESERVE_GIB=0.5
 DUNNO_INKLING2_EMBED_HOST=1
 DUNNO_INKLING2_KV_HOST_GIB=38
@@ -58,10 +61,12 @@ DUNNO_INKLING2_SHARED_KV=1
 DUNNO_INKLING2_SLOT_PAGES=0
 DUNNO_INKLING2_HOST_ASYNC_DMA=1
 DUNNO_INKLING2_HOST_HOT_SLOT=1
-DUNNO_INKLING2_FULL_KV_BF16=1
-DUNNO_INKLING2_ATTN_FP8=1
-DUNNO_INKLING2_ATTN_FP8_TC=1
-DUNNO_INKLING2_PREFILL_TC=1
+DUNNO_INKLING2_FULL_KV_BF16=0
+DUNNO_INKLING2_RING_KV_BF16=0
+DUNNO_INKLING2_ATTN_FP8=0
+DUNNO_INKLING2_ATTN_FP8_TC=0
+DUNNO_INKLING2_PREFILL_TC=0
+DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0
 DUNNO_REASONING_FIELD=both
 DUNNO_INKLING2_THINK_WARN_MAX=32768
 
@@ -146,10 +151,18 @@ python3 proxy/dunno_proxy.py \
 
 ```bash
 # --- Memory & Full-VRAM Shared Paged KV (96 GB VRAM) ---
+# Exact verified 39/51 numerics defaults: e4m3 KV, exact BF16 attention weights, exact expert activations.
+# Opt-in higher-precision KV: RING_KV_BF16=1 (40 sliding rings BF16, patch 0083) or FULL_KV_BF16=1 (8 global caches BF16).
+# Lossy opt-in speed flags (ATTN_FP8, ATTN_FP8_TC, PREFILL_TC) default to 0 — see Section 6B before opting in.
 DUNNO_MEMORY_RESERVE_GIB=4
 DUNNO_INKLING2_SHARED_KV=1
 DUNNO_INKLING2_KV_HOST_GIB=0
-DUNNO_INKLING2_FULL_KV_BF16=1
+DUNNO_INKLING2_FULL_KV_BF16=0
+DUNNO_INKLING2_RING_KV_BF16=0
+DUNNO_INKLING2_ATTN_FP8=0
+DUNNO_INKLING2_ATTN_FP8_TC=0
+DUNNO_INKLING2_PREFILL_TC=0
+DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0
 DUNNO_REASONING_FIELD=both
 DUNNO_INKLING2_THINK_WARN_MAX=32768
 
@@ -266,3 +279,18 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 | `DUNNO_INKLING2_ANSWER_TEMP` | **UNSET** | `0069` two-phase greedy answer temp is OFF by default in DUNNO Minimal (`max`) so thinking and answer share uniform `T=1.0`. |
 | `DUNNO_INKLING2_KV_DISK_DIR` / `--prompt-cache-disk` | **UNSET / OFF** | Keeps inference SSD writes at `0 B` by default (opt-in only if cold-restart NVMe persistence is explicitly needed). |
 | `DUNNO_INKLING2_OP_PROFILE` / `*_TRACE` / `*_CHECK` | **UNSET** | Diagnostic / parity-check hooks only; keep unset in production. |
+
+---
+
+## 6B. Numerics Provenance & Opt-In Precision / Lossy Speed Profiles
+
+All shipped CUDA defaults (`rtx5090/`, `rtx6000/`, `colab/dunno_colab_g4.sh`) are strictly aligned to the **exact verified `39/51` SWE-bench Pro V2 numerics** (`--kv-cache fp8`, `DUNNO_INKLING2_FULL_KV_BF16=0`, `DUNNO_INKLING2_RING_KV_BF16=0`, `DUNNO_INKLING2_ATTN_FP8=0`, `DUNNO_INKLING2_ATTN_FP8_TC=0`, `DUNNO_INKLING2_PREFILL_TC=0`), which preserve **exact BF16 attention weights** and **exact expert activations** with e4m3 KV across all 48 visits.
+
+| Profile | Key Flags | KV Precision | Attention Weights | Expert Activations | Cost / Gate |
+|---|---|---|---|---|---|
+| **Verified `39/51` Exact Default (`A`)** | `FULL_KV_BF16=0`, `RING_KV_BF16=0`, `ATTN_FP8=0`, `ATTN_FP8_TC=0`, `PREFILL_TC=0` | e4m3 on all 48 visits | **Exact BF16** | **Exact BF16** | Shipped default across 5090, 6000 & Colab G4 |
+| **Opt-in BF16 Sliding Rings (`0083`)** | `DUNNO_INKLING2_RING_KV_BF16=1` | 40 sliding rings **BF16**, 8 global e4m3 | **Exact BF16** | **Exact BF16** | **`+86 MB`/slot** (`PROMPT_RING=1`); removes 40/48 KV quant sites at ~2% of `FULL_KV_BF16` cost |
+| **Opt-in BF16 Global KV (`B`)** | `DUNNO_INKLING2_FULL_KV_BF16=1` (optional `+ RING_KV_BF16=1`) | 8 global **BF16** (+ optional 40 rings BF16) | **Exact BF16** | **Exact BF16** | `+4.16 GB`/slot at 262K (`FULL_KV_BF16=1`) |
+| **Opt-in Lossy Speed Profile (`C`)** | `DUNNO_INKLING2_ATTN_FP8=1`, `DUNNO_INKLING2_ATTN_FP8_TC=1`, `DUNNO_INKLING2_PREFILL_TC=1` | e4m3 / BF16 | **Lossy** per-tensor FP8 copies (BF16 originals freed) | **Lossy** W4A4 prefill (`amax/6` default; set `DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1` with `0083` for checkpoint-declared `fouroversix_mae`) | **NEVER a silent default** — gate against `R` / `A` with `benchmarks/verify_numerics_kl.py` first |
+
+> **Lossy Opt-In Policy:** Engine source explicitly labels `ATTN_FP8` `"lossy, opt-in"` (`mini_model.zig`), and `PREFILL_TC=1` quantizes prompt expert activations to W4A4 (naive `amax/6` unless `DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1` is enabled with patch `0083`). Never enable these silently in default profiles; verify with `python3 benchmarks/verify_numerics_kl.py` (pass criterion vs all-BF16 reference `R`: median first-token KL `< 1e-3` nats and `≥ 10/12` 16-token greedy prefix match).
