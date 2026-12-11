@@ -296,8 +296,8 @@ class TestEndpointsAndAuth(unittest.TestCase):
             self.assertEqual(h1["brand"], "DUNNO")
             self.assertEqual(h1["full_name"], "Deep Unified Neural Network Optimizer")
             self.assertEqual(h1["based_on"], "tensorfold")
-            self.assertEqual(h1["release"], "1.0.0")
-            self.assertEqual(h1["version"], "dunno-proxy/1.0.0")
+            self.assertEqual(h1["release"], "1.0.1")
+            self.assertEqual(h1["version"], "dunno-proxy/1.0.1")
             self.assertEqual(h1["profile"], "5090")
             self.assertTrue(h1["engine_has_0079"])
             self.assertFalse(h1["dual_checkpoint_enabled"])
@@ -305,7 +305,7 @@ class TestEndpointsAndAuth(unittest.TestCase):
 
             st2, h2 = p6000.get_json("/health")
             self.assertEqual(st2, 200)
-            self.assertEqual(h2["version"], "dunno-proxy/1.0.0")
+            self.assertEqual(h2["version"], "dunno-proxy/1.0.1")
             self.assertEqual(h2["profile"], "6000")
             self.assertFalse(h2["engine_has_0079"])
             self.assertTrue(h2["dual_checkpoint_enabled"])
@@ -1373,7 +1373,7 @@ class TestV62Upgrades(unittest.TestCase):
             self.assertEqual(st, 200)
             # ZERO arbiter call (strictly 3 upstream calls!)
             self.assertEqual(len(b1.requests), 3)
-            self.assertEqual(resp["dunno_meta"]["version"], "1.0.0")
+            self.assertEqual(resp["dunno_meta"]["version"], "1.0.1")
             self.assertEqual(resp["dunno_meta"]["vote"], "weighted:1/3")
             args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
             self.assertEqual(args["command"], "git diff src/core.py")
@@ -1817,7 +1817,7 @@ class TestV63ZeroBenchmaxUpgrades(unittest.TestCase):
         try:
             st, h = proxy.get_json("/health")
             self.assertEqual(st, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.0")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
             self.assertTrue(h["presubmit_spec_critique"])
             self.assertAlmostEqual(h["thinking_min_p"], 0.03)
             self.assertEqual(h["adaptive_floors"]["explore"], 2048)
@@ -3548,7 +3548,7 @@ class TestV64SyncedForensicBugFixes(unittest.TestCase):
         try:
             st_h, h = p_i.get_json("/health")
             self.assertEqual(st_h, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.0")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
             self.assertEqual(h["nontool_longctx_min_budget"], 4096)
             self.assertTrue(h["capabilities"]["supports_adaptive_min_budget"])
 
@@ -4023,7 +4023,7 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
         try:
             st_h, h = proxy.get_json("/health")
             self.assertEqual(st_h, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.0")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
             self.assertFalse(h["presubmit_spec_critique"])
             self.assertFalse(h["presubmit_audit_enable"])
             self.assertEqual(h["bg_detach_penalty"], 0.0)
@@ -4770,7 +4770,7 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             dp.build_arg_parser().parse_args(["--minimal-mode", "--consensus-mode"])
 
     def test_128_v100_release_health_probe_auth_unlatched_rebuild_and_first_nonempty_user(self):
-        # 1. /health exposes single-source SemVer "release": "1.0.0" + optional "git_sha"
+        # 1. /health exposes single-source SemVer "release": "1.0.1" + optional "git_sha"
         b1 = MockBackend(handler=lambda body, i: make_completion(content="ok"))
         p1 = RunningProxy(dp.DunnoProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
         try:
@@ -4780,8 +4780,8 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             self.assertEqual(h["brand"], "DUNNO")
             self.assertEqual(h["full_name"], "Deep Unified Neural Network Optimizer")
             self.assertEqual(h["based_on"], "tensorfold")
-            self.assertEqual(h["release"], "1.0.0")
-            self.assertEqual(h["version"], "dunno-proxy/1.0.0")
+            self.assertEqual(h["release"], "1.0.1")
+            self.assertEqual(h["version"], "dunno-proxy/1.0.1")
             self.assertIn("git_sha", h)
         finally:
             p1.close()

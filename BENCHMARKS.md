@@ -1,6 +1,6 @@
-# DUNNO Engine `1.0.0` — Verified Benchmarks
+# DUNNO Engine `1.0.1` — Verified Benchmarks
 
-Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **DUNNO Engine `1.0.0`** (CUDA SM120 patches `0054`–`0082`, excluding omitted `0064`; Apple Silicon Metal 4 engine; and **`proxy/dunno_proxy.py`** in default **DUNNO Minimal `max`, `210K`** mode), alongside historical development and upstream baselines.
+Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **DUNNO Engine `1.0.1`** (CUDA SM120 patches `0054`–`0085`, excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0003`; and **`proxy/dunno_proxy.py`** in default **DUNNO Minimal `max`, `210K`** mode), alongside historical `1.0.0`, development, and upstream baselines.
 
 Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, **reasoning effort**, and **harness disclosure** (e.g., `command_timeout=300s` vs. stock `60s`). All evaluations below are complete and verified.
 
@@ -21,6 +21,22 @@ All active SM120 kernel optimizations (`SLIDING_V2=1`, `CONV_V2=1`, `QKV_V2=1`, 
 | **Live `auto ↔ max` KV Prefix Invariance (`0079`)** | 1× RTX PRO 6000 (96 GB) | `Inkling-2-Mini-Derisked` | — | **`99.97%`** live cache hit (4 turns) | `32 ms` TTFT; `396.2` (`n=2`) / `469.7` (`n=4`) warm tok/s |
 | **CUDA Graph Stability (`0075`, `WIDE_GRAPH_CAP=48`)** | RTX 5090 + RTX PRO 6000 | `Inkling-2-Mini-Derisked` | `6` crashes (pre-`0075`) | **`0` `GraphNotPermitted`** | Verified across >10,000 live completions & `n=5` fanouts |
 | **Engine Zig Unit Test Suite (`0080`)** | Zig host build | — | — | **`2,875 / 2,875` PASS** | `0` failures, `0` skipped regressions |
+
+---
+
+## 1B. Release `1.0.1` Verified Upgrades (7 Independent Winners)
+
+Every `v1.0.1` improvement below passed independent machine-measured throughput/quality verification and `temperature=0.0` bit-exact parity gating (preserving `0 B` default inference SSD writes and zero benchmaxing):
+
+| Winner | Component | Target | Machine-Measured Result | Parity / Safety Proof |
+|---|---|---|---|---|
+| **`#1` Qwen4 Metal MTP KV-Resume** | Metal `0003` | Apple Silicon Metal 4 (`Qwen4-35B-A3B`) | **`+19.0%`** decode (**`25.03 → 29.79 tok/s`**), **`61.0%`** MTP accept rate | **`17/17`** bit-exact SHA-256 |
+| **`#2` Metal GPU Verify Draws + Keyed-Gumbel DFlash2** | Metal `0003` | Apple Silicon Metal 4 (`Inkling-2-Mini`) | **`+18.8%`** overall `T=1.0` (**`40.0 → 47.5 tok/s`**, cold **`50.9 tok/s`**, peak **`+25.1%`**), **`+11.7 pts`** accept | **`8/8`** bit-exact SHA-256 |
+| **`#3` Proxy Compaction Min-Yield + 1-Line `prompt_cache_policy.zig` Fix** | `dunno_proxy.py` + `0085`/`0003` | CUDA + Metal (`DUNNO Minimal 210K`) | `tutanota` post-`t=310` rebuilds **`28 → 3`**, peak **`241.7K → 210.0K`**, **`-48.4%`** (**`9.8M` tok**) of all HARD-51 KV misses eliminated | `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, monotone `wm1 >= wm2 >= wm3`, `test_129` PASS |
+| **`#4` Exact `39/51` Numerics Defaults + CUDA `0083`** | `rtx5090/`, `rtx6000/`, `colab/`, `0083` | CUDA SM120 | Defaults aligned to exact `39/51` (`ATTN_FP8=0`, `ATTN_FP8_TC=0`, `PREFILL_TC=0`, `FULL_KV_BF16=0`); opt-in `RING_KV_BF16=1` (**`+86.34 MB`/slot**), `fouroversix_mae` (**`-5.24%`** Gaussian MAE) | [`benchmarks/verify_numerics_kl.py`](benchmarks/verify_numerics_kl.py) `self-test` PASS |
+| **`#6` Zero-RoPE Delete-Only KV Splice** | `0085`/`0003` | CUDA + Metal | **Median `89.45×` faster compaction TTFT** (max **`170.5×`**), **`5.2×` lower KL (`0.19×`)** than fresh re-prefill | **`100%`** 0-hole bit-exact |
+| **`#7` Answer-Phase Loop Guard + `think_arm` Panic Fix + `min_p` BV Guard + Opt-In `DUNNO_PGMD=1`** | `0084`/`0003` + `dunno_proxy.py` | CUDA + Metal + Proxy | Opt-in `DUNNO_PGMD=1`: **`+1`** pass & **`5.3×`** fewer minority draws; proxy `MIN_P_BV_GUARD=1` enforces `BV_SAFE_TOP_K=64` + loud warning | **`3/3`** bit-exact at default `DUNNO_PGMD=0`; BV guard unit tests PASS |
+| **`#8` Metal `c >= 2` Batch Concurrency** | Metal `0003` | Apple Silicon Metal 4 | Inkling-2 `c=4` **`82.2/132.1 tok/s`**; Qwen4 `c=2` **`+41–62%`** (**`49.8–52.5 tok/s`**) | **`0`** SHA-256 mismatches |
 
 ---
 
@@ -103,7 +119,7 @@ All `HARD-51` results below use stock `mini-swe-agent 2.4.6` with **authoritativ
 
 | Stack | Hardware | Weights | Effort | Fresh-Sandbox Score | Live Decode / Telemetry & Harness Disclosure |
 |---|---|---|---|---:|---|
-| **DUNNO Minimal (`max`, `210K`)** *(DUNNO Engine `1.0.0` Default)* | **1× RTX PRO 6000 (96 GB) / SM120** | **`Inkling-2-Mini-Derisked`** | **`max`** | **`39 / 51 (76.47%)`** | **`39 / 49 (79.59%)`** solvable\*; **`14 / 15 (93.3%)`** Stratified-15; **`51 / 51` shared=fresh parity**; **`0` infra fails**; **`96.14%` KV hit**. *Disclosure:* Run with `command_timeout=300s` (Disclosed Track-2 default; pass `COMMAND_TIMEOUT=60` for strict Track-1 stock parity) + `210K` watermark-quantized stale-reasoning compaction (`msgs[0]` & `msgs[first_user_idx]` preserved) vs. Sonnet 5.5 stock `60s` (`36/51`). |
+| **DUNNO Minimal (`max`, `210K`)** *(DUNNO Engine `1.0.1` Default)* | **1× RTX PRO 6000 (96 GB) / SM120** | **`Inkling-2-Mini-Derisked`** | **`max`** | **`39 / 51 (76.47%)`** | **`39 / 49 (79.59%)`** solvable\*; **`14 / 15 (93.3%)`** Stratified-15; **`51 / 51` shared=fresh parity**; **`0` infra fails**; **`96.14%` KV hit**. *Disclosure:* Run with `command_timeout=300s` (Disclosed Track-2 default; pass `COMMAND_TIMEOUT=60` for strict Track-1 stock parity) + `210K` watermark-quantized stale-reasoning compaction (`msgs[0]` & `msgs[first_user_idx]` preserved) vs. Sonnet 5.5 stock `60s` (`36/51`). |
 | Historical Shared-KV (`0057` + clamp) | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `max` | **`37 / 51 (72.55%)`** | `194 tok/s` med decode, `0.250s` med TTFT, `98.81%` KV hit (`step_limit=120`) |
 | Historical SM120 Pre-0079 (`0078`) | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `max` | **`36 / 51 (70.59%)`** | **`263.5 tok/s`** med decode (`+35.8%`; Batch 2 `272.7 tok/s`), **`0.192s`** med TTFT, `97.6%` token-weighted KV hit, `0` `GraphNotPermitted`, `0` errors |
 | DUNNO Consensus (`0079`, `auto`) | 1× RTX 5090 + RTX PRO 6000 | `Inkling-2-Mini-Derisked` | `auto` | **`36 / 51 (70.59%)`** | Ties Sonnet 5.5 `xhigh`; `0` arbiters |
@@ -127,23 +143,23 @@ Evaluated natively on **Apple M5 Max (128 GiB unified RAM)** via `mac-metal/serv
 | **`Qwen4-35B-A3B-NVFP4` (Base)** | `--mtp-drafts 1` (native MTP) | `xhigh` | **`71 / 72 (98.61%)`** (`48/48` + `23/24`) | `23 / 24 (95.8%)` | `2/6` (`33/38 = 86.8%` total; `2/5 = 29/32 = 90.6%` agentic-5) | RadixArk ModelOpt 0.48.0 official quant (`WEIGHTS_GIB=30`, actual `25–27 GiB`), `0 B` SSD writes |
 | **`Cyber-Frost-35B-NVFP4`** | **`--drafter` (DFlash2)** | `xhigh` | **`68 / 72 (94.44%)`** (`45/48` + `23/24`) | `23 / 24 (95.8%)` | `2/6` (`29/38 = 76.3%` total; `2/5 = 29/32 = 90.6%` agentic-5) | Derisked Qwen4-35B-A3B (`WEIGHTS_GIB=30`, actual `25–27 GiB`), `0 B` SSD writes |
 
-> **Release `1.0.0` Metal verification status:** The `0081`-parity Metal binary passed live M5 Max smoke verification (`60.7 tok/s` `max` completion, `99.28%` Turn-2 post-wrap KV hit / `99.51%` Turn-1 prefix retention, `0.256s` warm TTFT, `0 B` SSD writes); full 3-way Metal re-run is pending on the final `1.0.0` rebrand commit.
+> **Release `1.0.1` Metal 4 speed & concurrency upgrades (`0003`):** Qwen4 MTP KV-resume **`+19.0%`** (`25.03 → 29.79 tok/s`, `61.0%` accept, `17/17` SHA), Inkling-2 GPU Verify Draws + Keyed-Gumbel DFlash2 **`+18.8%`** overall `T=1.0` (`40.0 → 47.5 tok/s`, cold `50.9 tok/s`, peak `+25.1%`, `+11.7 pts` accept, `8/8` SHA), Zero-RoPE KV splice **median `89.45×` faster compaction TTFT** (`max 170.5×`, `0.19×` KL, `100%` 0-hole bit-exact), and `c >= 2` batch concurrency (Inkling-2 `c=4` **`82.2/132.1 tok/s`**, Qwen4 `c=2` **`+41–62%`** / `49.8–52.5 tok/s`, `0` SHA mismatches). Historical `1.0.0` smoke baseline: `60.7 tok/s` `max`, `99.28%` post-wrap KV hit, `0 B` SSD writes.
 
 ---
 
 ## 5. Exact Reproduction Commands
 
-### 5.1 Build the `DUNNO Engine 1.0.0` Container Image
+### 5.1 Build the `DUNNO Engine 1.0.1` Container Image
 
 ```bash
 # Verify patch checksums first
 (cd patches && sha256sum -c SHA256SUMS.txt)
 
-# Native SM120 build on RTX 5090 / RTX PRO 6000 host -> dunno-engine:1.0.0
+# Native SM120 build on RTX 5090 / RTX PRO 6000 host -> dunno-engine:1.0.1
 ./scripts/build_cuda.sh
 
 # Or portable x86_64_v3 build + tarball export (with automated 0-zmm & GLIBC<=2.34 gates)
-./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.0.tar.gz
+./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.1.tar.gz
 ```
 
 ### 5.2 Launch Single-Weight `Inkling-2-Mini-Derisked` Stack
@@ -167,6 +183,7 @@ python3 -B -I proxy/test_dunno_proxy.py
 python3 -B -I mac-metal/test_preflight_mac_mem.py
 python3 -B -I swebench/test_run_swebench.py
 python3 -B swebench/test_verify_regrade.py
+python3 -B benchmarks/verify_numerics_kl.py self-test
 ```
 
 ### 5.4 Run Mia [`local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) (`Suite 12` / `CORE6`)
@@ -220,3 +237,4 @@ Every candidate optimization was gated on real Blackwell (`sm_120`) wall-clock t
 | `DUNNO_INKLING2_DRAFT_CONFIDENCE` | Engine env | Setting it disables `vcap` and degrades speculative decode throughput | Must remain **UNSET** |
 | Uncached 3-Way LLM Action Arbiter | `dunno_proxy.py` | Added latency on 3-way splits without net accuracy gain | Disabled by default (`ALLOW_ARBITER=0`); splits resolve deterministically in `0.00s` |
 | Dual-Checkpoint Serving (`Zero-Cool` + `Derisked`) | Production default | Higher ops complexity & VRAM footprint with no net advantage over single-weight `Derisked` | Retired as active default; **single-weight `Inkling-2-Mini-Derisked` ONLY** recommended on both 5090 and 6000 |
+| **`#5` One-Shot Blind Columns** *(v1.0.1 R&D)* | Candidate proxy/prompt gate | Zero false-positive columns, combined ceiling **`+2.50`**, caused cold one-shot JS/TS/Go friction | **Killed / Rejected** — never merged into `v1.0.1` |

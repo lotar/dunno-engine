@@ -2,6 +2,30 @@
 
 All notable changes to **DUNNO** (**Deep Unified Neural Network Optimizer**) are documented in this file.
 
+## [1.0.1] — 2026-12-11
+
+Point release **`1.0.1`** (`VERSION=1.0.1`) integrating 7 independently verified inference-engine and proxy upgrades across CUDA SM120 (`0083`–`0085`), Apple Silicon Metal 4 (`0003-dunno-v101-metal-speed-kv-safety.patch`), and `proxy/dunno_proxy.py` (`130` unit tests) — preserving `0 B` default inference SSD writes and strict zero-benchmax discipline.
+
+### Added & Improved
+- **`#1` Qwen4 Metal MTP KV-Resume (`0003`):** Eliminates redundant MTP KV rebuilds on Metal 4 — **`+19.0%`** decode speed (**`25.03 → 29.79 tok/s`**, **`61.0%`** accept rate, **`17/17`** bit-exact SHA-256 parity).
+- **`#2` Metal GPU Verify Draws + Keyed-Gumbel DFlash2 (`0003`):** Moves speculative verification draws on-GPU with keyed-Gumbel DFlash2 sampling — **`+18.8%`** overall `T=1.0` decode (**`40.0 → 47.5 tok/s`**, cold **`50.9 tok/s`**, peak **`+25.1%`**, **`+11.7 pts`** accept rate, **`8/8`** bit-exact SHA-256 parity).
+- **`#3` Proxy Compaction Min-Yield + 1-Line `prompt_cache_policy.zig` Fix (`proxy/dunno_proxy.py` + `0085`/`0003`):**
+  - Adds configurable `DUNNO_COMPACT_MIN_YIELD_CHARS=24000` pin (below ~250K hard-overflow safety threshold) and nested monotone quantized watermarks (`wm1 >= wm2 >= wm3 >= 0`) escalating only the oldest block when level-1 material runs out (`test_129` in `proxy/test_dunno_proxy.py`).
+  - Paired with the 1-line `prompt_cache_policy.zig` fix: reduces `tutanota` post-`t=310` compaction rebuilds **`28 → 3`**, drops peak prompt **`241.7K → 210.0K`**, and eliminates **`-48.4%`** (**`9.8M` tokens**) of all HARD-51 KV misses.
+- **`#4` Exact `39/51` Numerics Defaults + CUDA `0083` + KL Audit Harness:**
+  - Aligns shipped `rtx5090/`, `rtx6000/`, `colab/dunno_colab_g4.sh`, `RECOMMENDED_ENV.md`, and `BENCHMARKS.md` defaults strictly to the verified `39/51` exact numerics (`DUNNO_INKLING2_ATTN_FP8=0`, `DUNNO_INKLING2_ATTN_FP8_TC=0`, `DUNNO_INKLING2_PREFILL_TC=0`, `DUNNO_INKLING2_FULL_KV_BF16=0`, `DUNNO_INKLING2_RING_KV_BF16=0`).
+  - Adds opt-in CUDA `0083` higher-precision BF16 sliding rings (`DUNNO_INKLING2_RING_KV_BF16=1`, **`+86.34 MB`/slot**) and checkpoint-declared `fouroversix_mae` prefill quantization (`DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1`, **`-5.24%`** Gaussian MAE), plus reproducible 4-config `T=0` KL harness [`benchmarks/verify_numerics_kl.py`](benchmarks/verify_numerics_kl.py).
+- **`#6` Zero-RoPE Delete-Only KV Splice (`0085`/`0003`):** Deletes compacted middle message spans directly out of live KV caches without re-rotating RoPE — **`100%` 0-hole bit-exact**, **median `89.45×` faster compaction TTFT** (max **`170.5×`**), and **`5.2×` lower KL (`0.19×`)** than fresh re-prefill.
+- **`#7` Answer-Phase Loop Guard + `think_arm` Panic Fix + `min_p` BV Guard + Opt-In `DUNNO_PGMD=1` (`0084`/`0003` + `proxy/dunno_proxy.py`):**
+  - Engine adds answer-phase loop guard, fixes `think_arm` panic edge case, and exposes opt-in `DUNNO_PGMD=1` (**`3/3`** bit-exact at default `DUNNO_PGMD=0`; **`+1`** pass & **`5.3×`** fewer minority draws at `DUNNO_PGMD=1`).
+  - Proxy adds `min_p`/`top_p` Block-Verification guardrail (`MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64` + loud warning so callers passing `min_p > 0` or `0 < top_p < 1` never silently disable `mini_bv` Block Verification).
+- **`#8` Metal `c >= 2` Batch Concurrency (`0003`):** Fixes Metal multi-stream batching — Inkling-2 `c=4` **`82.2/132.1 tok/s`** and Qwen4 `c=2` **`+41–62%`** (**`49.8–52.5 tok/s`**), **`0`** SHA-256 mismatches.
+
+### Explicitly Rejected
+- **`#5` One-Shot Blind Columns:** Audited and killed (`zero` false-positive columns, combined ceiling `+2.50`, caused cold one-shot JS/TS/Go friction).
+
+---
+
 ## [1.0.0] — 2026-12-11
 
 First unified **DUNNO (`1.0.0`)** release (`VERSION=1.0.0`; see [`VERSIONING.md`](VERSIONING.md)) combining the **DUNNO CUDA SM120 engine** (forked from TensorFold `dc2ca8a1` + pinned MiaAI-Lab `0001`–`0050` @ `43aa991` + local patches `0054`–`0082`, excluding omitted `0064`), the **DUNNO Apple Silicon Metal engine** (forked from TensorFold `ee3be612b`), and **DUNNO Proxy (`proxy/dunno_proxy.py`)** around our verified **DUNNO Minimal (`max`, `210K`)** default across RTX 5090, RTX PRO 6000, Google Colab G4, and Apple Silicon Metal.

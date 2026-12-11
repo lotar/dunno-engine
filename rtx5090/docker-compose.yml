@@ -1,5 +1,5 @@
 # Self-contained 1-command recipe for 1x NVIDIA GeForce RTX 5090 (32 GB VRAM)
-# Production default: DUNNO Minimal (max, 210K) — DUNNO 1.0.0 CUDA engine + DUNNO Proxy Minimal 210K (uniform T=1.0, max effort)
+# Production default: DUNNO Minimal (max, 210K) — DUNNO 1.0.1 CUDA engine + DUNNO Proxy Minimal 210K (uniform T=1.0, max effort)
 # Single-weight default: Inkling-2-Mini-Derisked (0 B inference SSD writes; --prompt-cache-disk OFF by default)
 #
 # Quick start (Proxy Mode — default):
@@ -13,7 +13,7 @@
 
 services:
   dunno-engine:
-    image: ${IMAGE:-dunno-engine:1.0.0}
+    image: ${IMAGE:-dunno-engine:1.0.1}
     container_name: dunno-5090-engine
     restart: unless-stopped
     ipc: host
@@ -156,6 +156,9 @@ services:
       PROXY_MINIMAL_MODE: "${PROXY_MINIMAL_MODE:-1}"
       CONTEXT_COMPACT: "${CONTEXT_COMPACT:-1}"
       CONTEXT_COMPACT_TOKEN_LIMIT: "${CONTEXT_COMPACT_TOKEN_LIMIT:-210000}"
+      DUNNO_COMPACT_MIN_YIELD_CHARS: "${DUNNO_COMPACT_MIN_YIELD_CHARS:-24000}"
+      MIN_P_BV_GUARD: "${MIN_P_BV_GUARD:-1}"
+      BV_SAFE_TOP_K: "${BV_SAFE_TOP_K:-64}"
       CONTEXT_WINDOW: "${CONTEXT:-262144}"
       PRESUBMIT_SPEC_CRITIQUE: "${PRESUBMIT_SPEC_CRITIQUE:-0}"
       BG_DETACH_PENALTY: "${BG_DETACH_PENALTY:-0}"

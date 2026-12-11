@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bare-metal DUNNO 1.0.0 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
+# Bare-metal DUNNO 1.0.1 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
 # for Google Colab G4 (RTX PRO 6000 Blackwell, sm_120).
 # Defaults: DUNNO Minimal (max, 210K) — Blackfrost-AI/Inkling-2-Mini-Derisked, 8 concurrent streams x 256k context,
 # --reasoning-effort max, uniform T=1.0, verified 39/51 exact numerics (fp8 KV, exact BF16 attention weights & exact expert activations;
@@ -8,7 +8,7 @@
 #
 # Prerequisites:
 #   Build the portable x86_64_v3 DUNNO tarball once using scripts/build_cuda.sh:
-#     ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.0.tar.gz
+#     ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.1.tar.gz
 #
 # Usage:
 #   bash dunno_colab_g4.sh setup    # restore DUNNO binary tarball, fetch + SHA-256 verify weights
@@ -19,7 +19,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${RELEASE_VERSION:-}" ]]; then
-  RELEASE_VERSION="1.0.0"
+  RELEASE_VERSION="1.0.1"
   if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
     _v="$(tr -d '[:space:]' < "$SCRIPT_DIR/VERSION")"
     [[ -n "$_v" ]] && RELEASE_VERSION="$_v"

@@ -1,8 +1,8 @@
-# DUNNO Engine `1.0.0` — Recommended Environment Configuration
+# DUNNO Engine `1.0.1` — Recommended Environment Configuration
 
-Empirically verified, copy-pasteable configurations for our winning default **DUNNO Minimal (`max`, `210K`)**: **DUNNO Engine `1.0.0`** ([`patches/`](patches/), 20 ordered SM120 + DUNNO patches `0062`–`0082` excluding omitted `0064`; Apple Silicon Metal 4 engine) + **`proxy/dunno_proxy.py`** (`PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `PRESUBMIT_SPEC_CRITIQUE=0`, `BG_DETACH_PENALTY=0`, `DISABLE_STUCK_QUORUM=1`) + **`0069` OFF** (uniform `T=1.0`) + **`REASONING_EFFORT=max`** + **`--prompt-cache-disk` OFF** (`0 B` inference SSD writes).
+Empirically verified, copy-pasteable configurations for our winning default **DUNNO Minimal (`max`, `210K`)**: **DUNNO Engine `1.0.1`** ([`patches/`](patches/), ordered SM120 + DUNNO patches `0062`–`0085` excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0003`) + **`proxy/dunno_proxy.py`** (`PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, `MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64`, `PRESUBMIT_SPEC_CRITIQUE=0`, `BG_DETACH_PENALTY=0`, `DISABLE_STUCK_QUORUM=1`) + **`0069` OFF** (uniform `T=1.0`) + **`REASONING_EFFORT=max`** + **`--prompt-cache-disk` OFF** (`0 B` inference SSD writes).
 
-> **Environment Variable Compatibility:** `DUNNO_*` is the primary environment variable namespace across every DUNNO Engine `1.0.0` config, script, and container. The engine's startup bridge (`0082`) also continues to honor legacy `TF_*` / `TENSORFOLD_*` variables as a fallback if a caller has not migrated yet (`DUNNO_*` always takes precedence).
+> **Environment Variable Compatibility:** `DUNNO_*` is the primary environment variable namespace across every DUNNO Engine `1.0.1` config, script, and container. The engine's startup bridge (`0082`) also continues to honor legacy `TF_*` / `TENSORFOLD_*` variables as a fallback if a caller has not migrated yet (`DUNNO_*` always takes precedence).
 
 **Unified Single-Weight Architecture:** **1× RTX 5090 (32 GB)**, **1× RTX PRO 6000 Blackwell (96 GB) / Colab G4**, and **Apple Silicon Mac (Metal 4)** all serve **single-weight `Inkling-2-Mini-Derisked` ONLY** (with its matched `incoai/Inkling-2-Mini-DFlash2` draft head). No dual-checkpoint ensembling is required or recommended for production deployment.
 
@@ -14,13 +14,13 @@ All SM120 kernel optimizations listed below were verified on real Blackwell hard
 
 | Mode | Recommended For | Key Trade-Offs |
 |---|---|---|
-| **DUNNO Minimal (`PROXY_MINIMAL_MODE=1`, `REASONING_EFFORT=max`, `0069` OFF)** *(Release `1.0.0` Default)* | Production coding agents, SWE-bench / long trajectories, IDE/CLI agents, and zero-overhead daily serving across RTX 5090, RTX PRO 6000, Colab G4, and Apple Silicon Metal | Transparent 1-stream pass-through + live-calibrated `210K` watermark-quantized stale-reasoning compaction (preserving `msgs[0]` & first non-empty user prompt) + uniform `T=1.0` (`0069` OFF) + `0 B` inference SSD writes (`--prompt-cache-disk` OFF). Achieved **`39/51 (76.47%)`** (`39/49 = 79.59%` solvable excluding `teleport-7744f72c` & `flipt-c188284f` uncached Go modules in `no-network` containers; `14/15 = 93.3%` Stratified-15; `51/51` parity; `0` infra fails; `96.14%` KV hit; disclosed `command_timeout=300s`) on SWE-bench Pro V2 `HARD-51`. |
+| **DUNNO Minimal (`PROXY_MINIMAL_MODE=1`, `REASONING_EFFORT=max`, `0069` OFF)** *(Release `1.0.1` Default)* | Production coding agents, SWE-bench / long trajectories, IDE/CLI agents, and zero-overhead daily serving across RTX 5090, RTX PRO 6000, Colab G4, and Apple Silicon Metal | Transparent 1-stream pass-through + live-calibrated `210K` watermark-quantized stale-reasoning compaction (`DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, nested `wm1 >= wm2 >= wm3`, preserving `msgs[0]` & first non-empty user prompt) + `min_p`/`top_p` BV guardrail (`MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64`) + uniform `T=1.0` (`0069` OFF) + exact `39/51` numerics defaults + `0 B` inference SSD writes (`--prompt-cache-disk` OFF). Achieved **`39/51 (76.47%)`** (`39/49 = 79.59%` solvable excluding `teleport-7744f72c` & `flipt-c188284f` uncached Go modules in `no-network` containers; `14/15 = 93.3%` Stratified-15; `51/51` parity; `0` infra fails; `96.14%` KV hit; disclosed `command_timeout=300s`) on SWE-bench Pro V2 `HARD-51`. |
 | **Opt-in Consensus (`PROXY_MINIMAL_MODE=0` / `--consensus-mode`, `ALLOW_ARBITER=0`)** | Closed-book math/logic verification (`run_python`), or optional multi-sample Quorum-2 bash consensus | Enables 4-tier routing, Quorum-2 consensus with anti-loop escape (`DISABLE_STUCK_QUORUM=1`), and `run_python` verification (`69/72` on General-72, `10/12 = 54/56` Suite 12 on 6000, `21/24` Disjoint-Val24; M5 Max Metal `70/72` Inkling-2-Mini / `71/72` Qwen4 Base / `68/72` Cyber-Frost). On `mac-metal`, uses serial `N=2` (`CONSENSUS_MAX_PARALLEL=1`) and skips `logprobs=True` for `qwen4_moe`. |
 | **Direct Engine (`docker-compose.direct.yml` or `<model>-direct`)** | Zero proxy hop (pure `dunno` engine only, `max` or `auto`) | Lowest single-call latency (`35/51` Direct `auto` HARD-51, `5/6 = 37/38` CORE6 in `16.4m` on 6000); no `210K` stale-reasoning compaction. |
 
 ---
 
-## 2. Ordered Engine Patch Stack (`patches/`, 20 Patches)
+## 2. Ordered Engine Patch Stack (`patches/`, 23 Patches)
 
 See [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) for the exact sequential apply order on top of the upstream TensorFold (`dc2ca8a1`) + MiaAI-Lab (`0001`–`0050`) + local foundation (`0054`–`0061`) base tree (excluding omitted `0064`), and verify integrity with:
 
@@ -37,6 +37,9 @@ Key capabilities in the ordered stack:
 - **`0080`:** Fixes Zig 0.14/0.17 typed slice coercion (`&[_]u32{...}`) in `zig/src/core/lanes/stream.zig` so the full Zig test suite passes cleanly (`2,875 / 2,875`).
 - **`0081`:** Clean `0055`/`0079` `auto` KV prefix preservation (`first_forced_at` / `shouldKeepDecoded` reply-keep gate skipping post-decode snapshots on forced warn/wrap/loop/length turns), general tool-call wrap, unconditional `think_start`, and internal chosen-token NLL (with BV `in_cand` guard).
 - **`0082`:** DUNNO Engine branding (`dunno` binary, engine `/health` `"engine": "dunno"` / `"brand": "DUNNO Engine"` / `"based_on": "tensorfold"`, proxy `/health` `"brand": "DUNNO"`, `"dunno"` SSE telemetry key, and first-class `DUNNO_*` environment variable bridge with `TF_*` / `TENSORFOLD_*` fallback).
+- **`0083`:** Exact sliding-ring BF16 KV opt-in (`DUNNO_INKLING2_RING_KV_BF16=1`, `+86.34 MB`/slot) and checkpoint-declared `fouroversix_mae` opt-in (`DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1`, `-5.24%` Gaussian MAE).
+- **`0084`:** Answer-phase loop guard, `think_arm` panic fix, and opt-in `DUNNO_PGMD=1` (`3/3` bit-exact at default `DUNNO_PGMD=0`; `+1` pass & `5.3×` fewer minority draws at `DUNNO_PGMD=1`).
+- **`0085`:** 1-line `prompt_cache_policy.zig` fix (eliminates `-48.4%` / `9.8M` tok HARD-51 KV misses alongside proxy min-yield compaction) and Zero-RoPE Delete-Only KV Splice (`100%` 0-hole bit-exact, median `89.45×` faster compaction TTFT, `5.2×` lower KL).
 
 ---
 
@@ -125,6 +128,9 @@ export DUNNO_API_KEY="<SET_YOUR_API_KEY>"
 export PROXY_MINIMAL_MODE=1
 export CONTEXT_COMPACT=1
 export CONTEXT_COMPACT_TOKEN_LIMIT=210000
+export DUNNO_COMPACT_MIN_YIELD_CHARS=24000
+export MIN_P_BV_GUARD=1
+export BV_SAFE_TOP_K=64
 export CONTEXT_WINDOW=262144
 export PRESUBMIT_SPEC_CRITIQUE=0
 export BG_DETACH_PENALTY=0
@@ -218,6 +224,9 @@ export DUNNO_API_KEY="<SET_YOUR_API_KEY>"
 export PROXY_MINIMAL_MODE=1
 export CONTEXT_COMPACT=1
 export CONTEXT_COMPACT_TOKEN_LIMIT=210000
+export DUNNO_COMPACT_MIN_YIELD_CHARS=24000
+export MIN_P_BV_GUARD=1
+export BV_SAFE_TOP_K=64
 export CONTEXT_WINDOW=262144
 export PRESUBMIT_SPEC_CRITIQUE=0
 export BG_DETACH_PENALTY=0

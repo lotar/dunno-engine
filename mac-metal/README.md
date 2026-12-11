@@ -1,6 +1,6 @@
 # Apple Silicon Metal Serving Stack (`mac-metal/`)
 
-Native macOS Metal 4 launcher for **DUNNO Engine `1.0.0`** (`dunno`) + **DUNNO Proxy** (`proxy/dunno_proxy.py --profile mac-metal`).
+Native macOS Metal 4 launcher for **DUNNO Engine `1.0.1`** (`dunno`) + **DUNNO Proxy** (`proxy/dunno_proxy.py --profile mac-metal`).
 
 > **Default Configuration (DUNNO Minimal `max`, `210K`, `0 B` SSD writes):** `REASONING_EFFORT="max"`, `ENGINE_HAS_0079="1"`, `PROXY_MINIMAL_MODE="1"`, `CONTEXT_COMPACT_TOKEN_LIMIT="210000"`, `0069` `DUNNO_INKLING2_ANSWER_TEMP` UNSET (uniform `T=1.0`), and `--prompt-cache-disk` OFF by default (`0 B` inference SSD writes). Set `PROXY_MINIMAL_MODE=0` to opt in to serial consensus mode.
 
@@ -37,7 +37,12 @@ Native macOS Metal 4 launcher for **DUNNO Engine `1.0.0`** (`dunno`) + **DUNNO P
 - **`Inkling-2-Mini-Derisked`** (`--drafter` DFlash2 + `auto`, `PROXY_MINIMAL_MODE=0`): **`70/72 (97.22%)`** General-72 (`46/48` + **`24/24 = 100%`** unseen-24); Mia `CORE6` `4/6` (`31/38 = 81.6%` total; **`4/5 = 31/32 = 96.9%`** agentic-5).
 - **`Qwen4-35B-A3B-NVFP4` (Base)** (native `--mtp-drafts 1` + `xhigh`, `PROXY_MINIMAL_MODE=0`): **`71/72 (98.61%)`** General-72 (`48/48` + `23/24`); Mia `CORE6` `2/6` (`33/38 = 86.8%` total; `2/5 = 29/32 = 90.6%` agentic-5).
 - **`Cyber-Frost-35B-NVFP4`** (`--drafter` **`DFlash2`** + `xhigh`, `PROXY_MINIMAL_MODE=0`): **`68/72 (94.44%)`** General-72 (`45/48` + `23/24`); Mia `CORE6` `2/6` (`29/38 = 76.3%` total; `2/5 = 29/32 = 90.6%` agentic-5).
-- *Release `1.0.0` Metal smoke verification:* live M5 Max smoke-verified (`60.7 tok/s`, `99.28%` post-wrap KV hit, `0 B` SSD writes); full 3-way re-run pending on final rebrand commit.
+- *Release `1.0.1` Metal 4 upgrades (`0003-dunno-v101-metal-speed-kv-safety.patch`):*
+  - **Qwen4 MTP KV-resume (`#1`):** `+19.0%` (`25.03 → 29.79 tok/s`, `61.0%` accept, `17/17` bit-exact SHA).
+  - **GPU Verify Draws + Keyed-Gumbel DFlash2 (`#2`):** `+18.8%` overall `T=1.0` (`40.0 → 47.5 tok/s`, cold `50.9 tok/s`, peak `+25.1%`, `+11.7 pts` accept, `8/8` bit-exact SHA).
+  - **Zero-RoPE Delete-Only KV Splice (`#6`):** `100%` 0-hole bit-exact, median `89.45×` faster compaction TTFT (max `170.5×`), `5.2×` lower KL (`0.19×`) than fresh re-prefill.
+  - **Batch Concurrency `c >= 2` (`#8`):** Inkling-2 `c=4` `82.2/132.1 tok/s`; Qwen4 `c=2` `+41–62%` (`49.8–52.5 tok/s`), `0` SHA mismatches.
+- *Historical `1.0.0` Metal smoke baseline:* `60.7 tok/s`, `99.28%` post-wrap KV hit, `0 B` SSD writes.
 
 ### Optional Serial Consensus Mode (`PROXY_MINIMAL_MODE=0`)
 Empirical M5 Max Metal telemetry shows `32K` `c=4` multi-stream decode collapses aggregate throughput by **`3.6×`** vs `c=1`. `--profile mac-metal` defaults to:

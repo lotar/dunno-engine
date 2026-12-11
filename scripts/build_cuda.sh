@@ -2,31 +2,33 @@
 # Reproducible Docker + portable tarball builder for DUNNO (Deep Unified Neural Network Optimizer) — CUDA SM120.
 #
 # Built on upstream TensorFold (by Ash Hart & Jürgen Schmied) + MiaAI-Lab patches (0001..0050)
-# + DUNNO SM120 optimization & branding patch stack (0054..0082).
+# + DUNNO SM120 optimization, branding & v1.0.1 patch stack (0054..0085).
 #
-# Reads the single-source SemVer from root VERSION (default: 1.0.0).
+# Reads the single-source SemVer from root VERSION (default: 1.0.1).
 # Assembles:
 #   1. Upstream TensorFold (PR #4441 C4, pinned commit dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568)
 #   2. Upstream MiaAI-Lab patches 0001..0050 (pinned UPSTREAM_RECIPE_REF=43aa991 unless --upstream-patches-dir is set)
 #   3. Local foundation patches 0054..0061 (Shared KV, Paged Host RAM Offload, Mixed Full-Layer BF16 KV,
 #      Async DMA + Hot-Slot KV, Decode Graph LRU + SM120 zcap, DFlash2 SM120 cost profiles)
-#   4. Local SM120 optimization & DUNNO rebrand patch stack (20 ordered patches: 0062, 0063, 0065..0082 —
-#      rejected 0064 omitted):
+#   4. Local SM120 optimization, DUNNO rebrand & v1.0.1 patch stack (ordered via patches/PATCH_ORDER.txt:
+#      0062, 0063, 0065..0085 — rejected 0064 omitted):
 #      Suffix-Lookup + DFlash2 hybrid spec, NVMe persistent KV cache + multi-threaded pread,
 #      SM120 SLIDING_V2 / CONV_V2 / QKV_V2 / COMBINE_V2 kernels, self-healing CUDA graph cache (0075),
 #      two-phase answer temperature (0069 — OFF by default), soft think landing (0070 + 0078),
 #      native reasoning_effort="auto" (0079), Zig stream unit-test fix (0080), clean auto KV prefix
-#      preservation + general tool-call wrap + internal chosen-token NLL (0081), and DUNNO rebrand +
-#      DUNNO_* environment bridge (0082)
+#      preservation + general tool-call wrap + internal chosen-token NLL (0081), DUNNO rebrand +
+#      DUNNO_* environment bridge (0082), opt-in BF16 sliding rings + fouroversix_mae (0083),
+#      answer-phase loop guard + think_arm panic fix + opt-in DUNNO_PGMD=1 (0084), and
+#      prompt_cache_policy.zig fix + Zero-RoPE delete-only KV splice (0085)
 #   5. Vision codecs (libjpeg-turbo 3.1.4.1 + libwebp 1.6.0) and xgrammar v0.2.8.
 #      For portable builds (--cpu x86_64_v3 or --export-tarball), pins glibc 2.34 via Zig target
 #      `${ZIG_ARCH}-linux-gnu.2.34` and enforces automated 0-zmm & GLIBC<=2.34 gates across all shipped ELFs.
 #
 # Usage:
 #   ./scripts/build_cuda.sh                                        # local native build -> dunno-engine:<VERSION>
-#   ./scripts/build_cuda.sh --cpu native --tag dunno-engine:1.0.0
+#   ./scripts/build_cuda.sh --cpu native --tag dunno-engine:1.0.1
 #   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball       # portable build + ./dunno-engine-sm120-<VERSION>.tar.gz
-#   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.0.tar.gz
+#   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.1.tar.gz
 #
 # Options:
 #   --cpu <target>               Zig CPU target (default: native; use x86_64_v3 for portable/Colab binaries)
@@ -41,7 +43,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOCAL_PATCHES_DIR="$REPO_ROOT/patches"
-RELEASE_VERSION="1.0.0"
+RELEASE_VERSION="1.0.1"
 if [[ -f "$REPO_ROOT/VERSION" ]]; then
   _v="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
   [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
@@ -172,30 +174,25 @@ else
   rm -rf -- "$CTX/upstream-recipe"
 fi
 
-# --- 2. Overlay local foundation (0054..0061) + SM120 & DUNNO ordered stack (0062, 0063, 0065..0082) ---
-log "Adding local engine patches (0054..0061 + 0062, 0063, 0065..0082) from $LOCAL_PATCHES_DIR ..."
+# --- 2. Overlay local foundation (0054..0061) + ordered SM120 & DUNNO stack (patches/PATCH_ORDER.txt: 0062..0085, excl. 0064) ---
+PATCH_ORDER_FILE="$LOCAL_PATCHES_DIR/PATCH_ORDER.txt"
+[[ -f "$PATCH_ORDER_FILE" ]] || die "Missing patch manifest: $PATCH_ORDER_FILE"
+ORDERED_PATCHES=()
+while IFS= read -r p; do
+  [[ -n "$p" ]] && ORDERED_PATCHES+=("$p")
+done < <(awk '!/^[[:space:]]*(#|$)/ { print $2 }' "$PATCH_ORDER_FILE")
+(( ${#ORDERED_PATCHES[@]} > 0 )) || die "No ordered patches found in $PATCH_ORDER_FILE"
+if [[ "$RELEASE_VERSION" != "1.0.0" ]]; then
+  for req_num in 0083 0084 0085; do
+    if ! printf '%s\n' "${ORDERED_PATCHES[@]}" | grep -q "^${req_num}-"; then
+      die "Release ${RELEASE_VERSION} requires CUDA patch ${req_num}-*.patch in $PATCH_ORDER_FILE (copy exported v101_patches/cuda/*.patch into patches/, update PATCH_ORDER.txt & regenerate SHA256SUMS.txt)."
+    fi
+  done
+fi
+log "Adding local engine patches (0054..0061 + ${#ORDERED_PATCHES[@]} ordered patches from PATCH_ORDER.txt) from $LOCAL_PATCHES_DIR ..."
 cp -- "$LOCAL_PATCHES_DIR"/005[4-9]-*.patch "$LOCAL_PATCHES_DIR"/006[0-1]-*.patch "$CTX/patches/"
-for p in \
-  0062-v6i-suffix-lookup-spec.patch \
-  0063-v6i-nvme-kv-cache.patch \
-  0065-v6j-sm120-op-profiler.patch \
-  0066-v6j-sm120-loop-gate-decode.patch \
-  0067-v6j-sm120-auto-occupancy.patch \
-  0068-v6j-prompt-rows-dynamic.patch \
-  0069-v6j-two-phase-answer-temp.patch \
-  0070-v6j-auto-think-landing.patch \
-  0071-v6k-sm120-sliding-attn-decode.patch \
-  0072-v6k-suffix-depth-and-nvme-pread.patch \
-  0073-v6l-sm120-moe-decode.patch \
-  0074-v6l-sm120-norm-qkv-conv.patch \
-  0075-v6l-fix-graph-not-permitted.patch \
-  0076-v6m-moe-glue-and-defaults.patch \
-  0077-v6n-clean-defaults-and-oproj.patch \
-  0078-v6o-fix-auto-answer-max.patch \
-  0079-v6p-adaptive-effort-budget.patch \
-  0080-v6p-fix-stream-test-slice.patch \
-  0081-v6p1-clean-auto-kv-and-nll.patch \
-  0082-dunno-rebrand.patch; do
+for p in "${ORDERED_PATCHES[@]}"; do
+  [[ "$p" != 0064-* ]] || die "Rejected patch 0064 must never appear in $PATCH_ORDER_FILE"
   [[ -f "$LOCAL_PATCHES_DIR/$p" ]] || die "Missing required patch: $LOCAL_PATCHES_DIR/$p"
   cp -- "$LOCAL_PATCHES_DIR/$p" "$CTX/patches/$p"
 done
@@ -297,7 +294,7 @@ ARG NATIVE_FP_DECODE=1
 ARG ZIG_CPU=native
 ARG ZIG_ARCH=x86_64
 ARG PORTABLE_BUILD=0
-ARG RELEASE_VERSION=1.0.0
+ARG RELEASE_VERSION=1.0.1
 RUN --mount=type=cache,id=dunno-zig-global,target=/root/.cache/zig \
     cd /src && \
     NFP_FLAG=""; if [ "${NATIVE_FP_DECODE}" = "1" ]; then NFP_FLAG="-Dnative-fp-decode=true"; fi && \
@@ -385,7 +382,7 @@ RUN ln -sf /opt/dunno/native/bin/dunno /usr/local/bin/dunno && \
     dunno --version
 ARG PATCHES_HASH
 ARG SM=120
-ARG RELEASE_VERSION=1.0.0
+ARG RELEASE_VERSION=1.0.1
 LABEL org.opencontainers.image.title="DUNNO" \
       org.opencontainers.image.description="Deep Unified Neural Network Optimizer — CUDA SM120 inference engine (forked from TensorFold)" \
       org.opencontainers.image.version="${RELEASE_VERSION}" \

@@ -5,7 +5,7 @@
 # Reproducibly builds the native macOS arm64 `dunno` Metal binary from scratch:
 #   1. Clones pinned upstream ashhart/TensorFold @ ee3be612b94dc719e30a7c5faacfc18cd97d3955
 #   2. Verifies SHA-256 checksums of patches/metal/SHA256SUMS.txt
-#   3. Applies patches/metal/0001..0002 cleanly in order
+#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0003, incl. 0003-dunno-v101-metal-speed-kv-safety.patch) cleanly in order
 #   4. Builds `zig build native -Doptimize=ReleaseFast -Dversion=<VERSION>`
 #   5. Verifies `dunno --version` and installs `dunno` + compat symlink `tensorfold-native`
 #      into `mac-metal/bin/` (auto-discovered by `mac-metal/serve_metal.sh`)
@@ -26,7 +26,7 @@ PATCH_DIR="${REPO_ROOT}/patches/metal"
 if [[ -f "${REPO_ROOT}/VERSION" ]]; then
   RELEASE_VERSION="$(tr -d ' \t\r\n' < "${REPO_ROOT}/VERSION")"
 else
-  RELEASE_VERSION="1.0.0"
+  RELEASE_VERSION="1.0.1"
 fi
 
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/ashhart/TensorFold.git}"
@@ -146,12 +146,36 @@ if [[ "$ACTUAL_REF" != "$UPSTREAM_REF" ]]; then
   exit 1
 fi
 
-# 5. Apply patches/metal/0001..0002 in strict order
-for p in "${PATCH_DIR}"/0001-dunno-metal-unified-v6p1-qwen4.patch "${PATCH_DIR}"/0002-dunno-metal-rebrand.patch; do
-  echo "[build_metal] Applying $(basename "$p")..."
+# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0003 for v1.0.1+)
+METAL_PATCH_ORDER="${PATCH_DIR}/PATCH_ORDER.txt"
+if [[ ! -f "$METAL_PATCH_ORDER" ]]; then
+  echo "[build_metal] ERROR: Missing ${METAL_PATCH_ORDER}" >&2
+  exit 1
+fi
+METAL_PATCHES=()
+while IFS= read -r pname; do
+  [[ -n "$pname" ]] && METAL_PATCHES+=("$pname")
+done < <(awk '!/^[[:space:]]*(#|$)/ { print $2 }' "$METAL_PATCH_ORDER")
+if (( ${#METAL_PATCHES[@]} == 0 )); then
+  echo "[build_metal] ERROR: No patches listed in ${METAL_PATCH_ORDER}" >&2
+  exit 1
+fi
+if [[ "$RELEASE_VERSION" != "1.0.0" ]]; then
+  if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "0003-dunno-v101-metal-speed-kv-safety.patch"; then
+    echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires 0003-dunno-v101-metal-speed-kv-safety.patch in ${METAL_PATCH_ORDER} (copy exported v101_patches/metal/0003-dunno-v101-metal-speed-kv-safety.patch into patches/metal/, update PATCH_ORDER.txt & regenerate SHA256SUMS.txt)." >&2
+    exit 1
+  fi
+fi
+for pname in "${METAL_PATCHES[@]}"; do
+  p="${PATCH_DIR}/${pname}"
+  if [[ ! -f "$p" ]]; then
+    echo "[build_metal] ERROR: Missing Metal patch ${p}" >&2
+    exit 1
+  fi
+  echo "[build_metal] Applying ${pname}..."
   git -C "$SRC_DIR" apply "$p"
 done
-echo "[build_metal] All Metal patches applied cleanly."
+echo "[build_metal] All ${#METAL_PATCHES[@]} Metal patches applied cleanly."
 
 if [[ "$DRY_RUN_PATCHES" -eq 1 ]]; then
   echo "[build_metal] --dry-run-patches complete."
