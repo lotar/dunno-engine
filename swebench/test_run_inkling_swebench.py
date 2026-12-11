@@ -43,7 +43,7 @@ class PilotRunnerTests(unittest.TestCase):
             text=True, capture_output=True,
         )
 
-    def check_launch(self, script):
+    def check_launch(self, script, expected_timeout="300"):
         result = self.launch(script)
         self.assertEqual(result.returncode, 0, result.stderr)
         cwd, args, pythonpath = json.loads(result.stdout)
@@ -53,11 +53,18 @@ class PilotRunnerTests(unittest.TestCase):
             "run", "-p", "datasets/pilot10", "-e", "modal", "-n", "1",
             "-a", "host_mini_swe:HostMiniSweAgent", "-m", "openai/test",
             "--ak", f"config_file={script.parent / CONFIG.name}",
+            "--ak", f"command_timeout={expected_timeout}",
             "--job-name", "pilot", "-i", "sample",
         ])
 
     def test_separate_checkouts(self):
         self.check_launch(SCRIPT)
+
+    def test_command_timeout_default_300_and_stock_override_60(self):
+        self.env.pop("COMMAND_TIMEOUT", None)
+        self.check_launch(SCRIPT, expected_timeout="300")
+        self.env["COMMAND_TIMEOUT"] = "60"
+        self.check_launch(SCRIPT, expected_timeout="60")
 
     def test_existing_local_configs_install(self):
         del self.env["SWEBENCH_ROOT"]

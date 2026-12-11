@@ -1,4 +1,4 @@
-# Optional override: run Direct TensorFold v6p (auto) engine ONLY, without starting unified_proxy.
+# Optional override: run Direct TensorFold 1.0.0 (v6p.1, max) engine ONLY, without starting unified_proxy.
 #
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d tensorfold

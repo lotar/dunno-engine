@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# On-demand Colab G4 controller for Inkling-2-Mini-Derisked (TensorFold v3.5, 8 x 256k, max effort).
+# On-demand Colab G4 controller for Inkling-2-Mini-Derisked (Release 1.0.0: TensorFold v6p.1 + Unified Proxy v6.4.1 Minimal 210K, 8 x 256k, max effort).
 # Private access only: localhost:8888 SSH tunnel via official google-colab-cli + TENSORFOLD_API_KEY.
 #
 # Usage:
-#   ./inkling2-colab start     # spin up G4, build/restore v3.5, load weights, open private localhost:8888 tunnel
+#   ./inkling2-colab start     # spin up G4, restore v6p.1 tarball, load weights, launch proxy+engine, open localhost:8888 tunnel
 #   ./inkling2-colab stop      # close tunnel, tear down G4 VM, verify 0.00/hr CU burn
 #   ./inkling2-colab tunnel    # (re)open local SSH port-forward 127.0.0.1:8888 -> G4:8888
 #   ./inkling2-colab status    # show CU balance/rate, active sessions, tunnel & server health
-#   ./inkling2-colab bench     # run apples-to-apples v3.5 decode (1/2/4/8 streams) + prefill (4k-128k) benchmark
+#   ./inkling2-colab bench     # run decode (1/2/4/8 streams) + prefill (4k-128k) benchmark
 #   ./inkling2-colab key       # print your private API key & curl example
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -z "${RELEASE_VERSION:-}" ]]; then
+  RELEASE_VERSION="1.0.0"
+  if [[ -f "$BASE_DIR/../VERSION" ]]; then
+    _v="$(tr -d '[:space:]' < "$BASE_DIR/../VERSION")"
+    [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
+  fi
+fi
 COLAB_BIN="${COLAB_BIN:-$HOME/.local/bin/colab}"
 SESSION="${SESSION:-inkling2}"
 LOCAL_PORT="${LOCAL_PORT:-8888}"
@@ -19,15 +26,19 @@ REMOTE_PORT="${REMOTE_PORT:-8888}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
 SECRET_FILE="$BASE_DIR/secret.env"
 CACHE_DIR="$BASE_DIR/cache"
-LOCAL_PREBUILT="$CACHE_DIR/tensorfold-sm120-v3.5.tar.gz"
+LOCAL_PREBUILT="${LOCAL_PREBUILT:-$CACHE_DIR/tensorfold-sm120-${RELEASE_VERSION}.tar.gz}"
 TUNNEL_PID_FILE="$BASE_DIR/tunnel.pid"
 REMOTE_SCRIPT="$BASE_DIR/inkling2_mini_colab_g4.sh"
+PROXY_SCRIPT="$BASE_DIR/../proxy/unified_proxy_v6.py"
 BENCH_SCRIPT="$BASE_DIR/bench_v35.py"
 
 CONTEXT="${CONTEXT:-262144}"
 PARALLEL="${PARALLEL:-8}"
 MAX_TOKENS="${MAX_TOKENS:-65536}"
 REASONING_EFFORT="${REASONING_EFFORT:-max}"
+START_PROXY="${START_PROXY:-1}"
+PROXY_MINIMAL_MODE="${PROXY_MINIMAL_MODE:-1}"
+CONTEXT_COMPACT_TOKEN_LIMIT="${CONTEXT_COMPACT_TOKEN_LIMIT:-210000}"
 
 log() { printf '\033[1;36m[inkling2-colab]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[inkling2-colab] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -129,24 +140,25 @@ cmd_start() {
     log "Reusing active Colab session: $SESSION"
   fi
 
-  log "Uploading setup script and secret.env to G4..."
+  if [[ ! -s "$LOCAL_PREBUILT" ]]; then
+    die "Missing portable v6p.1 tarball: $LOCAL_PREBUILT
+Build it once first with:
+  ./scripts/build_v6p1.sh --cpu x86_64_v3 --export-tarball colab/cache/tensorfold-sm120-${RELEASE_VERSION}.tar.gz
+(Or set LOCAL_PREBUILT=/path/to/tensorfold-sm120-v6p1.tar.gz to reuse an existing v6p.1 tarball.)"
+  fi
+
+  log "Uploading setup script, secret.env, and v6p.1 (${RELEASE_VERSION}) binary bundle ($(du -h "$LOCAL_PREBUILT" | awk '{print $1}')) to G4..."
   remote_ssh "mkdir -p /content/inkling2 && chmod 700 /content/inkling2"
   "$COLAB_BIN" upload -s "$SESSION" "$REMOTE_SCRIPT" /content/inkling2/inkling2_mini_colab_g4.sh
   "$COLAB_BIN" upload -s "$SESSION" "$SECRET_FILE" /content/inkling2/secret.env
+  if [[ "$START_PROXY" == 1 && -f "$PROXY_SCRIPT" ]]; then
+    "$COLAB_BIN" upload -s "$SESSION" "$PROXY_SCRIPT" /content/inkling2/unified_proxy_v6.py
+  fi
+  "$COLAB_BIN" upload -s "$SESSION" "$LOCAL_PREBUILT" "/content/inkling2/tensorfold-sm120-${RELEASE_VERSION}.tar.gz"
   remote_ssh "chmod 700 /content/inkling2/inkling2_mini_colab_g4.sh && chmod 600 /content/inkling2/secret.env"
 
-  if [[ -s "$LOCAL_PREBUILT" ]]; then
-    log "Uploading cached TensorFold v3.5 binary bundle ($(du -h "$LOCAL_PREBUILT" | awk '{print $1}'))..."
-    "$COLAB_BIN" upload -s "$SESSION" "$LOCAL_PREBUILT" /content/inkling2/tensorfold-prebuilt.tar.gz
-  fi
-
-  log "Running remote setup + start (DERISKED=1, ${PARALLEL}x${CONTEXT}, MAX_TOKENS=${MAX_TOKENS}, REASONING_EFFORT=${REASONING_EFFORT})..."
-  remote_ssh "DERISKED=1 PARALLEL=${PARALLEL} CONTEXT=${CONTEXT} MAX_TOKENS=${MAX_TOKENS} REASONING_EFFORT=${REASONING_EFFORT} PORT=${REMOTE_PORT} bash /content/inkling2/inkling2_mini_colab_g4.sh all"
-
-  if [[ ! -s "$LOCAL_PREBUILT" ]]; then
-    log "Caching compiled TensorFold binary locally for ~3s restores next time..."
-    "$COLAB_BIN" download -s "$SESSION" /content/inkling2/tensorfold-prebuilt.tar.gz "$LOCAL_PREBUILT" || true
-  fi
+  log "Running remote setup + start (release ${RELEASE_VERSION} / 4-fixed Minimal max, DERISKED=1, ${PARALLEL}x${CONTEXT}, MAX_TOKENS=${MAX_TOKENS}, REASONING_EFFORT=${REASONING_EFFORT}, START_PROXY=${START_PROXY})..."
+  remote_ssh "RELEASE_VERSION=${RELEASE_VERSION} DERISKED=1 PARALLEL=${PARALLEL} CONTEXT=${CONTEXT} MAX_TOKENS=${MAX_TOKENS} REASONING_EFFORT=${REASONING_EFFORT} START_PROXY=${START_PROXY} PROXY_MINIMAL_MODE=${PROXY_MINIMAL_MODE} CONTEXT_COMPACT_TOKEN_LIMIT=${CONTEXT_COMPACT_TOKEN_LIMIT} PORT=${REMOTE_PORT} bash /content/inkling2/inkling2_mini_colab_g4.sh all"
 
   start_tunnel
   log "Done! Check CU rate anytime with: $0 status | Stop & release GPU with: $0 stop"

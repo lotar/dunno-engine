@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-End Verification Suite for TensorFold v6h + Consensus v5.5 Proxy.
+End-to-End Verification Suite for TensorFold v6p.1 + Unified Proxy v6.4.1 (Release 1.0.0; compatible with v5.5/v6.x).
 
 Reads configuration strictly from environment variables (no hardcoded keys or IPs):
   BASE_URL            Proxy base URL (default: http://127.0.0.1:8888)
@@ -82,16 +82,19 @@ def main():
     nonce = uuid.uuid4().hex[:8]
     direct_base = DIRECT_URL or BASE_URL
     direct_model = MODEL if DIRECT_URL else f"{MODEL}-direct"
-    print(f"=== v6h + v5.5 E2E Verification Suite (nonce={nonce}) ===")
+    print(f"=== Inkling-2-Mini E2E Verification Suite (nonce={nonce}) ===")
     print(f"BASE_URL={BASE_URL}  DIRECT_TARGET={direct_base} ({direct_model})  MODEL={MODEL}")
 
     # Gate 1: Health & /v1/models
-    st, _ = get_json(BASE_URL, "/health")
+    st, health = get_json(BASE_URL, "/health")
     assert st == 200, f"Health check failed: HTTP {st}"
     st, m = get_json(BASE_URL, "/v1/models")
     assert st == 200, f"/v1/models failed: HTTP {st}"
     mids = [x["id"] for x in m.get("data", []) if isinstance(x, dict) and "id" in x]
-    print(f"[1/6] Health OK; Proxy models: {mids}")
+    print(
+        f"[1/6] Health OK (release={health.get('release')}, version={health.get('version')}, "
+        f"minimal_mode={health.get('proxy_minimal_mode')}); Proxy models: {mids}"
+    )
     for want in (MODEL, f"{MODEL}-consensus", f"{MODEL}-direct"):
         assert want in mids, f"Missing model {want!r} in {mids}"
 
@@ -230,7 +233,7 @@ def main():
     print(f"  OK status={st_clamp} content={clamp_txt!r} usage={rd_clamp.get('usage')} ({dt_clamp:.2f}s)")
 
     # Gate 5: Clean SSE streaming (real reasoning_content intact, ZERO status-banner pollution)
-    print("\n[5/6] Clean SSE streaming (real reasoning_content, SSE comment progress, cached_tokens usage)...")
+    print("\n[5/6] Clean SSE streaming (real reasoning_content, zero banner pollution, cached_tokens usage)...")
     comments, chunks = post_sse(BASE_URL, "/v1/chat/completions", {
         "model": MODEL,
         "messages": [{"role": "user", "content": f"What is 13 + 29? Reply with only the number. (sse {nonce})"}],
@@ -244,10 +247,11 @@ def main():
     ct_full = "".join((c["choices"][0]["delta"].get("content") or "") for c in chunks if c.get("choices"))
     usage_chunks = [c["usage"] for c in chunks if c.get("usage")]
     assert "42" in ct_full, f"Bad SSE content: {ct_full!r}"
-    assert "[consensus" not in rc_full and "[verify" not in rc_full, (
+    assert "[consensus" not in rc_full and "[verify" not in rc_full and "[unified" not in rc_full, (
         f"Proxy banner leaked into reasoning_content: {rc_full!r}"
     )
-    assert any("[consensus" in cm for cm in comments), f"Expected progress as SSE comment, got comments={comments}"
+    # Note: unified_proxy_v6 emits SSE keepalive comments only on slow requests (>SSE_EARLY_HEADERS_SEC),
+    # so fast requests cleanly emit 0 comments while legacy v5.5 emits [consensus ...] comments.
     assert usage_chunks, "Missing include_usage chunk in SSE stream"
     u_sse = usage_chunks[-1]
     assert "prompt_tokens_details" in u_sse and "cached_tokens" in u_sse["prompt_tokens_details"], (
@@ -281,7 +285,7 @@ def main():
         "temperature": 0.0,
         "reasoning_effort": "none",
     })
-    meta_b = rt_b.get("consensus_meta") or {}
+    meta_b = rt_b.get("unified_meta") or rt_b.get("consensus_meta") or {}
     n_samples = max(1, int(meta_b.get("n_samples") or 1))
     cb = (rt_b["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     pb = rt_b["usage"]["prompt_tokens"]

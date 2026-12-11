@@ -1,6 +1,6 @@
 # Self-contained 1-command recipe for 1x NVIDIA GeForce RTX 5090 (32 GB VRAM)
-# Production default: TensorFold v6p (native reasoning_effort=auto) + Unified Proxy v6.2
-# Single-weight default: Inkling-2-Mini-Derisked
+# Production default: 4-fixed Minimal max (TensorFold v6p.1 + Unified Proxy v6.4.1 Minimal 210K + 0069 OFF + max effort)
+# Single-weight default: Inkling-2-Mini-Derisked (0 B inference SSD writes; --prompt-cache-disk OFF by default)
 #
 # Quick start (Proxy Mode — default):
 #   cp .env.example .env            # edit MODEL_DIR, DRAFTER_DIR, TENSORFOLD_API_KEY
@@ -13,7 +13,7 @@
 
 services:
   tensorfold:
-    image: ${IMAGE:-tensorfold-inkling2:shared-kv-v6p}
+    image: ${IMAGE:-tensorfold-inkling2:1.0.0}
     container_name: inkling2-5090-engine
     restart: unless-stopped
     ipc: host
@@ -72,14 +72,13 @@ services:
       # --- Hybrid Suffix-Lookup Speculation (0062 + 0072) ---
       TF_INKLING2_SUFFIX_SPEC: "${SUFFIX_SPEC:-1}"
       TF_INKLING2_SUFFIX_MAX_DRAFT: "${SUFFIX_MAX_DRAFT:-11}"
-      # --- Native Adaptive Effort + Soft Think Landing + Two-Phase Answer Temp (0079 + 0070 + 0078 + 0069) ---
+      # --- Native Adaptive Effort + Soft Think Landing (0079 + 0081 + 0070 + 0078; 0069 ANSWER_TEMP intentionally OFF / uniform T=1.0) ---
       TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT: "${ADAPTIVE_TEMPLATE_EFFORT:-max}"
       TF_INKLING2_ADAPTIVE_CONF_THR: "${ADAPTIVE_CONF_THR:-0.75}"
       TF_INKLING2_ADAPTIVE_CUE_THR: "${ADAPTIVE_CUE_THR:-1}"
       TF_INKLING2_AUTO_THINK_LANDING: "${AUTO_THINK_LANDING:-1}"
       TF_INKLING2_AUTO_ANSWER_RESERVE: "${AUTO_ANSWER_RESERVE:-4096}"
-      TF_INKLING2_ANSWER_TEMP: "${ANSWER_TEMP:-0.0}"
-      # --- NVMe KV Cache Threads (0063 + 0072b; set KV_DISK_DIR to activate disk cache) ---
+      # --- NVMe KV Cache Threads (0063 + 0072b; disk cache OFF by default for 0 B inference SSD writes) ---
       TF_INKLING2_NVME_IO_THREADS: "${NVME_IO_THREADS:-8}"
     command:
       - tensorfold-native
@@ -105,7 +104,7 @@ services:
       - "${TOP_K:-0}"
       - --thinking
       - --reasoning-effort
-      - "${REASONING_EFFORT:-auto}"
+      - "${REASONING_EFFORT:-max}"
       - --kv-cache
       - "${KV_DTYPE:-fp8}"
       - --drafter
@@ -148,10 +147,15 @@ services:
       BACKEND: "http://tensorfold:8899"
       ENGINE_HAS_0079: "${ENGINE_HAS_0079:-1}"
       TENSORFOLD_API_KEY: "${TENSORFOLD_API_KEY:?Set TENSORFOLD_API_KEY in .env}"
+      PROXY_MINIMAL_MODE: "${PROXY_MINIMAL_MODE:-1}"
+      CONTEXT_COMPACT: "${CONTEXT_COMPACT:-1}"
+      CONTEXT_COMPACT_TOKEN_LIMIT: "${CONTEXT_COMPACT_TOKEN_LIMIT:-210000}"
+      CONTEXT_WINDOW: "${CONTEXT:-262144}"
+      PRESUBMIT_SPEC_CRITIQUE: "${PRESUBMIT_SPEC_CRITIQUE:-0}"
+      BG_DETACH_PENALTY: "${BG_DETACH_PENALTY:-0}"
+      DISABLE_STUCK_QUORUM: "${DISABLE_STUCK_QUORUM:-1}"
       ALLOW_ARBITER: "${ALLOW_ARBITER:-0}"
       LOOP_GUARD: "${LOOP_GUARD:-1}"
-      CONTEXT_COMPACT: "${CONTEXT_COMPACT:-1}"
-      CONTEXT_WINDOW: "${CONTEXT:-262144}"
       NONTOOL_PY_TOOL: "${NONTOOL_PY_TOOL:-1}"
     command:
       - python3

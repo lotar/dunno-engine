@@ -1,24 +1,25 @@
-# Inkling-2-Mini `v6p` — Recommended Environment Configuration
+# Inkling-2-Mini `v6p.1` — Recommended Environment Configuration
 
-Empirically verified, copy-pasteable configurations for the **`v6p`** engine patch stack ([`patches/`](patches/), 18 ordered patches `0062`–`0080` excluding rejected `0064`) and optional stdlib-only proxy layer ([`proxy/unified_proxy_v6.py`](proxy/unified_proxy_v6.py) `v6.2`, lightweight fallback [`proxy/verify_proxy_v34.py`](proxy/verify_proxy_v34.py)).
+Empirically verified, copy-pasteable configurations for our new winning default **`4-fixed Minimal max`**: **`TensorFold v6p.1-r2`** ([`patches/`](patches/), 19 ordered patches `0062`–`0081` excluding rejected `0064`; Apple Silicon Metal commit `0dd1753d4`) + **`proxy/unified_proxy_v6.py` (`v6.4.1`)** (`PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `PRESUBMIT_SPEC_CRITIQUE=0`, `BG_DETACH_PENALTY=0`, `DISABLE_STUCK_QUORUM=1`) + **`0069` OFF** (uniform `T=1.0`) + **`REASONING_EFFORT=max`** + **`--prompt-cache-disk` OFF** (`0 B` inference SSD writes).
 
-**Unified Single-Weight Architecture:** Both **1× RTX 5090 (32 GB)** and **1× RTX PRO 6000 Blackwell (96 GB)** serve **single-weight `Inkling-2-Mini-Derisked` ONLY** (with its matched `incoai/Inkling-2-Mini-DFlash2` draft head). No dual-checkpoint ensembling is required or recommended for production deployment.
+**Unified Single-Weight Architecture:** **1× RTX 5090 (32 GB)**, **1× RTX PRO 6000 Blackwell (96 GB) / Colab G4**, and **Apple Silicon Mac (Metal 4)** all serve **single-weight `Inkling-2-Mini-Derisked` ONLY** (with its matched `incoai/Inkling-2-Mini-DFlash2` draft head). No dual-checkpoint ensembling is required or recommended for production deployment.
 
 All SM120 kernel optimizations listed below were verified on real Blackwell hardware (`1× RTX 5090 32 GB` and `1× RTX PRO 6000 96 GB`) with 100% `temperature=0.0` SHA-256 bit-exact parity checks and `2,875 / 2,875` passing Zig unit tests.
 
 ---
 
-## 1. Choosing Direct `v6p` (`auto`) vs. Optional Proxy (`unified_proxy_v6.2`)
+## 1. Choosing `4-fixed Minimal max` (Default) vs. Opt-In Consensus (`PROXY_MINIMAL_MODE=0`) vs. Direct
 
 | Mode | Recommended For | Key Trade-Offs |
 |---|---|---|
-| **Direct `v6p` (`--reasoning-effort auto`)** *(Default)* | Interactive coding, IDE/CLI agents, low-latency serving, single-pass workflows, and simplest ops (zero proxy hop) | Lowest wall-clock latency & token spend (`5/6 = 37/38 = 97.4%` on Mia [`local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) `CORE6` in `16.4m` on RTX PRO 6000, tying Sonnet 5.5 `high` — `5.44×` faster than Mia `v6h` `medium` and `2.07×` faster than Mia stock `medium`; `8/12 = 47/56 = 83.9%` Full Suite 12 in `21.4m` on RTX 5090; **`35/51 = 68.63%`** fresh-sandbox SWE-bench Pro V2 `HARD-51` at `1.008` calls/req, `854.3s` med trial wall `-36.6%` vs `v6p` v1, `272.3 tok/s` med decode), `99.97%` live `auto ↔ max` KV prefix invariance, native `0079` elastic thinking budget (`1024 -> 4096 -> 12288 -> full`). |
-| **Optional `unified_proxy_v6.py` (`v6.2`, `ALLOW_ARBITER=0`)** | Long autonomous multi-hour software engineering agents, closed-book math/logic verification (`run_python`), or ultra-long `>262K` trajectories | Adds KV-prefix-safe 4-tier routing (`adaptive_min_budget`), Quorum-2 semantic bash consensus on stuck/post-edit failures, Active Poll-Loop Breaker, watermark-quantized `>92%` context compaction, `LOOP_GUARD=1` rumination abort, and diff-aware Pre-Submit Audit (`max 2` intercepts) at moderate overhead (`~1.33–1.72` avg calls/req; `10/12 = 54/56 = 96.4%` Full Suite 12 on 6000, `4/6 = 36/38 = 94.7%` CORE6 in `17.2m` on 5090, `69/72 = 95.8%` on General-72, `21/24 = 87.5%` fresh-sandbox on Disjoint-Val24). Clients can still bypass proxy consensus per-request via `"model": "<id>-direct"`. |
-| **Lightweight Fallback (`verify_proxy_v34.py`)** | Minimal single-backend guardrails (Bearer auth, Loop-Guard, `>262K` compaction, 1× transient error/hollow retry) | Simpler legacy proxy without `0079` 4-tier routing or active poll-loop breaker. |
+| **`4-fixed Minimal max` (`PROXY_MINIMAL_MODE=1`, `REASONING_EFFORT=max`, `0069` OFF)** *(Release `1.0.0` Default)* | Production coding agents, SWE-bench / long trajectories, IDE/CLI agents, and zero-overhead daily serving across RTX 5090, RTX PRO 6000, Colab G4, and Apple Silicon Metal | Transparent 1-stream pass-through + live-calibrated `210K` watermark-quantized stale-reasoning compaction (preserving `msgs[0]` & first non-empty user prompt) + uniform `T=1.0` (`0069` OFF) + `0 B` inference SSD writes (`--prompt-cache-disk` OFF). Achieved **`39/51 (76.47%)`** (`39/49 = 79.59%` solvable excluding `teleport-7744f72c` & `flipt-c188284f` uncached Go modules in `no-network` containers; `14/15 = 93.3%` Stratified-15; `51/51` parity; `0` infra fails; `96.14%` KV hit; disclosed `command_timeout=300s`) on SWE-bench Pro V2 `HARD-51`. |
+| **Opt-in Consensus (`PROXY_MINIMAL_MODE=0` / `--consensus-mode`, `ALLOW_ARBITER=0`)** | Closed-book math/logic verification (`run_python`), or optional multi-sample Quorum-2 bash consensus | Enables 4-tier routing, Quorum-2 consensus with anti-loop escape (`DISABLE_STUCK_QUORUM=1`), and `run_python` verification (`69/72` on General-72, `10/12 = 54/56` Suite 12 on 6000, `21/24` Disjoint-Val24; M5 Max Metal Gate M1 `70/72` Inkling-2-Mini / `71/72` Qwen4 Base / `68/72` Cyber-Frost). On `mac-metal`, uses serial `N=2` (`CONSENSUS_MAX_PARALLEL=1`) and skips `logprobs=True` for `qwen4_moe`. |
+| **Direct Engine (`docker-compose.direct.yml` or `<model>-direct`)** | Zero proxy hop (pure `v6p.1` engine only, `max` or `auto`) | Lowest single-call latency (`35/51` Direct `auto` HARD-51, `5/6 = 37/38` CORE6 in `16.4m` on 6000); no `210K` stale-reasoning compaction. |
+| **Lightweight Fallback (`verify_proxy_v34.py`)** | Legacy minimal single-backend guardrails | Retained for reference; superseded by `unified_proxy_v6.py` (`v6.4.1`) in `PROXY_MINIMAL_MODE=1`. |
 
 ---
 
-## 2. Ordered Engine Patch Stack (`patches/`, 18 Patches)
+## 2. Ordered Engine Patch Stack (`patches/`, 19 Patches)
 
 See [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) for the exact sequential apply order on top of the TensorFold `v3.5` + `shared-kv-v6h` (`0054`–`0061`) base tree (excluding rejected `0064`), and verify integrity with:
 
@@ -27,19 +28,20 @@ cd patches && sha256sum -c SHA256SUMS.txt   # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
 Key additions over `v6h` (`0054`–`0061`):
-- **`0062` + `0072`:** Suffix-lookup + DFlash2 hybrid speculation (`+36.7–40.7%` codebase edit speed, bit-exact) + multi-threaded `pread` NVMe KV restore (`10.89×` vs 160K cold prefill).
-- **`0063`:** Content-addressed persistent NVMe KV cache across restarts (opt-in via `TF_INKLING2_KV_DISK_DIR`).
-- **`0067`–`0077`:** Verified SM120 decode & prefill kernels (`SLIDING_V2=1`, `CONV_V2=1`, `QKV_V2=1`, `COMBINE_V2=1`, `QMMF_HALF_BELOW=600`, dynamic `PROMPT_ROWS`, two-phase `ANSWER_TEMP=0.0`, self-healing CUDA graph cache `0075` with `WIDE_GRAPH_CAP=48` eliminating `GraphNotPermitted`).
+- **`0062` + `0072`:** Suffix-lookup + DFlash2 hybrid speculation (`+36.7–40.7%` codebase edit speed, bit-exact) + multi-threaded `pread` NVMe KV restore (`10.89×` vs 160K cold prefill; opt-in only, OFF by default for `0 B` SSD writes).
+- **`0063`:** Content-addressed persistent NVMe KV cache across restarts (opt-in via `TF_INKLING2_KV_DISK_DIR`; OFF by default).
+- **`0067`–`0077`:** Verified SM120 decode & prefill kernels (`SLIDING_V2=1`, `CONV_V2=1`, `QKV_V2=1`, `COMBINE_V2=1`, `QMMF_HALF_BELOW=600`, dynamic `PROMPT_ROWS`, self-healing CUDA graph cache `0075` with `WIDE_GRAPH_CAP=48` eliminating `GraphNotPermitted`). Patch `0069` (`TF_INKLING2_ANSWER_TEMP`) is intentionally **UNSET / OFF by default** for uniform `T=1.0`.
 - **`0070` + `0078`:** Soft thinking landing (`thinking_budget = max_tokens - reserve`) without clamping early-ending answers.
 - **`0079` (v2):** Native `reasoning_effort="auto"` (KV-prefix-safe `max` chat template + in-stream draft-confidence & backtracking-cue tier promotion + per-request `adaptive_min_budget`).
 - **`0080`:** Fixes Zig 0.14/0.17 typed slice coercion (`&[_]u32{...}`) in `zig/src/core/lanes/stream.zig` so the full Zig test suite passes cleanly (`2,875 / 2,875`).
+- **`0081` (`v6p.1`):** Clean `0055`/`0079` `auto` KV prefix preservation (`first_forced_at` / `shouldKeepDecoded` reply-keep gate skipping post-decode snapshots on forced warn/wrap/loop/length turns), general tool-call wrap, unconditional `think_start`, and internal chosen-token NLL (with BV `in_cand` guard).
 
 ---
 
 ## 3. Profile A — 1× RTX 5090 (32 GB VRAM, SM120, 170 SMs)
 
 - **Weights:** `Inkling-2-Mini-Derisked` + matched `Inkling-2-Mini-DFlash2` draft head (single-weight ONLY)
-- **Server CLI flag:** `--reasoning-effort auto` (alongside your model/draft paths, `--port 8899`, and `--parallel 4`)
+- **Server CLI flag:** `--reasoning-effort max` (alongside your model/draft paths, `--port 8899`, and `--parallel 4`; `--prompt-cache-disk` OFF for `0 B` SSD writes)
 
 ### Pure Direct `v6p` Engine `.env` (RTX 5090 32 GB)
 
@@ -93,29 +95,34 @@ TF_INKLING2_LOOP_DOWN_V2=0
 TF_INKLING2_SUFFIX_SPEC=1
 TF_INKLING2_SUFFIX_MAX_DRAFT=11
 
-# --- Native Adaptive Effort + Soft Think Landing + Two-Phase Answer Temp (0079 + 0070 + 0078 + 0069) ---
-# Also pass `--reasoning-effort auto` on the tensorfold server CLI.
+# --- Native Adaptive Effort + Soft Think Landing (0079 + 0081 + 0070 + 0078; 0069 ANSWER_TEMP intentionally UNSET / uniform T=1.0) ---
+# Pass `--reasoning-effort max` on the tensorfold server CLI for 4-fixed Minimal max (or `auto` for elastic effort).
 TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT=max
 TF_INKLING2_ADAPTIVE_CONF_THR=0.75
 TF_INKLING2_ADAPTIVE_CUE_THR=1
 TF_INKLING2_AUTO_THINK_LANDING=1
 TF_INKLING2_AUTO_ANSWER_RESERVE=4096
-TF_INKLING2_ANSWER_TEMP=0.0
+# Keep TF_INKLING2_ANSWER_TEMP UNSET (uniform T=1.0).
 
-# --- Optional: Persistent NVMe KV Cache Across Restarts (0063 + 0072b) ---
+# --- Optional: Persistent NVMe KV Cache Across Restarts (0063 + 0072b; OFF by default -> 0 B SSD writes) ---
 # Enables ~4.9 GB/s cold restore (10.89x faster than 160K cold prefill):
 # TF_INKLING2_KV_DISK_DIR=/var/cache/inkling2-kv
 # TF_INKLING2_KV_DISK_GIB=64
 TF_INKLING2_NVME_IO_THREADS=8
 ```
 
-### Optional `unified_proxy_v6.py` (`v6.2`) Launch (RTX 5090)
+### Default `unified_proxy_v6.py` (`v6.4.1`, `4-fixed Minimal max`) Launch (RTX 5090)
 
 ```bash
 export TENSORFOLD_API_KEY="<SET_YOUR_API_KEY>"
-export ALLOW_ARBITER=0
+export PROXY_MINIMAL_MODE=1
 export CONTEXT_COMPACT=1
+export CONTEXT_COMPACT_TOKEN_LIMIT=210000
 export CONTEXT_WINDOW=262144
+export PRESUBMIT_SPEC_CRITIQUE=0
+export BG_DETACH_PENALTY=0
+export DISABLE_STUCK_QUORUM=1
+export ALLOW_ARBITER=0
 export LOOP_GUARD=1
 
 python3 proxy/unified_proxy_v6.py \
@@ -131,7 +138,7 @@ python3 proxy/unified_proxy_v6.py \
 ## 4. Profile B — 1× RTX PRO 6000 (96 GB VRAM, SM120, 188 SMs)
 
 - **Weights:** `Inkling-2-Mini-Derisked` + matched `Inkling-2-Mini-DFlash2` draft head (single-weight ONLY — identical weights & behavior to RTX 5090, with full-VRAM KV pool and 188-SM occupancy tuning)
-- **Server CLI flag:** `--reasoning-effort auto` (alongside your model/draft paths, `--port 8889`, and `--parallel 8`)
+- **Server CLI flag:** `--reasoning-effort max` (alongside your model/draft paths, `--port 8889`, and `--parallel 8`; `--prompt-cache-disk` OFF for `0 B` SSD writes)
 
 ### Pure Direct `v6p` Engine `.env` (RTX PRO 6000 96 GB)
 
@@ -172,30 +179,35 @@ TF_INKLING2_LOOP_DOWN_V2=0
 TF_INKLING2_SUFFIX_SPEC=1
 TF_INKLING2_SUFFIX_MAX_DRAFT=15
 
-# --- Native Adaptive Effort + Soft Think Landing + Two-Phase Answer Temp (0079 + 0070 + 0078 + 0069) ---
-# Also pass `--reasoning-effort auto` on the tensorfold server CLI.
+# --- Native Adaptive Effort + Soft Think Landing (0079 + 0081 + 0070 + 0078; 0069 ANSWER_TEMP intentionally UNSET / uniform T=1.0) ---
+# Pass `--reasoning-effort max` on the tensorfold server CLI for 4-fixed Minimal max (or `auto` for elastic effort).
 TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT=max
 TF_INKLING2_ADAPTIVE_CONF_THR=0.75
 TF_INKLING2_ADAPTIVE_CUE_THR=1
 TF_INKLING2_AUTO_THINK_LANDING=1
 TF_INKLING2_AUTO_ANSWER_RESERVE=4096
-TF_INKLING2_ANSWER_TEMP=0.0
+# Keep TF_INKLING2_ANSWER_TEMP UNSET (uniform T=1.0).
 
-# --- Optional: Persistent NVMe KV Cache Across Restarts (0063 + 0072b) ---
+# --- Optional: Persistent NVMe KV Cache Across Restarts (0063 + 0072b; OFF by default -> 0 B SSD writes) ---
 # Uncomment if local NVMe persistence is desired:
 # TF_INKLING2_KV_DISK_DIR=/var/cache/inkling2-kv
 # TF_INKLING2_KV_DISK_GIB=64
 TF_INKLING2_NVME_IO_THREADS=8
 ```
 
-### Optional `unified_proxy_v6.py` (`v6.2`) Launch (RTX PRO 6000 — Single-Weight)
+### Default `unified_proxy_v6.py` (`v6.4.1`, `4-fixed Minimal max`) Launch (RTX PRO 6000 — Single-Weight)
 
 ```bash
 export TENSORFOLD_API_KEY="<SET_YOUR_API_KEY>"
+export PROXY_MINIMAL_MODE=1
+export CONTEXT_COMPACT=1
+export CONTEXT_COMPACT_TOKEN_LIMIT=210000
+export CONTEXT_WINDOW=262144
+export PRESUBMIT_SPEC_CRITIQUE=0
+export BG_DETACH_PENALTY=0
+export DISABLE_STUCK_QUORUM=1
 export ALLOW_ARBITER=0
 export NONTOOL_FAST_RTOK_6000=4096
-export CONTEXT_COMPACT=1
-export CONTEXT_WINDOW=262144
 export LOOP_GUARD=1
 
 python3 proxy/unified_proxy_v6.py \
@@ -205,6 +217,19 @@ python3 proxy/unified_proxy_v6.py \
   --backend http://127.0.0.1:8889 \
   --engine-has-0079 1
 ```
+
+---
+
+## 4C. Profile C — Apple Silicon Metal (128 GiB M5 Max, Native macOS, `0 B` SSD Writes)
+
+See [`mac-metal/README.md`](mac-metal/README.md) and [`mac-metal/profiles/`](mac-metal/profiles/) (`inkling2-mini-derisked.env`, `cyber-frost-35b.env`, `qwen4-35b-a3b-base.env`). Launch cleanly with:
+
+```bash
+./mac-metal/serve_metal.sh start inkling2-mini-derisked --tf-bin /path/to/tensorfold-native
+```
+
+- `inkling2-mini-derisked.env`: `REASONING_EFFORT="max"`, `ENGINE_HAS_0079="1"`, `PROXY_MINIMAL_MODE="1"`, `CONTEXT_COMPACT_TOKEN_LIMIT="210000"`, `TF_INKLING2_ANSWER_TEMP` unset, `--prompt-cache-gib 8`, `--prompt-cache-disk` OFF (`0 B` SSD writes).
+- `cyber-frost-35b.env` & `qwen4-35b-a3b-base.env`: `WEIGHTS_GIB="30"` (actual `25–27 GiB` footprint), `REASONING_EFFORT="xhigh"`, `PROXY_MINIMAL_MODE="1"`, `qwen4_moe` skips implicit `logprobs=True` (zero HTTP 400 retries).
 
 > **Note:** Leave `SECONDARY_BACKEND` / `--secondary-backend` unset so `unified_proxy_v6.py` runs in single-weight `Inkling-2-Mini-Derisked` mode (`dual_checkpoint_enabled=false`). Use `"model": "Inkling-2-Mini-Derisked-direct"` on any request to bypass proxy consensus and stream straight from the `v6p` engine.
 
@@ -235,4 +260,6 @@ python3 proxy/unified_proxy_v6.py \
 | `TF_INKLING2_LOOP_LIN_V2` | `0` | `0077` regressed `-0.57%` on 6000 (`188 SMs`). |
 | `TF_INKLING2_LOOP_DOWN_V2` | `0` | `0077` regressed `-11.46%` on 6000 (`188 SMs`). |
 | `ALLOW_ARBITER` | `0` | Uncached 3-way LLM arbiter added latency without net accuracy gain; `v6.2` resolves splits deterministically in `0.00s`. |
+| `TF_INKLING2_ANSWER_TEMP` | **UNSET** | `0069` two-phase greedy answer temp is OFF by default in `4-fixed Minimal max` so thinking and answer share uniform `T=1.0`. |
+| `TF_INKLING2_KV_DISK_DIR` / `--prompt-cache-disk` | **UNSET / OFF** | Keeps inference SSD writes at `0 B` by default (opt-in only if cold-restart NVMe persistence is explicitly needed). |
 | `TF_INKLING2_OP_PROFILE` / `*_TRACE` / `*_CHECK` | **UNSET** | Diagnostic / parity-check hooks only; keep unset in production. |

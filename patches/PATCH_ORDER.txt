@@ -1,4 +1,4 @@
-# Inkling-2-Mini v6p Ordered Engine Patch Stack (18 Patches)
+# Inkling-2-Mini v6p.1 Ordered Engine Patch Stack (19 Patches)
 # Apply sequentially (`git apply` / `patch -p1`) in exact order on top of the
 # TensorFold v3.5 + shared-kv-v6h (0054-0061) base tree (rejected 0064 omitted).
 
@@ -20,3 +20,4 @@
 16  0078-v6o-fix-auto-answer-max.patch       Removes 0070 artificial answer_max=4096 clamp so early-ending thoughts keep full max_tokens headroom
 17  0079-v6p-adaptive-effort-budget.patch    Native reasoning_effort="auto" (KV-prefix-safe max template + dynamic uncertainty/cue tier promotion)
 18  0080-v6p-fix-stream-test-slice.patch     Fixes Zig 0.14 typed slice coercion (&[_]u32{...}) in stream.zig adaptive effort unit tests (2,875/2,875 PASS)
+19  0081-v6p1-clean-auto-kv-and-nll.patch    v6p.1 clean 0055/0079 auto KV prefix preservation (first_forced_at/shouldKeepDecoded), general tool-call wrap, unconditional think_start, internal chosen-token NLL (BV in_cand guard)

@@ -9,18 +9,23 @@
 #
 # From the Inkling checkout, set SWEBENCH_ROOT to your SWE-bench Pro checkout.
 # If installed under its local_configs/ directory, the wrapper infers that root.
-# Examples (after setting SWEBENCH_ROOT):
-#   # 1) Colab G4 endpoint (HARD-51, 2 parallel containers on local Docker):
-#   OPENAI_API_BASE=http://127.0.0.1:8888/v1 OPENAI_API_KEY=... \
-#     ./swebench/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked sbp-g4-base datasets/hard51 2 docker
+# Command timeout (passed to HostMiniSweAgent as --ak command_timeout=<sec>):
+#   COMMAND_TIMEOUT=300 (default): Disclosed Track-2 default (prevents 60s compile/test kills on heavy builds;
+#     used for the verified 39/51 = 76.47% HARD-51 record — always disclose alongside stock 60s numbers!).
+#   COMMAND_TIMEOUT=60: Strict Track-1 stock parity (exact Scale SWE-bench Pro V2 default command_timeout=60s).
 #
-#   # 2) Bare-metal / local GPU endpoint (single task test):
-#   OPENAI_API_BASE=http://127.0.0.1:8899/v1 OPENAI_API_KEY=... \
-#     ./swebench/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked sbp-local-test datasets/hard51 1 docker -i <instance_id>
+# Examples (after setting SWEBENCH_ROOT):
+#   # 1) Disclosed Track-2 default (COMMAND_TIMEOUT=300):
+#   OPENAI_API_BASE=http://127.0.0.1:8888/v1 OPENAI_API_KEY=... \
+#     ./swebench/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked sbp-v6p1-max datasets/hard51 2 docker
+#
+#   # 2) Strict Track-1 stock parity (COMMAND_TIMEOUT=60):
+#   COMMAND_TIMEOUT=60 OPENAI_API_BASE=http://127.0.0.1:8888/v1 OPENAI_API_KEY=... \
+#     ./swebench/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked sbp-v6p1-stock60 datasets/hard51 2 docker
 #
 #   # 3) Authoritative fresh-sandbox re-grade (from the SWE-bench Pro checkout):
 #   PYTHONPATH=v2/tooling .venv/bin/harbor run -p datasets/hard51 -e docker -n 2 \
-#     -a patch_replay:PatchReplayAgent -m replay --ak source_job=jobs/sbp-g4-base --job-name sbp-g4-base-regrade
+#     -a patch_replay:PatchReplayAgent -m replay --ak source_job=jobs/sbp-v6p1-max --job-name sbp-v6p1-max-regrade
 set -euo pipefail
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)"
 ROOT="${SWEBENCH_ROOT:-$SCRIPT_DIR/..}"
@@ -49,6 +54,7 @@ fi
 export OPENAI_API_BASE="${OPENAI_API_BASE:?Set OPENAI_API_BASE (e.g. http://127.0.0.1:8888/v1)}"
 export OPENAI_API_KEY="${OPENAI_API_KEY:?Set OPENAI_API_KEY}"
 export PYTHONPATH="$ROOT/v2/tooling:${PYTHONPATH:-}"
+COMMAND_TIMEOUT="${COMMAND_TIMEOUT:-300}"
 unset DOCKER_DEFAULT_PLATFORM || true
 
 # Pre-pull linux/amd64 task images when running local Docker on arm64 Macs
@@ -83,5 +89,6 @@ exec "$ROOT/.venv/bin/harbor" run \
   -a host_mini_swe:HostMiniSweAgent \
   -m "$MODEL" \
   --ak "config_file=$SCRIPT_DIR/mini_inkling_local.yaml" \
+  --ak "command_timeout=$COMMAND_TIMEOUT" \
   --job-name "$JOB_NAME" \
   "$@"

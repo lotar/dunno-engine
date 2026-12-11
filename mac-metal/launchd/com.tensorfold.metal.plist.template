@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Optional macOS LaunchAgent template for native Apple Silicon Metal serving.
+  Disabled by default: copy to ~/Library/LaunchAgents/com.tensorfold.metal.plist,
+  replace __REPO_ROOT__, __PROFILE__, __TF_BIN__, and __HOME__ (your $HOME path),
+  then load explicitly with:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.tensorfold.metal.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tensorfold.metal</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__REPO_ROOT__/mac-metal/serve_metal.sh</string>
+        <string>fg</string>
+        <string>__PROFILE__</string>
+        <string>--tf-bin</string>
+        <string>__TF_BIN__</string>
+    </array>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+    <key>WorkingDirectory</key>
+    <string>__REPO_ROOT__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__HOME__/.cache/inkling2-mac-metal/launchd.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/.cache/inkling2-mac-metal/launchd.stderr.log</string>
+</dict>
+</plist>

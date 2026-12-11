@@ -1,8 +1,8 @@
-# Inkling-2-Mini `v6p` + `unified_proxy_v6.2` — Verified Benchmarks
+# Inkling-2-Mini `v6p.1` + `unified_proxy_v6.4.1` — Verified Benchmarks
 
-Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **`TensorFold v6p`** (`patches/0062`–`0080`, excluding rejected `0064`) and **`unified_proxy_v6.py` (`v6.2`, `ALLOW_ARBITER=0`)**.
+Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **`TensorFold v6p.1`** (`patches/0062`–`0081`, excluding rejected `0064`; Apple Silicon Metal commit `0dd1753d4`) and **`unified_proxy_v6.py` (`v6.4.1`, `4-fixed Minimal max` default)**, alongside historical `v6p` / `v6g` / `v6o` baselines.
 
-Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, and **reasoning effort**. All evaluations below are complete and verified.
+Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, **reasoning effort**, and **harness disclosure** (e.g., `command_timeout=300s` vs. stock `60s`). All evaluations below are complete and verified.
 
 ---
 
@@ -99,16 +99,33 @@ Stock `mini-swe-agent 2.4.6` with **authoritative fresh-sandbox `PatchReplayAgen
 
 ## 4. SWE-bench Pro V2 `HARD-51` (Authoritative Fresh-Sandbox `PatchReplayAgent`)
 
-All `HARD-51` results below use stock `mini-swe-agent 2.4.6` (`step_limit=120`) with **authoritative fresh-sandbox `PatchReplayAgent`** re-grading (zero in-place contamination, zero hidden-test leakage):
+All `HARD-51` results below use stock `mini-swe-agent 2.4.6` with **authoritative fresh-sandbox `PatchReplayAgent`** re-grading (zero in-place contamination, zero hidden-test leakage). Our new winning default (`4-fixed Minimal max`) sets `step_limit=0`, `reasoning_effort=max`, `0069` `ANSWER_TEMP` OFF (uniform `T=1.0`), `PROXY_MINIMAL_MODE=1`, and `CONTEXT_COMPACT_TOKEN_LIMIT=210000`:
 
-| Stack | Hardware | Weights | Effort | Fresh-Sandbox Score | Live Decode / Telemetry |
+| Stack | Hardware | Weights | Effort | Fresh-Sandbox Score | Live Decode / Telemetry & Harness Disclosure |
 |---|---|---|---|---:|---|
-| Published `v6g` (`+clamp`) | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `max` | **`37 / 51 (72.55%)`** | `194 tok/s` med decode, `0.250s` med TTFT, `98.81%` KV hit |
+| **`4-fixed Minimal max` (`v6p.1-r2` + `v6.4.1 Minimal 210K` + `0069` OFF)** *(Release `1.0.0` Default)* | **1× RTX PRO 6000 (96 GB) / SM120** | **`Inkling-2-Mini-Derisked`** | **`max`** | **`39 / 51 (76.47%)`** | **`39 / 49 (79.59%)`** solvable\*; **`14 / 15 (93.3%)`** Stratified-15; **`51 / 51` shared=fresh parity**; **`0` infra fails**; **`96.14%` KV hit**. *Disclosure:* Run with `command_timeout=300s` (Disclosed Track-2 default; pass `COMMAND_TIMEOUT=60` for strict Track-1 stock parity) + `210K` watermark-quantized stale-reasoning compaction (`msgs[0]` & `msgs[first_user_idx]` preserved) vs. Sonnet 5.5 stock `60s` (`36/51`). |
+| Published `v6g` (`+clamp`) | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `max` | **`37 / 51 (72.55%)`** | `194 tok/s` med decode, `0.250s` med TTFT, `98.81%` KV hit (`step_limit=120`) |
 | `v6o + verify_proxy_v34` | 1× RTX 5090 (32 GB) | `Inkling-2-Mini-Derisked` | `max` | **`36 / 51 (70.59%)`** | **`263.5 tok/s`** med decode (`+35.8%` vs `v6g`; Batch 2 `272.7 tok/s = +40.6%`), **`0.192s`** med TTFT, `97.6%` token-weighted KV hit, `0` `GraphNotPermitted`, `0` errors |
 | `v6p` v1 (`unified_proxy_v6`) | 1× RTX 5090 + RTX PRO 6000 | `Inkling-2-Mini-Derisked` | `auto` | **`36 / 51 (70.59%)`** | Ties Sonnet 5.5 `xhigh`; `v6.2` 6-task regression canary recovered `0/6` v1 regressions (`3/3` on 5090 `-31.7%` wall; `-56.5%` wall on long-trajectory compaction fix; `0` arbiters) |
-| *Cloud reference (Scale V2)* | Cloud | **Claude Sonnet 5.5** | `xhigh` | **`36 / 51 (70.59%)`** | Official Scale SWE-bench Pro V2 leaderboard (`mini-swe-agent`) |
+| *Cloud reference (Scale V2)* | Cloud | **Claude Sonnet 5.5** | `xhigh` | **`36 / 51 (70.59%)`** | Official Scale SWE-bench Pro V2 leaderboard (`mini-swe-agent`, stock `command_timeout=60s`) |
 | Stock TensorFold `v3.5` | 1× RTX PRO 6000 (96 GB) | `Inkling-2-Mini` (base) | `max` | `34 / 51 (66.67%)` | `3` timeouts, `2` `BadRequestError` |
 | **`v6p` Direct (`auto`, ZERO proxy)** | **1× RTX 5090 (26) + 1× RTX PRO 6000 (25)** | **`Inkling-2-Mini-Derisked`** | **`auto`** | **`35 / 51 (68.63%)`** | **`1.008` calls/req** (`4,943` passthrough, `0` arbiters/compactions), **`51/51` shared=fresh parity**, **`0` infra exceptions**; **`854.3s` med trial wall** (`-36.6%` vs `v6p` v1, `-13.3%` vs `v6o`), **`800.8s` med agent wall** (`-34.2%` vs `v6p` v1, `-17.1%` vs `v6o`). 5090 half: **`20/26 (76.92%)`** (`272.3 tok/s` med decode, `209 ms` TTFT, `98.37%` KV hit, `0` `GraphNotPermitted`); 6000 half: **`15/25 (60.00%)`** (ties `v6o` `15/25`). **`+1`** vs Stock TF `v3.5`, within `1` task of `v6o` / Sonnet 5.5 `xhigh` with ZERO proxy overhead, **`+8`** vs Haiku 5.5 (`27/51`), and **`+2` (`19/24` vs `17/24`, `0` regressions)** ahead of `v6.2` `pass@1` on the 24-task overlap. |
+
+> **\*Solvable denominator footnote (`39/49 = 79.59%`):** Excludes 2 upstream-unsolvable tasks (`teleport-7744f72c` and `flipt-c188284f`) whose stock `no-network` containers lack cached Go modules required to build/test.
+
+---
+
+## 4B. Apple Silicon M5 Max Metal 3-Way Gate M1 (`0 B` SSD Writes)
+
+Evaluated natively on **Apple M5 Max (128 GiB unified RAM)** via `mac-metal/serve_metal.sh` with `--prompt-cache-disk` OFF (`0 B` inference SSD writes). All 3 Gate M1 runs below executed in **serial consensus mode (`PROXY_MINIMAL_MODE=0`)**:
+
+| Model / Profile | Exact Metal Commit & Proxy | Draft Mode | Effort | `General-72` | Unseen-24 | Mia `CORE6` (Total / Agentic-5) | Notes |
+|---|---|---|---|---:|---:|---:|---|
+| **`Inkling-2-Mini-Derisked`** | Metal `v6p` (`019f12efd`) + `unified_proxy_v6.4` (`PROXY_MINIMAL_MODE=0`) | `--drafter` (DFlash2) | `auto` | **`70 / 72 (97.22%)`** (`46/48` + `24/24`) | **`24 / 24 (100.0%)`** | `4/6` (`31/38 = 81.6%` total; **`4/5 = 31/32 = 96.9%`** agentic-5) | `0/6` single-shot `ss_be_cron_parser` under `019f12efd`; `0 B` SSD writes |
+| **`Qwen4-35B-A3B-NVFP4` (Base)** | Metal `v6p` (`019f12efd`) + `unified_proxy_v6.4.1` (`PROXY_MINIMAL_MODE=0`) | `--mtp-drafts 1` (native MTP) | `xhigh` | **`71 / 72 (98.61%)`** (`48/48` + `23/24`) | `23 / 24 (95.8%)` | `2/6` (`33/38 = 86.8%` total; `2/5 = 29/32 = 90.6%` agentic-5) | ModelOpt 0.48.0 official quant (`WEIGHTS_GIB=30`, actual `25–27 GiB`), `0 B` SSD writes |
+| **`Cyber-Frost-35B-NVFP4`** | Metal (`05a87be94`) + `unified_proxy_v6.4` (`PROXY_MINIMAL_MODE=0`) | **`--drafter` (DFlash2)** | `xhigh` | **`68 / 72 (94.44%)`** (`45/48` + `23/24`) | `23 / 24 (95.8%)` | `2/6` (`29/38 = 76.3%` total; `2/5 = 29/32 = 90.6%` agentic-5) | Derisked Qwen4-35B-A3B (`WEIGHTS_GIB=30`, actual `25–27 GiB`), `0 B` SSD writes |
+
+> **Release `1.0.0` Metal `v6p.1` (`0dd1753d4`) verification status:** The canonical `1.0.0` Metal binary (`0dd1753d4`, SHA-256 `81487d48473b...`) has passed live M5 Max smoke verification (`60.7 tok/s` `max` completion, `99.28%` Turn-2 post-wrap KV hit / `99.51%` Turn-1 prefix retention, `0.256s` warm TTFT, `0 B` SSD writes) and has **not yet re-run full Gate M1**.
 
 > **Split & variance note:**
 > - **Why `20/26 (76.92%)` vs `15/25 (60.00%)`:** The 26/25 split was balanced by repository count rather than prior difficulty, giving the 6000 half `2×` as many historically `0/3` always-fail tasks (`6` vs `3`) and `5` fewer `3/3` always-pass tasks (`12` vs `17`). When the RTX 5090 ran all 51 tasks alone (`v6o`), it scored **`21/26 (80.8%)`** vs **`15/25 (60.0%)`** on those exact same two halves (prior 3-run average: `76.9%` vs `65.3%`; two-sided Fisher's exact `p = 0.237`).
@@ -118,17 +135,17 @@ All `HARD-51` results below use stock `mini-swe-agent 2.4.6` (`step_limit=120`) 
 
 ## 5. Exact Reproduction Commands
 
-### 5.1 Build the `TensorFold v6p` Container Image
+### 5.1 Build the `TensorFold 1.0.0` (`v6p.1`) Container Image
 
 ```bash
-# Verify patch checksums first
+# Verify patch checksums first (all 19 patches 0062..0081 + PATCH_ORDER.txt)
 (cd patches && sha256sum -c SHA256SUMS.txt)
 
-# Native SM120 build on RTX 5090 / RTX PRO 6000 host -> tensorfold-inkling2:shared-kv-v6p
-./scripts/build_v6p.sh
+# Native SM120 build on RTX 5090 / RTX PRO 6000 host -> tensorfold-inkling2:1.0.0
+./scripts/build_v6p1.sh
 
-# Or portable x86_64_v3 build + tarball export
-./scripts/build_v6p.sh --cpu x86_64_v3 --export-tarball
+# Or portable x86_64_v3 build + tarball export (with automated 0-zmm & GLIBC<=2.34 gates)
+./scripts/build_v6p1.sh --cpu x86_64_v3 --export-tarball colab/cache/tensorfold-sm120-1.0.0.tar.gz
 ```
 
 ### 5.2 Launch Single-Weight `Inkling-2-Mini-Derisked` Stack
@@ -158,16 +175,16 @@ python3 -B swebench/test_verify_regrade.py
 ### 5.4 Run Mia [`local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) (`Suite 12` / `CORE6`)
 
 ```bash
-# Point OPENAI_API_BASE at your local proxy (:8897 on 5090 or :8888 on 6000)
-# Use "Inkling-2-Mini-Derisked-direct" for Direct v6p auto, or "Inkling-2-Mini-Derisked" for v6p + unified_proxy_v6.2
+# Point OPENAI_API_BASE at your local proxy (:8897 on 5090, :8888 on 6000, or :8891 on Metal)
+# Use "Inkling-2-Mini-Derisked-direct" for Direct engine, or "Inkling-2-Mini-Derisked" for Unified Proxy v6.4.1
 git clone https://github.com/MiaAI-Lab/local-coding-eval.git
 cd local-coding-eval
 
 OPENAI_API_KEY="$TENSORFOLD_API_KEY" \
 python3 eval.py \
   --base-url http://127.0.0.1:8888/v1 \
-  --model Inkling-2-Mini-Derisked-direct \
-  --reasoning-effort auto \
+  --model Inkling-2-Mini-Derisked \
+  --reasoning-effort max \
   --suite full
 ```
 
@@ -177,15 +194,16 @@ python3 eval.py \
 export OPENAI_API_BASE="http://127.0.0.1:8897/v1"
 export OPENAI_API_KEY="$TENSORFOLD_API_KEY"
 
-# 1. Generate patches with stock mini-swe-agent
+# 1. Generate patches with stock-parity mini-swe-agent
+#    COMMAND_TIMEOUT=300 (default, Disclosed Track-2) or COMMAND_TIMEOUT=60 (strict Track-1 stock parity)
 ./swebench/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked \
-  sbp-v6p-run datasets/pilot10 1 docker
+  sbp-v6p1-max datasets/pilot10 1 docker
 
 # 2. Authoritative fresh-sandbox PatchReplayAgent re-grade (inside SWE-bench_Pro-os checkout)
 PYTHONPATH=v2/tooling .venv/bin/harbor run -p datasets/pilot10 -e docker -n 1 \
   -a patch_replay:PatchReplayAgent -m replay \
-  --ak source_job=jobs/sbp-v6p-run \
-  --job-name sbp-v6p-run-regrade
+  --ak source_job=jobs/sbp-v6p1-max \
+  --job-name sbp-v6p1-max-regrade
 ```
 
 ---

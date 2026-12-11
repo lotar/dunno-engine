@@ -1,8 +1,8 @@
 # inkling-2-mini-rtx
 
-**Turn a single NVIDIA RTX 5090 (32 GB) or RTX PRO 6000 Blackwell (96 GB) into a fast, crash-free local coding powerhouse running Inkling-2-Mini at full 262K context.**
+**Turn a single NVIDIA RTX 5090 (32 GB), RTX PRO 6000 Blackwell (96 GB), Google Colab G4, or Apple Silicon Mac (Metal 4) into a fast, crash-free local coding powerhouse running Inkling-2-Mini at full 262K context — with `0 B` inference SSD writes by default.**
 
-`inkling-2-mini-rtx` is a complete open-source inference recipe combining custom **TensorFold `v6p`** CUDA/Zig engine patches (`0054`–`0080`, excluding rejected `0064`), native **`--reasoning-effort auto`** (`0079`), SM120 Blackwell kernel speedups, persistent NVMe KV caching, and the stdlib-only **`unified_proxy_v6.py` (`v6.2`)** production proxy layer (plus optional Direct-mode override & lightweight fallback `verify_proxy_v34.py`) for **single-weight `Inkling-2-Mini-Derisked`** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 + Suffix-Lookup hybrid speculative decoding).
+`inkling-2-mini-rtx` (**Release [`1.0.0`](./VERSION)** — see [`VERSIONING.md`](./VERSIONING.md)) is a complete open-source inference recipe built around our verified winning default **`4-fixed Minimal max`** (**TensorFold `v6p.1-r2`** CUDA/Metal engine patches `0054`–`0081` excluding rejected `0064` + **`unified_proxy_v6.py` `v6.4.1` Minimal 210K** (`PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `PRESUBMIT_SPEC_CRITIQUE=0`, `BG_DETACH_PENALTY=0`, `DISABLE_STUCK_QUORUM=1`) + **`0069` OFF** (uniform `T=1.0`) + **`REASONING_EFFORT=max`** + **`--prompt-cache-disk` OFF**) for **single-weight `Inkling-2-Mini-Derisked`** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 + Suffix-Lookup hybrid speculative decoding) plus multi-model Metal support (`Qwen4-35B-A3B` / `Cyber-Frost-35B`).
 
 > **Built On / Credits:** Standing on the shoulders of open-source giants —
 > **[Ash](https://github.com/ashhart)** ([@ashxhart](https://x.com/ashxhart)) — original creator & author of [**TensorFold**](https://github.com/ashhart/TensorFold) ·
@@ -12,11 +12,19 @@
 
 ![1x RTX 5090 (32 GB) Beats Claude Sonnet 5.5 on SWE-bench Pro V2 HARD-51](docs/assets/rtx5090-hard51-vs-sonnet55.png)
 
-### Headline Verified Results (`v6p` + `unified_proxy_v6.2`)
+### Headline Verified Results (Release `1.0.0` — `4-fixed Minimal max`: `v6p.1-r2` + `unified_proxy_v6.4.1`)
 
-**Single-weight `Inkling-2-Mini-Derisked` ONLY** across both **1× RTX 5090 (32 GB)** and **1× RTX PRO 6000 (96 GB)** — full tables, telemetry, reproduction commands, and rejected optimizations are documented in **[`BENCHMARKS.md`](BENCHMARKS.md)** and **[`RECOMMENDED_ENV.md`](RECOMMENDED_ENV.md)**:
+**Single-weight `Inkling-2-Mini-Derisked` ONLY** across **1× RTX 5090 (32 GB)**, **1× RTX PRO 6000 (96 GB) / Colab G4**, and **Apple Silicon M5 Max Metal** — full tables, telemetry, disclosures, reproduction commands, and rejected optimizations are documented in **[`BENCHMARKS.md`](BENCHMARKS.md)**, **[`RECOMMENDED_ENV.md`](RECOMMENDED_ENV.md)**, and **[`VERSIONING.md`](VERSIONING.md)**:
 
-- **Pure `v6p` SM120 Engine Speed & Stability (100% `temp=0.0` SHA-256 bit-exact):**
+- **NEW SWE-bench Pro V2 `HARD-51` Record (`4-fixed Minimal max`, Fresh-Sandbox `PatchReplayAgent`):**
+  - **`39 / 51 (76.47%)`** (**`39 / 49 = 79.59%`** solvable\*; **`14 / 15 = 93.3%`** on Stratified-15; **`51 / 51`** shared=fresh parity; **`0`** infra fails; **`96.14%`** KV cache hit).
+  - *Mandatory disclosure:* Run with `command_timeout=300s` (Disclosed Track-2 default; pass `COMMAND_TIMEOUT=60` in `swebench/run_inkling_swebench.sh` for strict Track-1 stock parity) and `210K` watermark-quantized stale-reasoning compaction vs. Scale V2 **Claude Sonnet 5.5 `xhigh` (`36/51 = 70.59%`, stock `60s` timeout)**. \*The 2 excluded upstream-unsolvable tasks in `39/49` are `teleport-7744f72c` and `flipt-c188284f` (uncached Go modules in stock `no-network` containers).
+- **Apple Silicon M5 Max Metal 3-Way Gate M1 (Serial Consensus Mode `PROXY_MINIMAL_MODE=0`, `0 B` SSD writes):**
+  - **`Inkling-2-Mini-Derisked`** (`v6p` Metal `019f12efd` + `--drafter` DFlash2 + `v6.4` `auto`, `PROXY_MINIMAL_MODE=0`): **`70 / 72 (97.22%)`** General-72 (`46/48` + **`24 / 24 = 100%`** unseen-24); Mia `CORE6` `4/6` (`31/38 = 81.6%` total; **`4/5 = 31/32 = 96.9%`** agentic-5, `0/6` single-shot `ss_be_cron_parser`).
+  - **`Qwen4-35B-A3B-NVFP4` (Base)** (`v6p` Metal `019f12efd` + native `--mtp-drafts 1` + `v6.4.1` `xhigh`, `PROXY_MINIMAL_MODE=0`): **`71 / 72 (98.61%)`** General-72 (`48/48` + `23/24`); Mia `CORE6` `2/6` (`33/38 = 86.8%` total; `2/5 = 29/32 = 90.6%` agentic-5).
+  - **`Cyber-Frost-35B-NVFP4`** (Metal `05a87be94` + `--drafter` **`DFlash2`** + `v6.4` `xhigh`, `PROXY_MINIMAL_MODE=0`): **`68 / 72 (94.44%)`** General-72 (`45/48` + `23/24`); Mia `CORE6` `2/6` (`29/38 = 76.3%` total; `2/5 = 29/32 = 90.6%` agentic-5).
+  - *Release `1.0.0` Metal note:* The `1.0.0` (`v6p.1` `0dd1753d4`) Metal binary has passed live M5 Max smoke verification (`60.7 tok/s`, `99.28%` post-wrap KV hit, `0 B` SSD writes) and has not yet re-run full Gate M1.
+- **Pure `v6p` / `v6p.1` SM120 Engine Speed & Stability (100% `temp=0.0` SHA-256 bit-exact):**
   - **`321.1 tok/s`** `n=1` decode on RTX 5090 (**`+39.0%`** vs `v6h`), **`450–466 tok/s`** `n=2` agg. (**`+47.6%`** vs stock TF `v3.5`), **`597.5 tok/s`** `n=4` agg. on RTX PRO 6000 (**`+23.6%`** vs `v6g`).
   - **`446 tok/s` mean / `630 tok/s` peak** on codebase edits with Hybrid Suffix-Lookup + DFlash2 (`+40.7%` on 5090; `394 / 554 tok/s` `+36.7%` on 6000).
   - **`10.89×` faster 160K cold KV restore** from persistent NVMe cache (`1.086s` TTFT / `4.9 GB/s` vs `11.82s` cold prefill, `100%` SHA-256 bit-exact).
@@ -53,21 +61,21 @@ hf download Blackfrost-AI/Inkling-2-Mini-Derisked --local-dir ./models/Inkling-2
 hf download incoai/Inkling-2-Mini-DFlash2         --local-dir ./models/Inkling-2-Mini-DFlash2
 ```
 
-### Step 1 — Build the `TensorFold v6p` Container Image
+### Step 1 — Build the `TensorFold 1.0.0` (`v6p.1`) Container Image
 
-Builds `tensorfold-inkling2:shared-kv-v6p` by compiling TensorFold with MiaAI-Lab's `v3.5` foundation (`0001`–`0050`), our `v6h` base (`0054`–`0061`), and all 18 ordered `v6p` patches (`patches/0062`–`0080`, excluding rejected `0064`; verified against [`patches/SHA256SUMS.txt`](patches/SHA256SUMS.txt)):
+Builds `tensorfold-inkling2:1.0.0` (derived from root [`VERSION`](./VERSION)) by compiling TensorFold with MiaAI-Lab's `v3.5` foundation (`0001`–`0050`), our `v6h` base (`0054`–`0061`), and all 19 ordered `v6p.1` patches (`patches/0062`–`0081`, excluding rejected `0064`; verified against [`patches/SHA256SUMS.txt`](patches/SHA256SUMS.txt)) plus portable `x86_64_v3` `libtfgrammar.so` / codecs and automated `0-zmm` & `GLIBC<=2.34` gates on portable builds:
 
 ```bash
-# Native SM120 build on your RTX 5090 / RTX PRO 6000 host
-./scripts/build_v6p.sh
+# Native SM120 build on your RTX 5090 / RTX PRO 6000 host -> tensorfold-inkling2:1.0.0
+./scripts/build_v6p1.sh
 
-# Portable build (x86_64_v3) + tarball export for Intel/AMD servers & Google Colab G4
-./scripts/build_v6p.sh --cpu x86_64_v3 --export-tarball
+# Portable build (x86_64_v3, glibc<=2.34) + tarball export -> tensorfold-sm120-1.0.0.tar.gz
+./scripts/build_v6p1.sh --cpu x86_64_v3 --export-tarball colab/cache/tensorfold-sm120-1.0.0.tar.gz
 ```
 
 ### Step 2A — Launch on RTX 5090 (32 GB) — Proxy Mode (Default)
 
-Starts **`TensorFold v6p` (`auto`)** internally behind **Unified Proxy `v6.2`**, exposing a single production endpoint at `http://127.0.0.1:8897/v1`:
+Starts **`TensorFold v6p.1` (`max`, `0069` OFF)** internally behind **Unified Proxy `v6.4.1` (`PROXY_MINIMAL_MODE=1`, `210K` compaction)**, exposing a single production endpoint at `http://127.0.0.1:8897/v1`:
 
 ```bash
 cd rtx5090
@@ -79,7 +87,7 @@ docker compose logs -f
 
 ### Step 2B — Launch on RTX PRO 6000 (96 GB) — Proxy Mode (Default)
 
-Starts **`TensorFold v6p` (`auto`)** internally behind **Unified Proxy `v6.2`**, exposing a single production endpoint at `http://127.0.0.1:8888/v1`:
+Starts **`TensorFold v6p.1` (`max`, `0069` OFF)** internally behind **Unified Proxy `v6.4.1` (`PROXY_MINIMAL_MODE=1`, `210K` compaction)**, exposing a single production endpoint at `http://127.0.0.1:8888/v1`:
 
 ```bash
 cd rtx6000
@@ -89,31 +97,39 @@ docker compose up -d
 docker compose logs -f
 ```
 
-### Optional — Direct Mode (Engine Only, Zero Proxy)
+### Step 2C — Launch on Apple Silicon Mac (Metal 4, Native macOS, `0 B` SSD Writes)
 
-If you want lowest latency with zero proxy container (pure `v6p` `auto` engine only), start `tensorfold` using the provided `docker-compose.direct.yml` override instead of default `docker compose up -d`:
+Starts **`tensorfold-native` (`v6p.1-r2` Metal)** on `:8890` + **Unified Proxy `v6.4.1`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
 
 ```bash
-# Inside rtx5090/ (exposes http://127.0.0.1:8899/v1 only) or rtx6000/ (exposes http://127.0.0.1:8889/v1 only):
-docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d tensorfold
+./mac-metal/serve_metal.sh start inkling2-mini-derisked --tf-bin /path/to/tensorfold-native
+./mac-metal/serve_metal.sh health
 ```
 
-*(Tip: if you are already running default Proxy Mode, you can also bypass proxy consensus per request without restarting by passing `"model": "Inkling-2-Mini-Derisked-direct"`.)*
+*(See [`mac-metal/README.md`](mac-metal/README.md) for `cyber-frost-35b` and `qwen4-35b-a3b-base` profiles and `HOST_RAM_RULES` preflight details.)*
 
-> **Configuration Details:** See [`RECOMMENDED_ENV.md`](RECOMMENDED_ENV.md) for bare-metal `.env` blocks, exact SM120 cost curves, RTX 5090 vs. RTX PRO 6000 differences, and flags that must remain disabled/unset.
+### Optional — Direct Mode or Full Multi-Sample Consensus Mode (`PROXY_MINIMAL_MODE=0`)
+
+- **Direct Mode (engine only, zero proxy):** `docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d tensorfold` (or pass `"model": "Inkling-2-Mini-Derisked-direct"` per request).
+- **Opt-in Consensus Mode:** set `PROXY_MINIMAL_MODE=0` in `.env` (or pass `--consensus-mode` to `unified_proxy_v6.py`) to enable full 4-tier Quorum-2 semantic bash consensus and `run_python` verification.
+
+> **Configuration Details:** See [`RECOMMENDED_ENV.md`](RECOMMENDED_ENV.md) for bare-metal `.env` blocks, exact SM120 cost curves, RTX 5090 vs. RTX PRO 6000 vs. Apple Silicon Metal differences, and flags that must remain disabled/unset.
 
 ### Step 3 — Verify Everything
 
 ```bash
-# 1. Verify SHA-256 checksums of all 18 v6p patches
+# 1. Verify SHA-256 checksums of all 19 v6p.1 patches
 (cd patches && sha256sum -c SHA256SUMS.txt)
 
-# 2. Offline Python unit tests (Unified Proxy v6.2: 58 tests, Verify Proxy v3.4: 16 tests, legacy proxies: 14 tests)
+# 2. Offline Python unit tests (Unified Proxy v6.4.1: 128 tests, Metal preflight: 6 tests, SWE-bench runner & legacy proxies)
 python3 -B -I proxy/test_unified_proxy_v6.py
 python3 -B -I proxy/test_verify_proxy_v34.py
 python3 -B -I proxy/test_proxies.py
+python3 -B -I mac-metal/test_preflight_mac_mem.py
+python3 -B -I swebench/test_run_inkling_swebench.py
+python3 -B swebench/test_verify_regrade.py
 
-# 3. Live 6-gate E2E verifier against your running Proxy Mode stack (5090: :8897, 6000: :8888)
+# 3. Live 6-gate E2E verifier against your running Proxy Mode stack (5090: :8897, 6000: :8888, Metal: :8891)
 TENSORFOLD_API_KEY="$TENSORFOLD_API_KEY" \
   BASE_URL="http://127.0.0.1:8897" \
   MODEL="Inkling-2-Mini-Derisked" \
@@ -130,7 +146,7 @@ curl -s http://127.0.0.1:8897/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "Inkling-2-Mini-Derisked",
-    "reasoning_effort": "auto",
+    "reasoning_effort": "max",
     "messages": [{"role": "user", "content": "Write a concise Python LRU cache with TTL support."}],
     "temperature": 1.0,
     "top_p": 1.0,
@@ -140,27 +156,27 @@ curl -s http://127.0.0.1:8897/v1/chat/completions \
 
 ---
 
-## Architecture — What `v6p` + `unified_proxy_v6.2` Add
+## Architecture — What `v6p.1` + `unified_proxy_v6.4.1` Add
 
 ```text
 OpenAI Clients (Claude Code / Pi / Codex / mini-swe-agent / OpenHands / curl)
    │
-   ▼  Default Proxy Mode (:8897 on 5090 / :8888 on 6000)
-proxy/unified_proxy_v6.py (v6.2)
-   │  • KV-prefix-safe 4-tier routing (adaptive_min_budget), ALLOW_ARBITER=0 (0.00s tie-break)
-   │  • Quorum-2 Semantic Bash Consensus + Active Poll-Loop Breaker
-   │  • Watermark-Quantized >92% Context Compaction + Real-Time SSE Loop-Guard
-   │  • Diff-Aware Pre-Submit Audit (max 2 intercepts)
+   ▼  Default Proxy Mode (:8897 on 5090 / :8888 on 6000 / :8891 on Apple Silicon Metal)
+proxy/unified_proxy_v6.py (v6.4.1 — PROXY_MINIMAL_MODE=1 default, PROXY_MINIMAL_MODE=0 opt-in consensus)
+   │  • Default 4-fixed Minimal max: 1-stream transparent pass-through + 210K watermark-quantized
+   │    stale-reasoning compaction (preserving msgs[0] & msgs[first_user_idx]) + telemetry
+   │  • Opt-in Consensus Mode (PROXY_MINIMAL_MODE=0): KV-prefix-safe 4-tier routing, anti-loop escape,
+   │    Quorum-2 bash consensus, ALLOW_ARBITER=0, multi-model BackendCapabilities (inkling2 + qwen4_moe)
    │
-   ▼  Internal Docker Network (or Direct Mode via docker-compose.direct.yml on :8899 / :8889)
-TensorFold v6p Engine
+   ▼  Internal Docker Network / Localhost (:8899 on 5090 / :8889 on 6000 / :8890 on Metal)
+TensorFold v6p.1-r2 Engine (CUDA SM120 + Apple Silicon Metal 4)
       • Single-weight Inkling-2-Mini-Derisked + DFlash2 + Suffix-Lookup Hybrid Spec (0062+0072)
-      • Native reasoning_effort="auto" (0079, 99.97% KV invariance) + Soft Landing (0070+0078)
-      • SM120 SLIDING_V2 / CONV_V2 / QKV_V2 / COMBINE_V2 + Self-Healing Graph Cache (0075)
-      • Persistent NVMe KV Cache (0063+0072b, 4.9 GB/s) + BF16 Full-Attn KV (0058)
+      • Clean 0055/0079 auto KV prefix hygiene + chosen-token NLL (0081) + Soft Landing (0070+0078)
+      • Uniform T=1.0 (0069 ANSWER_TEMP OFF) + --prompt-cache-disk OFF default (0 B inference SSD writes)
+      • SM120 SLIDING_V2 / CONV_V2 / QKV_V2 / COMBINE_V2 + Self-Healing Graph Cache (0075) + BF16 Full-Attn KV (0058)
 ```
 
-See [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) for the full ordered patch table (`0062`–`0080`), [`BENCHMARKS.md`](BENCHMARKS.md) for all verified numbers and rejected experiments, and [`CHANGELOG.md`](CHANGELOG.md) for release history.
+See [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) for the full ordered patch table (`0062`–`0081`), [`BENCHMARKS.md`](BENCHMARKS.md) for all verified numbers and rejected experiments, and [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ---
 
@@ -176,10 +192,12 @@ See [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) for the full ordered pa
 
 ```text
 inkling-2-mini-rtx/
-├── README.md                    # Overview & Quick Start (v6p + unified_proxy_v6.2)
-├── BENCHMARKS.md                # Full verified speed, Mia Suite 12, General-72, Disjoint-Val24 & HARD-51 proofs
-├── RECOMMENDED_ENV.md           # Copy-pasteable single-weight Derisked .env configs (5090 & 6000)
-├── CHANGELOG.md                 # Release history (v6g -> v6h -> v6p + unified_proxy_v6.2)
+├── VERSION                      # Single-source SemVer (1.0.0) driving tags, Docker image, tarball & proxy /health
+├── VERSIONING.md                # Permanent SemVer 2.0.0 policy, artifact derivation & release checklist
+├── README.md                    # Overview & Quick Start (Release 1.0.0: 4-fixed Minimal max)
+├── BENCHMARKS.md                # Full verified speed, Mia Suite 12, General-72, Disjoint-Val24, HARD-51 & Metal Gate M1 proofs
+├── RECOMMENDED_ENV.md           # Copy-pasteable single-weight Derisked .env configs (5090, 6000 & Metal)
+├── CHANGELOG.md                 # Release history (v6g -> v6h -> v6p -> 1.0.0)
 ├── rtx5090/
 │   ├── docker-compose.yml       # Default 1x RTX 5090 (32 GB) Proxy Mode (:8897 only; engine internal)
 │   ├── docker-compose.direct.yml # Optional Direct Mode override (:8899 engine only, no proxy)
@@ -189,26 +207,28 @@ inkling-2-mini-rtx/
 │   ├── docker-compose.direct.yml # Optional Direct Mode override (:8889 engine only, no proxy)
 │   └── .env.example             # Ready-to-copy single-weight Derisked env template
 ├── scripts/
-│   ├── build_v6p.sh             # Reproducible TensorFold v6p image builder (0001..0050 + 0054..0080)
+│   ├── build_v6p1.sh            # Reproducible Release 1.0.0 (v6p.1) builder (0001..0050 + 0054..0081 + portable 0-zmm/GLIBC<=2.34 gates)
+│   ├── build_v6p.sh             # Legacy TensorFold v6p image builder
 │   └── build_v6h.sh             # Legacy TensorFold v6h image builder
 ├── patches/
-│   ├── PATCH_ORDER.txt          # Exact sequential apply order for the 18 v6p patches (0062..0080, excl. 0064)
-│   ├── SHA256SUMS.txt           # SHA-256 verification manifest for all 18 v6p patches + PATCH_ORDER.txt
+│   ├── PATCH_ORDER.txt          # Exact sequential apply order for the 19 v6p.1 patches (0062..0081, excl. 0064)
+│   ├── SHA256SUMS.txt           # SHA-256 verification manifest for all 19 v6p.1 patches + PATCH_ORDER.txt
 │   ├── 0054..0061-*.patch       # v6h Shared-KV, Paged Host KV, BF16 Full-Attn, Async DMA, SM120 cost curves
-│   └── 0062..0080-*.patch       # 18 v6p patches (Suffix spec, NVMe KV, SM120 kernels, 0075 graph fix, 0079 auto effort, 0080 test fix)
+│   └── 0062..0081-*.patch       # 19 v6p.1 patches (Suffix spec, NVMe KV, SM120 kernels, 0075 graph fix, 0079 auto, 0081 KV/NLL hygiene)
 ├── proxy/
-│   ├── unified_proxy_v6.py      # Unified Proxy v6.2 (5090 & 6000 profiles, 0079-aware, ALLOW_ARBITER=0)
-│   ├── test_unified_proxy_v6.py # 58 offline unit & E2E tests for unified_proxy_v6.py
+│   ├── unified_proxy_v6.py      # Unified Proxy v6.4.1 (5090, 6000, colab & mac-metal; Minimal 210K default + opt-in consensus)
+│   ├── test_unified_proxy_v6.py # 128 offline unit & E2E tests for unified_proxy_v6.py
 │   ├── verify_proxy_v34.py      # Lightweight single-backend fallback proxy (v3.4 resilience)
 │   ├── test_verify_proxy_v34.py # 16 offline unit & E2E tests for verify_proxy_v34.py
 │   ├── consensus_v5_proxy.py    # Legacy v5.5 proxy (retained for reference)
 │   ├── verify_proxy.py          # Legacy v3.3 proxy (retained for reference)
 │   └── test_proxies.py          # 14 offline unit tests for legacy v5.5/v3.3 proxies
+├── mac-metal/                   # Native Apple Silicon Metal 4 stack (serve_metal.sh, HOST_RAM_RULES preflight, 3 profiles)
 ├── benchmarks/
 │   ├── bench_suite.py           # 7-test reproducible suite (KV, prefill, decode, DeepConf, needles, cliff)
 │   └── test_overflow_265k.py    # >262K hard context-cliff compaction resilience test
-├── colab/                       # Colab G4 (RTX PRO 6000) launch, A/B switcher & 6-gate E2E verifier
-├── swebench/                    # Stock mini-swe-agent runner & fresh-sandbox PatchReplayAgent re-grade tools
+├── colab/                       # Colab G4 (RTX PRO 6000) v6p.1 launch, A/B switcher & 6-gate E2E verifier
+├── swebench/                    # Stock-parity mini-swe-agent runner (COMMAND_TIMEOUT=300 default / 60 stock), try/finally patch & re-grade tools
 ├── docs/assets/                 # Verified benchmark charts
 ├── LICENSE                      # Apache License 2.0
 ├── NOTICE                       # Upstream & third-party license notices
@@ -226,6 +246,6 @@ This recipe builds directly on the foundational open-source work of:
 - **Blackfrost-AI** ([GitHub `Blackfrost-AI`](https://github.com/Blackfrost-AI/Blackfrost-Benchmarks) · [X `@Blackfrost_SI`](https://x.com/Blackfrost_SI)) — [`Inkling-2-Mini-Derisked`](https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked) weights and independent SWE-bench Pro V2 SGLang replication.
 - **Thinking Machines Lab** ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) — base Inkling-2-Mini looped MoE model, & **Inco AI** ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)) — Apache-2.0 DFlash2 block-diffusion speculative drafter.
 
-All patches (`0054`–`0080`), OpenAI proxies, Docker Compose recipes, scripts, benchmarks, and documentation in this repository are licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE)).
+All patches (`0054`–`0081`), OpenAI proxies, Docker Compose recipes, Metal scripts, benchmarks, and documentation in this repository are licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE)).
 
 Model weights and speculative drafters are **not** included in this repository and remain subject to their respective upstream licenses (Thinking Machines Lab Apache-2.0 + Model Acceptable Use Policy, Blackfrost-AI derivative terms, and Inco AI Apache-2.0). See [`NOTICE`](NOTICE) and [`CREDITS.md`](CREDITS.md) for complete third-party notices and acknowledgments.

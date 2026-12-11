@@ -11,6 +11,7 @@ import http.client
 import http.server
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -291,7 +292,7 @@ class TestEndpointsAndAuth(unittest.TestCase):
         try:
             st1, h1 = p5090.get_json("/health")
             self.assertEqual(st1, 200)
-            self.assertEqual(h1["version"], "unified_proxy_v6.2")
+            self.assertEqual(h1["version"], "unified_proxy_v6.4.1")
             self.assertEqual(h1["profile"], "5090")
             self.assertTrue(h1["engine_has_0079"])
             self.assertFalse(h1["dual_checkpoint_enabled"])
@@ -299,7 +300,7 @@ class TestEndpointsAndAuth(unittest.TestCase):
 
             st2, h2 = p6000.get_json("/health")
             self.assertEqual(st2, 200)
-            self.assertEqual(h2["version"], "unified_proxy_v6.2")
+            self.assertEqual(h2["version"], "unified_proxy_v6.4.1")
             self.assertEqual(h2["profile"], "6000")
             self.assertFalse(h2["engine_has_0079"])
             self.assertTrue(h2["dual_checkpoint_enabled"])
@@ -487,13 +488,16 @@ class TestTurnClassifier(unittest.TestCase):
 class TestKVPrefixInvariance(unittest.TestCase):
     def test_14_kv_invariant_constant_auto_effort_with_0079(self):
         b1 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("ls -la")))
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", deep_turn_max_effort=False))
         try:
-            # Turn 0 (Tier 1)
+            # Turn 0 (Initial planning turn -> 12288)
             m0 = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Fix"}]
-            # Turn 1 (Tier 0 clean read)
-            m1 = _agent_msgs([("cat a.py", '{"returncode": 0, "output": "ok"}')])
-            # Turn 2 (Tier 2 post-edit failure)
+            # Turn 2+ (Tier 0 routine clean read -> 1024)
+            m1 = _agent_msgs([
+                ("ls -la", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
+            # Post-edit failure (1x error -> 20480)
             m2 = _agent_msgs([
                 ("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}'),
                 ("pytest", '{"returncode": 1, "output": "FAILED"}'),
@@ -505,9 +509,9 @@ class TestKVPrefixInvariance(unittest.TestCase):
             efforts = [r["body"].get("reasoning_effort") for r in b1.requests]
             self.assertTrue(all(e == "auto" for e in efforts), f"reasoning_effort flipped: {efforts}")
             budgets = [r["body"].get("adaptive_min_budget") for r in b1.requests]
-            self.assertEqual(budgets[0], 4096)  # Tier 1
-            self.assertEqual(budgets[1], 1024)  # Tier 0
-            self.assertEqual(budgets[2], 8192)  # Tier 2
+            self.assertEqual(budgets[0], 12288)  # Initial planning turn
+            self.assertEqual(budgets[1], 1024)   # Routine Tier 0 exploration
+            self.assertEqual(budgets[2], 20480)  # Post-error recovery
         finally:
             proxy.close()
             b1.close()
@@ -549,7 +553,10 @@ class TestKVPrefixInvariance(unittest.TestCase):
         b1 = MockBackend(health_payload={"status": "ok"}, handler=_handler)
         proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="auto"))
         try:
-            msgs = _agent_msgs([("cat a.py", '{"returncode": 0, "output": "ok"}')])
+            msgs = _agent_msgs([
+                ("ls -la", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
             st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
             self.assertEqual(st, 200)
             self.assertFalse(proxy.state.engine_has_0079())
@@ -616,7 +623,7 @@ class TestTier0AndTier1(unittest.TestCase):
             self.assertEqual(len(b1.requests), 2)  # Only 1x retry, NOT N=3 fanout
             args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
             self.assertEqual(args["command"], "cat fixed.py")
-            self.assertEqual(b1.requests[1]["body"]["adaptive_min_budget"], 4096)
+            self.assertEqual(b1.requests[1]["body"]["adaptive_min_budget"], 12288)
         finally:
             proxy.close()
             b1.close()
@@ -629,7 +636,7 @@ class TestTier0AndTier1(unittest.TestCase):
             return make_completion(content="APPROVE")
 
         b1 = MockBackend(handler=_handler)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_audit_enable=True))
         try:
             msgs = _agent_msgs([("git status", '{"returncode": 0, "output": "clean"}')])
             st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
@@ -877,7 +884,7 @@ class TestAntiRepeatAndAntiPoll(unittest.TestCase):
             return make_completion(tool_calls=bash_tc("cat /tmp/build.log | tail -n 100"), r_lp=-0.30)
 
         b1 = MockBackend(handler=_handler)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", disable_stuck_quorum=False))
         try:
             msgs = _agent_msgs([
                 ("sleep 55 && tail /tmp/build.log", '{"returncode": 0, "output": "running"}'),
@@ -923,7 +930,7 @@ class TestTier3PreSubmitAudit(unittest.TestCase):
             return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
 
         b1 = MockBackend(handler=_handler)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
         try:
             msgs = _agent_msgs([
                 ("sed -i 's/1/2/' app.py", '{"returncode": 0, "output": ""}'),
@@ -960,7 +967,7 @@ class TestTier3PreSubmitAudit(unittest.TestCase):
             }])
 
         b1 = MockBackend(handler=_handler)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
         try:
             msgs = _agent_msgs([("sed -i 's/1/2/' app.py", '{"returncode": 0, "output": ""}')])
             st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [custom_tool]})
@@ -986,7 +993,7 @@ class TestTier3PreSubmitAudit(unittest.TestCase):
             return make_completion(content="Done!\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```")
 
         b1 = MockBackend(handler=_handler)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
         try:
             msgs = [
                 {"role": "system", "content": "Emit COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT when done."},
@@ -1012,7 +1019,7 @@ class TestTier3PreSubmitAudit(unittest.TestCase):
             return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
 
         b1 = MockBackend(handler=_handler)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_max_intercepts=2))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True, presubmit_max_intercepts=2))
         try:
             msgs = _agent_msgs(
                 [("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}')],
@@ -1051,7 +1058,7 @@ class TestTier3PreSubmitAudit(unittest.TestCase):
 
         b_a = MockBackend(handler=_ha)
         b_b = MockBackend(handler=_hb)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="6000", backend=b_a.url, secondary_backend=b_b.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="6000", backend=b_a.url, secondary_backend=b_b.url, engine_has_0079="1", presubmit_spec_critique=True))
         try:
             msgs = _agent_msgs([
                 ("go mod edit -replace example.com/pkg=/tmp/shim/", '{"returncode": 0, "output": ""}'),
@@ -1355,7 +1362,7 @@ class TestV62Upgrades(unittest.TestCase):
             self.assertEqual(st, 200)
             # ZERO arbiter call (strictly 3 upstream calls!)
             self.assertEqual(len(b1.requests), 3)
-            self.assertEqual(resp["unified_meta"]["version"], "v6.2")
+            self.assertEqual(resp["unified_meta"]["version"], "v6.4.1")
             self.assertEqual(resp["unified_meta"]["vote"], "weighted:1/3")
             args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
             self.assertEqual(args["command"], "git diff src/core.py")
@@ -1533,7 +1540,7 @@ class TestV62Upgrades(unittest.TestCase):
             return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
 
         b1 = MockBackend(handler=_handler)
-        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
         try:
             msgs = _agent_msgs(
                 [
@@ -1655,6 +1662,3223 @@ class TestV62Upgrades(unittest.TestCase):
         finally:
             proxy.close()
             b1.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. v6.3 Zero-Benchmax Upgrades (2A Dynamic 0079 Floors & min_p,
+#     2B Adversarial Spec-vs-Diff Pre-Submit Critique,
+#     2C Domain-Agnostic Forward-Progress Candidate Scoring)
+# ---------------------------------------------------------------------------
+
+class TestV63ZeroBenchmaxUpgrades(unittest.TestCase):
+    def test_59_v63_dynamic_floor_escalation_ladder_and_kv_invariance(self):
+        b1 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("git status")))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", deep_turn_max_effort=False))
+        try:
+            # 1. Initial planning turn (0 assistant turns) -> 12288
+            m_init0 = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Implement feature X"}]
+            # 2. Initial planning turn (1 assistant turn so far) -> 12288
+            m_init1 = _agent_msgs([("ls -la", '{"returncode": 0, "output": "src/"}')])
+            # 3. Routine exploration / read turn (>=2 assistant turns, Tier 0) -> 1024
+            m_explore = _agent_msgs([
+                ("ls -la", '{"returncode": 0, "output": "src/"}'),
+                ("cat src/core.py", '{"returncode": 0, "output": "def run(): pass"}'),
+            ])
+            # 4. Code-edit turn (post_edit_clean, >=2 assistant turns) -> 12288
+            m_edit = _agent_msgs([
+                ("ls -la", '{"returncode": 0, "output": "src/"}'),
+                ("cat src/core.py", '{"returncode": 0, "output": "def run(): pass"}'),
+                ("sed -i 's/pass/return 1/' src/core.py", '{"returncode": 0, "output": ""}'),
+            ])
+            # 5. Single post-error recovery turn (1x failure) -> 20480
+            m_err1 = _agent_msgs([
+                ("sed -i 's/pass/return 1/' src/core.py", '{"returncode": 0, "output": ""}'),
+                ("pytest tests/test_core.py", '{"returncode": 1, "output": "FAILED tests/test_core.py::test_a"}'),
+            ])
+            # 6. Consecutive post-error recovery turn (>=2 consecutive failures) -> 32768
+            m_err2 = _agent_msgs([
+                ("sed -i 's/pass/return 1/' src/core.py", '{"returncode": 0, "output": ""}'),
+                ("pytest tests/test_core.py", '{"returncode": 1, "output": "FAILED tests/test_core.py::test_a"}'),
+                ("pytest tests/test_core.py -k test_a", '{"returncode": 1, "output": "AssertionError: 1 != 2"}'),
+            ])
+
+            expected_floors = [12288, 12288, 1024, 12288, 20480, 32768]
+            for idx, (msgs, exp_floor) in enumerate(zip((m_init0, m_init1, m_explore, m_edit, m_err1, m_err2), expected_floors)):
+                before = len(b1.requests)
+                st, resp = proxy.post_json(
+                    "/v1/chat/completions",
+                    {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL], "max_tokens": 36864},
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(resp["unified_meta"]["adaptive_min_budget"], exp_floor, f"step {idx} mismatch")
+                step_reqs = b1.requests[before:]
+                self.assertGreaterEqual(len(step_reqs), 1)
+                for r in step_reqs:
+                    self.assertEqual(r["body"].get("reasoning_effort"), "auto")
+                    self.assertEqual(r["body"].get("adaptive_min_budget"), exp_floor)
+                    self.assertNotIn("thinking_budget", r["body"])
+
+            _, metrics = proxy.get_json("/metrics")
+            floors = metrics["adaptive_floor_counts"]
+            self.assertEqual(floors["1024"], 1)
+            self.assertEqual(floors["12288"], 3)
+            self.assertEqual(floors["20480"], 1)
+            self.assertEqual(floors["32768"], 1)
+            self.assertEqual(metrics["post_error_escalations"], 2)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_60_v63_post_error_recognizes_python_go_ts_js_tracebacks_and_compile_errors(self):
+        cfg = up6.UnifiedProxyConfig(profile="5090")
+        error_samples = [
+            "Traceback (most recent call last):\n  File 'a.py', line 1\nValueError: bad input",
+            "panic: runtime error: index out of range [3] with length 2\ngoroutine 1 [running]:",
+            "FAIL\tgithub.com/example/pkg\t0.042s",
+            "./pkg/handler.go:42:10: undefined: parseConfig",
+            "src/index.ts(14,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+            "ReferenceError: handler is not defined\n    at Object.<anonymous> (app.js:12:3)",
+            "FAIL src/widget.test.ts\n  Expected 2, received 1",
+            "error[E0308]: mismatched types",
+            "ERROR: build failed for target app",
+        ]
+        for obs in error_samples:
+            # 1x error (even with no explicit returncode field!) -> 20480
+            msgs_1 = _agent_msgs([
+                ("ls -la", '{"returncode": 0, "output": "ok"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+                ("run_check", obs),
+            ])
+            sig1 = up6.classify_agent_turn(msgs_1, cfg)
+            self.assertTrue(sig1.has_hard_fail, f"Expected hard fail for: {obs}")
+            f1, r1, is_err1 = up6.compute_adaptive_floor(sig1, sig1.tier, cfg)
+            self.assertEqual(f1, 20480, f"Expected 20480 for: {obs}")
+            self.assertEqual(r1, "post_error")
+            self.assertTrue(is_err1)
+
+            # 2x consecutive errors -> 32768
+            msgs_2 = _agent_msgs([
+                ("run_check_1", obs),
+                ("run_check_2", obs),
+            ])
+            sig2 = up6.classify_agent_turn(msgs_2, cfg)
+            self.assertEqual(sig2.recent_fail_streak, 2)
+            f2, r2, is_err2 = up6.compute_adaptive_floor(sig2, sig2.tier, cfg)
+            self.assertEqual(f2, 32768)
+            self.assertEqual(r2, "consec_error")
+            self.assertTrue(is_err2)
+
+        # Clean reads with no failure text MUST stay at 1024 explore floor
+        clean_msgs = _agent_msgs([
+            ("ls -la", '{"returncode": 0, "output": "src/ tests/"}'),
+            ("cat src/readme.txt", '{"returncode": 0, "output": "normal documentation text"}'),
+        ])
+        clean_sig = up6.classify_agent_turn(clean_msgs, cfg)
+        self.assertFalse(clean_sig.has_hard_fail)
+        f_clean, r_clean, is_err_clean = up6.compute_adaptive_floor(clean_sig, clean_sig.tier, cfg)
+        self.assertEqual(f_clean, 1024)
+        self.assertEqual(r_clean, "explore")
+        self.assertFalse(is_err_clean)
+
+    def test_61_v63_adaptive_floors_env_override_and_health_reporting(self):
+        env_patch = {
+            "ADAPTIVE_FLOOR_EXPLORE": "2048",
+            "ADAPTIVE_FLOOR_EDIT": "10240",
+            "ADAPTIVE_FLOOR_ERROR": "18432",
+            "ADAPTIVE_FLOOR_CONSEC_ERROR": "28672",
+            "ADAPTIVE_FLOOR_PRESUBMIT": "30720",
+            "THINKING_MIN_P": "0.03",
+            "PRESUBMIT_SPEC_CRITIQUE": "1",
+        }
+        with mock.patch.dict(os.environ, env_patch):
+            cfg = up6.UnifiedProxyConfig.from_env({"profile": "5090", "engine_has_0079": "1"})
+        self.assertEqual(cfg.adaptive_floor_explore, 2048)
+        self.assertEqual(cfg.adaptive_floor_edit, 10240)
+        self.assertEqual(cfg.adaptive_floor_error, 18432)
+        self.assertEqual(cfg.adaptive_floor_consec_error, 28672)
+        self.assertEqual(cfg.adaptive_floor_presubmit, 30720)
+        self.assertAlmostEqual(cfg.thinking_min_p, 0.03)
+        self.assertTrue(cfg.presubmit_spec_critique)
+
+        b1 = MockBackend()
+        cfg.backend = b1.url
+        proxy = RunningProxy(cfg)
+        try:
+            st, h = proxy.get_json("/health")
+            self.assertEqual(st, 200)
+            self.assertEqual(h["version"], "unified_proxy_v6.4.1")
+            self.assertTrue(h["presubmit_spec_critique"])
+            self.assertAlmostEqual(h["thinking_min_p"], 0.03)
+            self.assertEqual(h["adaptive_floors"]["explore"], 2048)
+            self.assertEqual(h["adaptive_floors"]["consec_error"], 28672)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_62_v63_thinking_min_p_default_off_passthrough_and_env_toggle(self):
+        b1 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("pwd"), content="FINAL_ANSWER: 1"))
+        # 1) Default THINKING_MIN_P=0.0: disabled when omitted, forwards explicit caller min_p
+        p_off = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", thinking_min_p=0.0))
+        # 2) Configured THINKING_MIN_P=0.04: injects 0.04 when omitted, preserves explicit caller min_p
+        p_on = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", thinking_min_p=0.04))
+        try:
+            msgs = _agent_msgs([
+                ("ls", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
+            st1, _ = p_off.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertNotIn("min_p", b1.requests[0]["body"])
+
+            st2, _ = p_off.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL], "min_p": 0.05})
+            self.assertEqual(st2, 200)
+            self.assertAlmostEqual(b1.requests[1]["body"]["min_p"], 0.05)
+
+            st3, _ = p_on.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st3, 200)
+            self.assertAlmostEqual(b1.requests[2]["body"]["min_p"], 0.04)
+
+            st4, _ = p_on.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL], "min_p": 0.08})
+            self.assertEqual(st4, 200)
+            self.assertAlmostEqual(b1.requests[3]["body"]["min_p"], 0.08)
+
+            # Non-tool request also receives THINKING_MIN_P when enabled
+            st5, _ = p_on.post_json("/v1/chat/completions", {"model": "Inkling", "messages": [{"role": "user", "content": "2+2?"}]})
+            self.assertEqual(st5, 200)
+            self.assertAlmostEqual(b1.requests[4]["body"]["min_p"], 0.04)
+        finally:
+            p_off.close()
+            p_on.close()
+            b1.close()
+
+    def test_63_v63_spec_critique_max_effort_32768_and_clean_approve(self):
+        critique_reqs: List[Dict[str, Any]] = []
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                critique_reqs.append(body)
+                return make_completion(
+                    content=json.dumps({
+                        "checklist": [
+                            {"requirement": "Handle empty list", "status": "VERIFIED", "detail": "Covered in diff and test_empty"},
+                            {"requirement": "Return sorted values", "status": "VERIFIED", "detail": "test_sorted passed"},
+                        ],
+                        "verdict": "APPROVE",
+                    })
+                )
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            msgs = _agent_msgs(
+                [
+                    ("cat docs/noisy_unrelated_notes.txt", '{"returncode": 0, "output": "NOISY_EXPLORATION_SENTINEL"}'),
+                    ("sed -i 's/return vals/return sorted(vals)/' src/sorter.py", '{"returncode": 0, "output": ""}'),
+                    ("git diff src/sorter.py", '{"returncode": 0, "output": "diff --git a/src/sorter.py b/src/sorter.py\\n@@ -1 +1 @@\\n-return vals\\n+return sorted(vals)"}'),
+                    ("pytest tests/test_sorter.py", '{"returncode": 0, "output": "2 passed (test_empty, test_sorted)"}'),
+                ],
+                task="Fix sorter.py to handle empty list and return sorted values.",
+            )
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(critique_reqs), 1)
+            creq = critique_reqs[0]
+            # Isolated max-effort critique tightly capped at <= 16384 tokens
+            self.assertEqual(creq["reasoning_effort"], "max")
+            self.assertNotIn("adaptive_min_budget", creq)
+            self.assertLessEqual(creq["max_tokens"], 16384)
+            # Critic receives ONLY original request + diff/edits + test outputs (no noisy exploration!)
+            prompt = creq["messages"][1]["content"]
+            self.assertIn("Fix sorter.py to handle empty list", prompt)
+            self.assertIn("diff --git a/src/sorter.py", prompt)
+            self.assertIn("2 passed (test_empty, test_sorted)", prompt)
+            self.assertNotIn("NOISY_EXPLORATION_SENTINEL", prompt)
+            self.assertNotIn("IMMEDIATE RECENT TURNS", prompt)
+            # Submission approved immediately
+            args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertIn("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", args["command"])
+            self.assertEqual(resp["unified_meta"]["audit"], "approved:approved")
+            _, metrics = proxy.get_json("/metrics")
+            self.assertEqual(metrics["presubmit_spec_critiques"], 1)
+            self.assertEqual(metrics["presubmit_spec_approvals"], 1)
+            self.assertEqual(metrics["presubmit_spec_rejects"], 0)
+            self.assertGreaterEqual(metrics["adaptive_floor_counts"]["32768"], 1)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_64_v63_spec_critique_reject_line_checklist_injects_exact_gaps_no_cmd(self):
+        critique_reply = (
+            "CHECKLIST:\n"
+            "1. [VERIFIED] Support JSON output format — tested and passing\n"
+            "2. [UNVERIFIED] Handle negative timeout values (`$(echo injected)`) — no test checks ValueError\n"
+            "3. [CONTRADICTED] Preserve default timeout of 30s — diff changed default from 30 to 10\n"
+            "4. [UNVERIFIED] Extra fourth item — should be trimmed to max 3\n"
+            "5. [UNVERIFIED] Extra fifth item — should be trimmed to max 3\n"
+            "VERDICT: REJECT: Untested negative timeout and altered default timeout.\n"
+        )
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                return make_completion(content=critique_reply)
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            msgs = _agent_msgs(
+                [
+                    ("sed -i 's/timeout=30/timeout=10/' src/client.py", '{"returncode": 0, "output": ""}'),
+                    ("pytest tests/test_client.py", '{"returncode": 0, "output": "3 passed"}'),
+                ],
+                task="Support JSON output, reject negative timeouts with ValueError, and preserve default timeout of 30s.",
+            )
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertTrue(resp["unified_meta"]["audit"].startswith("intercepted#1:"))
+            ch0 = resp["choices"][0]
+            self.assertEqual(ch0["finish_reason"], "tool_calls")
+            content = ch0["message"]["content"]
+            # Exact untested/contradicted requirements injected (capped at 3!)
+            self.assertIn("[UNVERIFIED] Handle negative timeout values", content)
+            self.assertIn("[CONTRADICTED] Preserve default timeout of 30s", content)
+            self.assertNotIn("Extra fifth item", content)
+            # Tool call is valid and shell-injection-safe (single-quoted via shlex.quote!)
+            cmd = json.loads(ch0["message"]["tool_calls"][0]["function"]["arguments"])["command"]
+            self.assertIn("printf '%s\\n'", cmd)
+            self.assertIn("git diff --stat", cmd)
+            self.assertIn("'", cmd)  # shlex.quote neutralizes $(echo injected)
+            self.assertNotIn("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", cmd)
+            _, metrics = proxy.get_json("/metrics")
+            self.assertEqual(metrics["presubmit_spec_rejects"], 1)
+            self.assertEqual(metrics["presubmit_intercepts"], 1)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_65_v63_spec_critique_reject_json_checklist_and_text_bash_format(self):
+        json_reject = "```json\n" + json.dumps({
+            "checklist": [
+                {"requirement": "Parse UTF-8 headers", "status": "VERIFIED", "detail": "ok"},
+                {"requirement": "Reject malformed header with 400", "status": "UNVERIFIED", "detail": "no test covers malformed header"},
+            ],
+            "verdict": "REJECT",
+            "nudge": "Add a unit test verifying malformed headers return HTTP 400.",
+        }) + "\n```"
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                return make_completion(content=json_reject)
+            return make_completion(content="All done!\n```bash\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```")
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            msgs = [
+                {"role": "system", "content": "Emit COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT when finished."},
+                {"role": "user", "content": "Parse UTF-8 headers and reject malformed headers with HTTP 400."},
+                {"role": "assistant", "content": "```bash\nsed -i 's/ascii/utf-8/' parser.py\n```"},
+                {"role": "user", "content": "returncode: 0"},
+            ]
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs})
+            self.assertEqual(st, 200)
+            ch0 = resp["choices"][0]
+            self.assertEqual(ch0["finish_reason"], "stop")
+            self.assertNotIn("tool_calls", ch0["message"])
+            self.assertIn("[UNVERIFIED] Reject malformed header with 400", ch0["message"]["content"])
+            self.assertIn("```bash\n", ch0["message"]["content"])
+            self.assertTrue(resp["unified_meta"]["audit"].startswith("intercepted#1:"))
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_66_v63_spec_critique_hard_cap_max1_intercept_never_loops(self):
+        critic_calls = [0]
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                critic_calls[0] += 1
+                return make_completion(
+                    content="1. [UNVERIFIED] Edge case X — missing test\nVERDICT: REJECT: Edge case X untested"
+                )
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        # v6.4.1 default config: PRESUBMIT_SPEC_CRITIQUE=0 (opt-in), spec_max=2, total presubmit_max_intercepts=2
+        cfg_default = up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1")
+        self.assertFalse(cfg_default.presubmit_spec_critique)
+        self.assertFalse(cfg_default.presubmit_audit_enable)
+        self.assertEqual(cfg_default.presubmit_spec_max_intercepts, 2)
+        self.assertEqual(cfg_default.presubmit_max_intercepts, 2)
+        # Explicit opt-in + max-1 cap still strictly enforces cap_bypass:1 with zero extra critic calls
+        cfg = up6.UnifiedProxyConfig(
+            profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True, presubmit_max_intercepts=1
+        )
+        proxy = RunningProxy(cfg)
+        try:
+            msgs = _agent_msgs(
+                [("sed -i 's/1/2/' src/app.py", '{"returncode": 0, "output": ""}')],
+                task="Unique fingerprint for v6.3 max-1 spec critique cap test",
+            )
+            # 1st submit -> intercepted by spec critique
+            st1, r1 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertTrue(r1["unified_meta"]["audit"].startswith("intercepted#1:"))
+            self.assertEqual(critic_calls[0], 1)
+
+            # 2nd submit -> MUST immediately bypass cap with ZERO extra critic call!
+            st2, r2 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertEqual(r2["unified_meta"]["audit"], "cap_bypass:1")
+            self.assertEqual(critic_calls[0], 1)
+            args2 = json.loads(r2["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertIn("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", args2["command"])
+            _, metrics = proxy.get_json("/metrics")
+            self.assertEqual(metrics["presubmit_spec_rejects"], 1)
+            self.assertEqual(metrics["presubmit_cap_bypasses"], 1)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_67_v63_spec_critique_fail_open_on_backend_error_and_malformed_output(self):
+        mode = ["502"]
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                if mode[0] == "502":
+                    return (502, {"error": {"message": "critic temporarily unavailable"}})
+                return make_completion(content="Here is some partial unstructured reasoning without any verdict...")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            msgs = _agent_msgs(
+                [("sed -i 's/a/b/' app.py", '{"returncode": 0, "output": ""}')],
+                task="Fail-open test task",
+            )
+            # 1) Backend 502 on critic -> fail-open, submit passes through cleanly!
+            st1, r1 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertEqual(r1["unified_meta"]["audit"], "audit_error_passthrough")
+            args1 = json.loads(r1["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertIn("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", args1["command"])
+
+            # 2) Malformed/verdict-less critic text -> fail-open, submit passes through!
+            mode[0] = "malformed"
+            st2, r2 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertTrue(r2["unified_meta"]["audit"].startswith("approved:"))
+            args2 = json.loads(r2["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertIn("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", args2["command"])
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_68_v63_spec_critique_supports_structured_nonbash_edit_tools(self):
+        captured: List[str] = []
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                captured.append(body["messages"][1]["content"])
+                return make_completion(content="VERDICT: APPROVE")
+            return make_completion(tool_calls=[{
+                "id": "sub1", "type": "function",
+                "function": {"name": "submit", "arguments": "{}"},
+            }])
+
+        edit_tool = {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "old_str": {"type": "string"}, "new_str": {"type": "string"}},
+                },
+            },
+        }
+        submit_tool = {
+            "type": "function",
+            "function": {"name": "submit", "parameters": {"type": "object", "properties": {}}},
+        }
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            msgs = [
+                {"role": "system", "content": "You are a coding agent."},
+                {"role": "user", "content": "Fix division by zero in math_utils.py."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "e1",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": json.dumps({
+                                "path": "src/math_utils.py",
+                                "old_str": "return a / b",
+                                "new_str": "return 0 if b == 0 else a / b",
+                            }),
+                        },
+                    }],
+                },
+                {"role": "tool", "tool_call_id": "e1", "content": "ok"},
+            ]
+            st, resp = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs, "tools": [edit_tool, submit_tool, BASH_TOOL]},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(captured), 1)
+            self.assertIn("edit_file(src/math_utils.py)", captured[0])
+            self.assertIn("return 0 if b == 0 else a / b", captured[0])
+            self.assertEqual(resp["unified_meta"]["audit"], "approved:approved")
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_69_v63_penalizes_duplicate_micro_reads_sed_head_tail_no_edit(self):
+        # 2 lanes propose already-read tiny line slice (higher logprob!), 1 lane makes forward progress!
+        def _handler(body, i):
+            if i == 0:
+                return make_completion(tool_calls=bash_tc("sed -n '20,45p' src/app.py"), r_lp=-0.05)
+            if i == 1:
+                return make_completion(tool_calls=bash_tc("sed -n '20,45p' src/app.py"), r_lp=-0.06)
+            return make_completion(tool_calls=bash_tc('rg "def handle_request" src/'), r_lp=-0.28)
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", disable_stuck_quorum=False))
+        try:
+            # Tier-2 trigger via repeated error, with prior clean read of lines 1..100 of src/app.py and NO edit!
+            msgs = _agent_msgs([
+                ("sed -n '1,100p' src/app.py", '{"returncode": 0, "output": "...100 lines..."}'),
+                ("pytest tests/test_a.py", '{"returncode": 1, "output": "AssertionError: boom"}'),
+                ("pytest tests/test_b.py", '{"returncode": 1, "output": "AssertionError: boom"}'),
+            ])
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            # Duplicate micro-read candidates MUST NOT early-commit Quorum-2 and MUST lose to forward progress!
+            self.assertEqual(len(b1.requests), 3)
+            args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertEqual(args["command"], 'rg "def handle_request" src/')
+            _, metrics = proxy.get_json("/metrics")
+            self.assertGreaterEqual(metrics["duplicate_micro_read_penalties"], 2)
+            self.assertGreaterEqual(metrics["forward_progress_boosts"], 1)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_70_v63_forward_progress_prefers_concrete_edit_verify_and_new_file(self):
+        cfg = up6.UnifiedProxyConfig(profile="5090")
+        state = up6.RuntimeState(cfg)
+        msgs = _agent_msgs([
+            ("sed -n '1,50p' src/a.py", '{"returncode": 0, "output": "lines 1..50"}'),
+            ("cat src/a.py | head -n 40", '{"returncode": 0, "output": "lines 1..40"}'),
+        ])
+        sig = up6.classify_agent_turn(msgs, cfg)
+
+        def _cand(cmd: str, kind: str, r_lp: float = -0.20) -> Dict[str, Any]:
+            return {
+                "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+                "natural": True, "panic": False, "fin": "tool_calls", "rtok": 150,
+                "r_mean": r_lp, "r_tail512": r_lp, "p_ans": 0.90,
+                "cmd": cmd, "norm_cmd": up6.normalize_bash_command(cmd),
+                "read_slice": up6.parse_read_slice(cmd),
+                "action_kind": kind, "key": f"TC:{cmd}",
+                "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+            }
+
+        c_dup = _cand("head -n 30 src/a.py", "read", r_lp=-0.10)              # Duplicate micro-read -> penalized!
+        c_neutral = _cand("pwd", "read", r_lp=-0.20)                          # Neutral read -> 1.0x
+        c_wider = _cand("sed -n '51,150p' src/a.py", "read", r_lp=-0.20)      # New/wider slice -> 1.08x
+        c_newfile = _cand("cat src/b.py", "read", r_lp=-0.20)                 # New file -> 1.15x
+        c_edit = _cand("sed -i 's/x/y/' src/a.py", "edit", r_lp=-0.20)        # Concrete edit -> 1.25x
+
+        cands = [c_dup, c_neutral, c_wider, c_newfile, c_edit]
+        up6._apply_agent_penalties_and_weights(cands, sig, state, "tool_calls")
+
+        self.assertTrue(c_dup["penalized"])
+        self.assertIn("dup_micro_read", c_dup["penalty_reason"])
+        self.assertFalse(c_wider["penalized"])
+        self.assertFalse(c_newfile["penalized"])
+        self.assertFalse(c_edit["penalized"])
+        self.assertLess(c_dup["weight"], c_neutral["weight"])
+        self.assertLess(c_neutral["weight"], c_wider["weight"])
+        self.assertLess(c_wider["weight"], c_newfile["weight"])
+        self.assertLess(c_newfile["weight"], c_edit["weight"])
+        self.assertEqual(c_wider["progress_tag"], "wider_or_new_slice")
+        self.assertEqual(c_newfile["progress_tag"], "new_file_inspect")
+        self.assertEqual(c_edit["progress_tag"], "concrete_edit")
+
+    def test_71_v63_zero_false_positive_on_legitimate_retest_and_reread_after_edit(self):
+        cfg = up6.UnifiedProxyConfig(profile="5090")
+        state = up6.RuntimeState(cfg)
+        # Turn 1: read slice; Turn 2: test FAILS; Turn 3: EDIT fixes code!
+        msgs = _agent_msgs([
+            ("sed -n '10,40p' src/app.py", '{"returncode": 0, "output": "old code"}'),
+            ("pytest tests/test_app.py", '{"returncode": 1, "output": "FAILED tests/test_app.py"}'),
+            ("sed -i 's/bug/fix/' src/app.py", '{"returncode": 0, "output": ""}'),
+        ])
+        sig = up6.classify_agent_turn(msgs, cfg)
+        # After edit, stale failed commands and stale read slices MUST be cleared!
+        self.assertEqual(len(sig.last_failed_cmds), 0)
+        self.assertEqual(len(sig.prior_line_slices_since_edit), 0)
+
+        c_retest = {
+            "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+            "natural": True, "panic": False, "fin": "tool_calls", "rtok": 120,
+            "r_mean": -0.20, "r_tail512": -0.20, "p_ans": 0.90,
+            "cmd": "pytest tests/test_app.py",
+            "norm_cmd": up6.normalize_bash_command("pytest tests/test_app.py"),
+            "read_slice": None, "action_kind": "test", "key": "TC:pytest",
+            "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+        }
+        c_reread = {
+            "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+            "natural": True, "panic": False, "fin": "tool_calls", "rtok": 120,
+            "r_mean": -0.20, "r_tail512": -0.20, "p_ans": 0.90,
+            "cmd": "sed -n '10,40p' src/app.py",
+            "norm_cmd": up6.normalize_bash_command("sed -n '10,40p' src/app.py"),
+            "read_slice": up6.parse_read_slice("sed -n '10,40p' src/app.py"),
+            "action_kind": "read", "key": "TC:sed",
+            "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+        }
+        up6._apply_agent_penalties_and_weights([c_retest, c_reread], sig, state, "tool_calls")
+
+        # ZERO false positives on legitimate re-test and post-edit re-read!
+        self.assertFalse(c_retest["penalized"])
+        self.assertEqual(c_retest["penalty_reason"], "")
+        self.assertEqual(c_retest["progress_tag"], "targeted_verify")
+        self.assertFalse(c_reread["penalized"])
+        self.assertEqual(c_reread["penalty_reason"], "")
+        self.assertTrue(up6._is_quorum_eligible(c_retest, sig))
+        self.assertTrue(up6._is_quorum_eligible(c_reread, sig))
+        self.assertGreater(c_retest["weight"], c_reread["weight"])
+        self.assertEqual(state.metrics.anti_repeat_penalties, 0)
+        self.assertEqual(state.metrics.duplicate_micro_read_penalties, 0)
+
+    def test_72_v63_parse_read_slice_and_ephemeral_log_exemption(self):
+        self.assertEqual(up6.parse_read_slice("sed -n '10,40p' ./src/app.py"), ("range", "src/app.py", 10, 40))
+        self.assertEqual(up6.parse_read_slice("nl -ba src/app.py | sed -n '5,25p'"), ("range", "src/app.py", 5, 25))
+        self.assertEqual(up6.parse_read_slice("head -n 50 src/app.py"), ("range", "src/app.py", 1, 50))
+        self.assertEqual(up6.parse_read_slice("tail -n +20 src/app.py | head -n 30"), ("range", "src/app.py", 20, 49))
+        self.assertEqual(up6.parse_read_slice("tail -n 40 src/app.py"), ("tail", "src/app.py", 40, 40))
+        self.assertEqual(up6.parse_read_slice("cat src/app.py"), ("full", "src/app.py", 1, 10**9))
+        self.assertIsNone(up6.parse_read_slice("git status"))
+
+        # Adjacent interval merging: [1..40] + [41..80] covers [20..60], does NOT cover [1..100]
+        self.assertTrue(up6._is_range_covered(20, 60, [(1, 40), (41, 80)]))
+        self.assertFalse(up6._is_range_covered(1, 100, [(1, 40), (41, 80)]))
+
+        # Ephemeral /tmp/*.log files MUST NOT trigger duplicate micro-read penalty
+        cfg = up6.UnifiedProxyConfig(profile="5090")
+        msgs = _agent_msgs([
+            ("tail -n 50 /tmp/build.log", '{"returncode": 0, "output": "compiling..."}'),
+        ])
+        sig = up6.classify_agent_turn(msgs, cfg)
+        self.assertFalse(up6._is_duplicate_micro_read("tail -n 20 /tmp/build.log", "tail -n 20 /tmp/build.log", sig))
+
+    def test_73_v63_zero_benchmax_static_guard(self):
+        src_path = os.path.join(_THIS_DIR, "unified_proxy_v6.py")
+        with open(src_path, "r", encoding="utf-8") as fh:
+            src = fh.read().lower()
+        for forbidden in ("hard-51", "hard51", "flipt", "ansible", "navidrome", "qutebrowser", "teleport", "openlibrary", "step_limit=120"):
+            self.assertNotIn(forbidden, src, f"Forbidden benchmark/repo token found in unified_proxy_v6.py: {forbidden}")
+        cfg = up6.UnifiedProxyConfig()
+        self.assertFalse(cfg.allow_arbiter)
+        self.assertEqual(cfg.backend_name, "Inkling-2-Mini-Derisked")
+        self.assertFalse(cfg.presubmit_spec_critique)
+        self.assertFalse(cfg.presubmit_audit_enable)
+        self.assertEqual(cfg.bg_detach_penalty, 0.0)
+        self.assertTrue(cfg.disable_stuck_quorum)
+        self.assertTrue(cfg.anti_repeat_on_stuck)
+        self.assertEqual(cfg.presubmit_spec_max_intercepts, 2)
+
+
+# ---------------------------------------------------------------------------
+# 13. v6.4 Multi-Model & Mac/Metal Upgrades (BackendCapabilities, mac-metal,
+#     Qwen4 MoE, Self-Learning 400 Effort Fallback, <think> Split, Calibration)
+# ---------------------------------------------------------------------------
+
+class TestV64MultiModelAndMacMetal(unittest.TestCase):
+    def test_74_v64_mac_metal_profile_defaults_and_cli_env(self):
+        cfg_direct = up6.UnifiedProxyConfig(profile="mac-metal")
+        self.assertEqual(cfg_direct.profile, "mac-metal")
+        self.assertEqual(cfg_direct.port, 8891)
+        self.assertEqual(cfg_direct.backend, "http://127.0.0.1:8890")
+        self.assertEqual(cfg_direct.consensus_n_5090, 2)
+        self.assertEqual(cfg_direct.consensus_max_parallel, 1)
+        self.assertEqual(cfg_direct.nontool_consensus_n, 2)
+        self.assertFalse(cfg_direct.nontool_parallel_escalate)
+        self.assertEqual(cfg_direct.presubmit_critique_max_tokens, 16384)
+        self.assertEqual(cfg_direct.adaptive_floor_presubmit, 12288)
+        self.assertAlmostEqual(cfg_direct.upstream_timeout_s, 1200.0)
+        self.assertAlmostEqual(cfg_direct.sse_early_headers_sec, 10.0)
+
+        # Alias normalization ("metal" -> "mac-metal") & CLI parser
+        args = up6.build_arg_parser().parse_args(["--profile", "mac-metal", "--model-profile", "qwen4_moe"])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            cfg_cli = up6.UnifiedProxyConfig.from_env({"profile": args.profile, "model_profile": args.model_profile})
+        self.assertEqual(cfg_cli.profile, "mac-metal")
+        self.assertEqual(cfg_cli.model_profile, "qwen4_moe")
+        self.assertEqual(cfg_cli.port, 8891)
+        self.assertEqual(cfg_cli.backend, "http://127.0.0.1:8890")
+        self.assertEqual(cfg_cli.consensus_max_parallel, 1)
+        self.assertFalse(cfg_cli.nontool_parallel_escalate)
+
+        # Verify 5090 and 6000 profiles remain 100% unchanged!
+        cfg5090 = up6.UnifiedProxyConfig(profile="5090")
+        self.assertEqual(cfg5090.port, 8897)
+        self.assertEqual(cfg5090.consensus_n_5090, 3)
+        self.assertEqual(cfg5090.consensus_max_parallel, 0)
+        self.assertEqual(cfg5090.nontool_consensus_n, 3)
+        self.assertTrue(cfg5090.nontool_parallel_escalate)
+        self.assertEqual(cfg5090.presubmit_critique_max_tokens, 16384)
+        self.assertEqual(cfg5090.presubmit_max_intercepts, 2)
+
+        b1 = MockBackend(models=["Cyber-Frost-35B-NVFP4"])
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url))
+        try:
+            st, h = p.get_json("/health")
+            self.assertEqual(st, 200)
+            self.assertEqual(h["profile"], "mac-metal")
+            self.assertEqual(h["model_profile"], "qwen4_moe")
+            self.assertEqual(h["consensus_n"], 2)
+            self.assertEqual(h["consensus_max_parallel"], 1)
+            self.assertEqual(h["nontool_consensus_n"], 2)
+            self.assertFalse(h["nontool_parallel_escalate"])
+            self.assertEqual(h["presubmit_critique_max_tokens"], 16384)
+        finally:
+            p.close()
+            b1.close()
+
+    def test_75_v64_mac_metal_serial_consensus_never_overlaps_lanes(self):
+        lock = threading.Lock()
+        in_flight = [0]
+        max_in_flight = [0]
+
+        def _handler(body, i):
+            with lock:
+                in_flight[0] += 1
+                max_in_flight[0] = max(max_in_flight[0], in_flight[0])
+            time.sleep(0.06)
+            with lock:
+                in_flight[0] -= 1
+            return make_completion(tool_calls=bash_tc("pytest -q"), r_lp=-0.15)
+
+        b1 = MockBackend(handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", backend=b1.url, engine_has_0079="0"))
+        try:
+            msgs = _agent_msgs([
+                ("sed -i 's/a/b/' src/app.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 1, "output": "FAILED"}'),
+            ])
+            st, resp = p.post_json("/v1/chat/completions", {"model": "Inkling-2-Mini-Derisked", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(max_in_flight[0], 1, "mac-metal MUST keep consensus lanes strictly serial!")
+            self.assertEqual(len(b1.requests), 2)
+            self.assertEqual(resp["unified_meta"]["n_samples"], 2)
+        finally:
+            p.close()
+            b1.close()
+
+    def test_76_v64_mac_metal_nontool_serial_escalation(self):
+        lock = threading.Lock()
+        in_flight = [0]
+        max_in_flight = [0]
+
+        def _handler(body, i):
+            with lock:
+                in_flight[0] += 1
+                max_in_flight[0] = max(max_in_flight[0], in_flight[0])
+            time.sleep(0.05)
+            with lock:
+                in_flight[0] -= 1
+            if i == 0:
+                return make_completion(content="I'm not sure maybe 41", r_lp=-0.90, rtok=5000)
+            return make_completion(content="FINAL_ANSWER: 42", r_lp=-0.12, rtok=300)
+
+        b1 = MockBackend(models=["Cyber-Frost-35B-NVFP4"], handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, nontool_py_tool=False))
+        try:
+            st, resp = p.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": [{"role": "user", "content": "Solve X"}]})
+            self.assertEqual(st, 200)
+            self.assertEqual(max_in_flight[0], 1, "mac-metal nontool escalation MUST run serially!")
+            self.assertEqual(len(b1.requests), 2)  # 1 initial + 1 escalated (NONTOOL_CONSENSUS_N=2)
+            self.assertIn("FINAL_ANSWER: 42", resp["choices"][0]["message"]["content"])
+        finally:
+            p.close()
+            b1.close()
+
+    def test_77_v64_qwen4_moe_profile_constant_xhigh_no_auto_no_answer_max(self):
+        b1 = MockBackend(
+            models=["Cyber-Frost-35B-NVFP4"],
+            health_payload={"status": "ok"},
+            handler=lambda body, i: make_completion(tool_calls=bash_tc("ls -la")),
+        )
+        # Note engine_has_0079="auto" -> MUST NOT optimistically send "auto" to qwen4_moe!
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, engine_has_0079="auto"))
+        try:
+            m0 = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Fix bug"}]
+            m1 = _agent_msgs([
+                ("ls -la", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
+            m2 = _agent_msgs([
+                ("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 1, "output": "FAILED"}'),
+            ])
+            for m in (m0, m1, m2):
+                st, _ = p.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m, "tools": [BASH_TOOL], "max_tokens": 32768})
+                self.assertEqual(st, 200)
+
+            self.assertFalse(p.state.engine_has_0079())
+            efforts = [r["body"].get("reasoning_effort") for r in b1.requests]
+            self.assertTrue(all(e == "xhigh" for e in efforts), f"Expected constant xhigh, got {efforts}")
+            self.assertTrue(all("adaptive_min_budget" not in r["body"] for r in b1.requests))
+            self.assertTrue(all("answer_max" not in r["body"] for r in b1.requests))
+            tbs = [r["body"].get("thinking_budget") for r in b1.requests]
+            self.assertEqual(tbs[0], 4096)   # Tier 1
+            self.assertEqual(tbs[1], 1024)   # Tier 0
+            self.assertEqual(tbs[2], 20480)  # Tier 2
+            self.assertAlmostEqual(p.state.caps.chars_per_token, 2.7)
+        finally:
+            p.close()
+            b1.close()
+
+    def test_78_v64_qwen4_moe_auto_detect_from_models_and_request_name(self):
+        for model_id in ("Cyber-Frost-35B-NVFP4", "Qwen4-35B-A3B-NVFP4"):
+            seen_auto = [False]
+
+            def _handler(body, i):
+                if body.get("reasoning_effort") == "auto":
+                    seen_auto[0] = True
+                    return (400, {"error": {"message": "reasoning_effort must be none, minimal, low, medium, high, xhigh or max"}})
+                return make_completion(tool_calls=bash_tc("pwd"))
+
+            b1 = MockBackend(models=[model_id], health_payload={"status": "ok"}, handler=_handler)
+            p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="auto", backend=b1.url, engine_has_0079="auto"))
+            try:
+                msgs = _agent_msgs([("cat a.py", '{"returncode": 0, "output": "ok"}')])
+                st, resp = p.post_json("/v1/chat/completions", {"model": model_id, "messages": msgs, "tools": [BASH_TOOL]})
+                self.assertEqual(st, 200)
+                self.assertFalse(seen_auto[0], f"Auto-detected {model_id} must NOT send 'auto' effort!")
+                self.assertEqual(p.state.caps.model_profile, "qwen4_moe")
+                self.assertEqual(resp["unified_meta"]["model_profile"], "qwen4_moe")
+                self.assertEqual(b1.requests[0]["body"]["reasoning_effort"], "xhigh")
+            finally:
+                p.close()
+                b1.close()
+
+    def test_79_v64_qwen4_moe_with_0079_enabled_uses_auto_effort(self):
+        b1 = MockBackend(
+            models=["Cyber-Frost-35B-NVFP4"],
+            health_payload={"status": "ok", "has_0079": True},
+            handler=lambda body, i: make_completion(tool_calls=bash_tc("git status")),
+        )
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="auto", backend=b1.url, engine_has_0079="auto"))
+        try:
+            msgs = _agent_msgs([
+                ("ls", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
+            st, resp = p.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertTrue(p.state.engine_has_0079())
+            self.assertEqual(p.state.caps.model_profile, "qwen4_moe")
+            self.assertEqual(b1.requests[0]["body"]["reasoning_effort"], "auto")
+            self.assertEqual(b1.requests[0]["body"]["adaptive_min_budget"], 1024)
+            self.assertAlmostEqual(p.state.caps.chars_per_token, 2.7)
+            self.assertFalse(p.state.caps.supports_answer_max)
+        finally:
+            p.close()
+            b1.close()
+
+    def test_80_v64_inkling2_without_0079_stock_metal_fallback(self):
+        b1 = MockBackend(
+            models=["Inkling-2-Mini-Derisked"],
+            handler=lambda body, i: make_completion(tool_calls=bash_tc("ls"), content="FINAL_ANSWER: 7"),
+        )
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="inkling2", backend=b1.url, engine_has_0079="0", nontool_py_tool=False))
+        try:
+            msgs = _agent_msgs([("cat a.py", '{"returncode": 0, "output": "ok"}')])
+            st1, _ = p.post_json("/v1/chat/completions", {"model": "Inkling-2-Mini-Derisked", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertEqual(b1.requests[0]["body"]["reasoning_effort"], "max")
+            self.assertEqual(b1.requests[0]["body"]["thinking_budget"], 1024)
+            self.assertNotIn("adaptive_min_budget", b1.requests[0]["body"])
+            self.assertNotIn("answer_max", b1.requests[0]["body"])
+
+            st2, _ = p.post_json("/v1/chat/completions", {"model": "Inkling-2-Mini-Derisked", "messages": [{"role": "user", "content": "3+4?"}]})
+            self.assertEqual(st2, 200)
+            self.assertEqual(b1.requests[1]["body"]["reasoning_effort"], "low")
+        finally:
+            p.close()
+            b1.close()
+
+    def test_81_v64_self_learning_400_effort_enum_max_to_xhigh_to_high(self):
+        def _handler(body, i):
+            eff = body.get("reasoning_effort")
+            if eff not in ("xhigh", "high", "low", "off"):
+                return (400, {"error": {"message": "Invalid reasoning_effort: expected one of ('xhigh', 'high', 'low', 'off')"}})
+            return make_completion(tool_calls=bash_tc("pwd"))
+
+        b1 = MockBackend(models=["Inkling-2-Mini-Derisked"], handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="5090", model_profile="inkling2", backend=b1.url, engine_has_0079="0"))
+        try:
+            msgs = _agent_msgs([("cat a.py", '{"returncode": 0, "output": "ok"}')])
+            # Turn 1: sends "max" -> 400 enum -> auto-learns ('xhigh', 'high', 'low', 'off') -> retries "xhigh" -> 200!
+            st1, _ = p.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertEqual(b1.requests[0]["body"]["reasoning_effort"], "max")
+            self.assertEqual(b1.requests[1]["body"]["reasoning_effort"], "xhigh")
+            self.assertEqual(p.state.caps.supported_efforts, ("xhigh", "high", "low", "off"))
+
+            # Turn 2: immediately sends "xhigh" with ZERO 400!
+            st2, _ = p.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertEqual(len(b1.requests), 3)
+            self.assertEqual(b1.requests[2]["body"]["reasoning_effort"], "xhigh")
+        finally:
+            p.close()
+            b1.close()
+
+    def test_82_v64_self_learning_400_effort_stepdown_without_enum_list(self):
+        def _handler(body, i):
+            if body.get("reasoning_effort") == "xhigh":
+                return (400, {"error": {"message": "unsupported reasoning_effort value 'xhigh'"}})
+            return make_completion(tool_calls=bash_tc("pwd"))
+
+        b1 = MockBackend(models=["Cyber-Frost-35B-NVFP4"], handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, engine_has_0079="0"))
+        try:
+            msgs = _agent_msgs([("cat a.py", '{"returncode": 0, "output": "ok"}')])
+            st, _ = p.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(b1.requests[0]["body"]["reasoning_effort"], "xhigh")
+            self.assertEqual(b1.requests[1]["body"]["reasoning_effort"], "high")
+        finally:
+            p.close()
+            b1.close()
+
+    def test_83_v64_self_learning_400_strips_effort_for_non_reasoning_model(self):
+        def _handler(body, i):
+            if "reasoning_effort" in body:
+                return (422, {"error": {"message": "Extra inputs are not permitted: reasoning_effort"}})
+            return make_completion(content="FINAL_ANSWER: 99")
+
+        b1 = MockBackend(models=["generic-instruct-7b"], handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="generic", backend=b1.url, nontool_py_tool=False))
+        try:
+            st1, _ = p.post_json("/v1/chat/completions", {"model": "generic-instruct-7b", "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(st1, 200)
+            self.assertIn("reasoning_effort", b1.requests[0]["body"])
+            self.assertNotIn("reasoning_effort", b1.requests[1]["body"])
+            self.assertEqual(p.state.caps.supported_efforts, ())
+
+            # Next call strips reasoning_effort upfront with zero 422
+            st2, _ = p.post_json("/v1/chat/completions", {"model": "generic-instruct-7b", "messages": [{"role": "user", "content": "hi2"}]})
+            self.assertEqual(st2, 200)
+            self.assertEqual(len(b1.requests), 3)
+            self.assertNotIn("reasoning_effort", b1.requests[2]["body"])
+        finally:
+            p.close()
+            b1.close()
+
+    def test_84_v64_generic_profile_no_thinking_budget_bounds_loop_guard_and_critique(self):
+        critique_reqs: List[Dict[str, Any]] = []
+        loop_calls = [0]
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                critique_reqs.append(body)
+                return make_completion(content="VERDICT: APPROVE")
+            loop_calls[0] += 1
+            if loop_calls[0] == 1:
+                rep = ("Let me check this exact condition again and again carefully. " * 40)
+                return ("sse", [
+                    {"id": "lg", "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": rep[:1000]}}]},
+                    {"id": "lg", "choices": [{"index": 0, "delta": {"reasoning_content": rep[1000:]}}]},
+                    "[DONE]",
+                ])
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(models=["vllm-generic-model"], handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="generic", backend=b1.url, engine_has_0079="0", presubmit_spec_critique=True))
+        try:
+            msgs = _agent_msgs([
+                ("sed -i 's/x/y/' app.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 0, "output": "1 passed"}'),
+            ])
+            st, _ = p.post_json("/v1/chat/completions", {"model": "vllm-generic-model", "messages": msgs, "tools": [BASH_TOOL], "max_tokens": 32768})
+            self.assertEqual(st, 200)
+            # Loop guard retry bounded via max_tokens <= 8192 without thinking_budget/answer_max!
+            retry_req = b1.requests[1]["body"]
+            self.assertNotIn("thinking_budget", retry_req)
+            self.assertNotIn("answer_max", retry_req)
+            self.assertLessEqual(retry_req["max_tokens"], 8192)
+            # Pre-submit critique bounded via max_tokens <= 8192 without thinking_budget!
+            self.assertEqual(len(critique_reqs), 1)
+            self.assertNotIn("thinking_budget", critique_reqs[0])
+            self.assertLessEqual(critique_reqs[0]["max_tokens"], 8192)
+        finally:
+            p.close()
+            b1.close()
+
+    def test_85_v64_inline_think_tag_sse_fallback_splitter_across_chunks(self):
+        # 1) Fragmented <think>...</think> across SSE deltas splits cleanly into reasoning_content + content
+        chunks = [
+            {"id": "t1", "choices": [{"index": 0, "delta": {"role": "assistant", "content": " <thi"}}]},
+            {"id": "t1", "choices": [{"index": 0, "delta": {"content": "nk>Step 1: compute 6*7=42.</th"}}]},
+            {"id": "t1", "choices": [{"index": 0, "delta": {"content": "ink>\n\nFINAL_ANSWER: 42"}, "finish_reason": "stop"}]},
+            {"id": "t1", "choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 20}},
+            "[DONE]",
+        ]
+        b1 = MockBackend(handler=lambda body, i: ("sse", chunks))
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, nontool_py_tool=False))
+        try:
+            st, resp = p.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": [{"role": "user", "content": "6*7?"}]})
+            self.assertEqual(st, 200)
+            msg = resp["choices"][0]["message"]
+            self.assertEqual(msg.get("reasoning_content"), "Step 1: compute 6*7=42.")
+            self.assertEqual(msg.get("content"), "FINAL_ANSWER: 42")
+        finally:
+            p.close()
+            b1.close()
+
+        # 2) Runaway repetition inside inline <think> triggers LOOP_GUARD abort + retry!
+        def _loop_handler(body, i):
+            if i == 0:
+                rep = "Repeating the exact same verification loop over and over again. " * 45
+                return ("sse", [
+                    {"id": "t2", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "<think>" + rep[:1200]}}]},
+                    {"id": "t2", "choices": [{"index": 0, "delta": {"content": rep[1200:] + "</think>\n42"}}]},
+                    "[DONE]",
+                ])
+            return make_completion(content="FINAL_ANSWER: 42")
+
+        b2 = MockBackend(handler=_loop_handler)
+        p2 = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b2.url, nontool_py_tool=False))
+        try:
+            st, resp = p2.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": [{"role": "user", "content": "calc"}]})
+            self.assertEqual(st, 200)
+            self.assertEqual(resp["choices"][0]["message"]["content"], "FINAL_ANSWER: 42")
+            _, metrics = p2.get_json("/metrics")
+            self.assertEqual(metrics["loop_guard_aborts"], 1)
+        finally:
+            p2.close()
+            b2.close()
+
+    def test_86_v64_inline_think_tag_json_fallback_and_passthrough_safety(self):
+        # Non-SSE JSON fallback with <think>...</think>
+        msg = {"role": "assistant", "content": "<think>deep thought</think>\nClean answer"}
+        up6._split_inline_think_message(msg)
+        self.assertEqual(msg["reasoning_content"], "deep thought")
+        self.assertEqual(msg["content"], "Clean answer")
+
+        # Normal HTML/XML content starting with <div> MUST pass through untouched
+        sp = up6._ThinkTagStreamSplitter()
+        r1, c1 = sp.feed("<di")
+        r2, c2 = sp.feed("v>hello</div>")
+        r3, c3 = sp.flush()
+        self.assertEqual(r1 + r2 + r3, "")
+        self.assertEqual(c1 + c2 + c3, "<div>hello</div>")
+
+    def test_87_v64_double_encoded_tool_call_json_repair(self):
+        dbl = json.dumps(json.dumps({"command": "pytest -q"}))
+        parsed, repaired = up6.repair_tool_call_json(dbl)
+        self.assertEqual(parsed, {"command": "pytest -q"})
+        self.assertTrue(repaired)
+
+        tcs = [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": dbl}}]
+        valid, key, repaired_tcs = up6.canonicalize_tool_calls(tcs)
+        self.assertTrue(valid)
+        self.assertIsNotNone(key)
+        self.assertIsNotNone(repaired_tcs)
+        self.assertEqual(json.loads(repaired_tcs[0]["function"]["arguments"]), {"command": "pytest -q"})
+
+    def test_88_v64_live_prompt_tokens_calibrated_compaction(self):
+        # Window=10000 -> 92% threshold = 9200 tokens.
+        # At naive 3.2 chars/tok, ~24000 chars looks like ~7500 tokens (NO compaction!).
+        # After recording actual usage.prompt_tokens=9000 for ~19000 chars (~2.1 chars/tok),
+        # live calibration sees ~24000 chars -> ~11400 tokens (> 9200) and triggers proactive compaction!
+        cfg = up6.UnifiedProxyConfig(profile="mac-metal", model_profile="inkling2", context_window=10000, context_compact=True, verbose=False)
+        state = up6.RuntimeState(cfg)
+        # 4 bulky old messages (>3000 chars each so pass 1 compacts them) + 8 recent small messages (~24K total)
+        small_dense = [{"role": "system", "content": "SYS_CAL2"}, {"role": "user", "content": "Dense JSON task 2"}]
+        for i in range(4):
+            small_dense.append({"role": "tool", "tool_call_id": f"d{i}", "content": f"D{i}_" + ("x" * 4500)})
+        for i in range(8):
+            small_dense.append({"role": "tool", "tool_call_id": f"r{i}", "content": f"R{i}_" + ("y" * 700)})
+        body = {"messages": small_dense}
+        # ~23.6K chars / 3.2 = 7380 tokens <= 9200 -> no compact yet
+        _, did_before = up6.maybe_compact_proactive(body, state)
+        self.assertFalse(did_before)
+
+        # Record actual dense prompt_tokens observation (prior turn ~20K chars -> 9000 tokens => ~2.2 chars/tok)
+        state.record_prompt_tokens({"messages": small_dense[:-3]}, {"prompt_tokens": 9000})
+        # Now live estimate = 9000 + delta -> > 9200 tokens -> proactive compaction MUST fire!
+        compacted, did_after = up6.maybe_compact_proactive(body, state)
+        self.assertTrue(did_after)
+        self.assertLess(up6.estimate_prompt_chars(compacted), up6.estimate_prompt_chars(body))
+
+    def test_89_v64_qwen4_default_2p7_chars_per_token_compaction_threshold(self):
+        cfg_ink = up6.UnifiedProxyConfig(profile="mac-metal", model_profile="inkling2", context_window=131072)
+        cfg_q4 = up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", context_window=131072)
+        self.assertAlmostEqual(cfg_ink.default_chars_per_token, 3.2)
+        self.assertAlmostEqual(cfg_q4.default_chars_per_token, 2.7)
+        self.assertLess(cfg_q4.context_compact_char_limit, cfg_ink.context_compact_char_limit)
+
+    def test_90_v64_universal_400_overflow_recovery_vllm_sglang_llamacpp(self):
+        cfg = up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", context_window=131072, context_compact=True, verbose=False)
+        state = up6.RuntimeState(cfg)
+        msgs = [{"role": "system", "content": "SYS"}] + [
+            {"role": "tool", "tool_call_id": f"t{i}", "content": "Z" * 10000} for i in range(12)
+        ]
+        body = {"messages": msgs, "max_tokens": 8192}
+
+        # 1) vLLM reply clamp first (131072 - 129000 = 2072 reply tokens available)
+        vllm_err = "This model's maximum context length is 131072 tokens. However, you requested 137192 tokens (129000 in the messages, 8192 in the completion)."
+        rec1, did_compact1 = up6.recover_from_400(body, vllm_err, state)
+        self.assertIsNotNone(rec1)
+        self.assertFalse(did_compact1)
+        self.assertEqual(rec1["max_tokens"], 2072)
+
+        # 2) SGLang hard prompt overflow -> compaction
+        sgl_err = "Input length 135000 exceeds max context length 131072."
+        rec2, did_compact2 = up6.recover_from_400(body, sgl_err, state)
+        self.assertIsNotNone(rec2)
+        self.assertTrue(did_compact2)
+
+        # 3) llama.cpp hard overflow -> compaction
+        llama_err = "the request (135000 tokens) exceeds the available context size (131072 tokens)"
+        state2 = up6.RuntimeState(cfg)
+        rec3, did_compact3 = up6.recover_from_400(body, llama_err, state2)
+        self.assertIsNotNone(rec3)
+        self.assertTrue(did_compact3)
+
+    def test_91_v64_deepconf_fallback_without_split_reasoning_logprobs(self):
+        # 1) 700 content-only logprobs: first 188 high (-0.05), last 512 low (-1.50) -> r_tail512 MUST NOT collapse to r_mean!
+        c_only = [{"token": "a", "logprob": -0.05}] * 188 + [{"token": "b", "logprob": -1.50}] * 512
+        dc1 = up6.extract_deepconf_stats({"logprobs": {"content": c_only}})
+        self.assertAlmostEqual(dc1["r_tail512"], -1.50, places=3)
+        self.assertGreater(dc1["r_mean"], dc1["r_tail512"] + 0.30)
+
+        # 2) Content logprobs containing </think> boundary -> computes r_mean / r_tail512 strictly on pre-</think> tokens!
+        mixed = (
+            [{"token": "<think>", "logprob": -0.10}]
+            + [{"token": "step", "logprob": -0.80}] * 20
+            + [{"token": "</think>", "logprob": -0.01}]
+            + [{"token": "answer", "logprob": -0.01}] * 20
+        )
+        dc2 = up6.extract_deepconf_stats({"logprobs": {"content": mixed}})
+        self.assertLess(dc2["r_mean"], -0.70)
+        self.assertGreater(dc2["p_ans"], 0.95)
+
+    def test_92_v64_direct_suffix_auto_effort_remap_for_qwen4_and_generic(self):
+        b1 = MockBackend(models=["Cyber-Frost-35B-NVFP4"], handler=lambda body, i: make_completion(content="ok"))
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, engine_has_0079="0"))
+        try:
+            st, resp = p.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": "Cyber-Frost-35B-NVFP4-direct",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "auto",
+                    "adaptive_min_budget": 4096,
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(b1.requests[0]["body"]["reasoning_effort"], "xhigh")
+            self.assertNotIn("adaptive_min_budget", b1.requests[0]["body"])
+            self.assertEqual(resp["model"], "Cyber-Frost-35B-NVFP4-direct")
+        finally:
+            p.close()
+            b1.close()
+
+    def test_93_v64_mac_metal_presubmit_critique_respects_16384_cap(self):
+        critique_reqs: List[Dict[str, Any]] = []
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                critique_reqs.append(body)
+                return make_completion(content="VERDICT: APPROVE")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(models=["Cyber-Frost-35B-NVFP4"], handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, engine_has_0079="0", presubmit_spec_critique=True))
+        try:
+            msgs = _agent_msgs([
+                ("sed -i 's/old/new/' src/foo.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 0, "output": "2 passed"}'),
+            ])
+            st, resp = p.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(critique_reqs), 1)
+            self.assertEqual(critique_reqs[0]["reasoning_effort"], "xhigh")
+            self.assertEqual(critique_reqs[0]["max_tokens"], 16384)
+            self.assertLessEqual(critique_reqs[0]["thinking_budget"], 14336)
+            self.assertNotIn("adaptive_min_budget", critique_reqs[0])
+            self.assertNotIn("answer_max", critique_reqs[0])
+            self.assertEqual(resp["unified_meta"]["audit"], "approved:approved")
+        finally:
+            p.close()
+            b1.close()
+
+
+# ---------------------------------------------------------------------------
+# 15. v6.3.1 Forensic Bug Fixes & General 80%-Path Upgrades (Synced to v6.4)
+# ---------------------------------------------------------------------------
+
+class TestV64SyncedForensicBugFixes(unittest.TestCase):
+    def test_94_bug1_markdown_verdict_and_checklist_parsing_all_formats(self):
+        md_rejects = [
+            "**VERDICT:** REJECT: Missing null check on empty input.",
+            "**VERDICT**: REJECT — Default value was changed.",
+            "### VERDICT: REJECT\nThe patch drops error handling for empty buffers.",
+            "- **VERDICT:** **REJECT**: Existing unit test was weakened.",
+            "> _VERDICT_: **REJECTED** — Edge case untested.",
+            "1. **[CONTRADICTED]** Preserve default timeout — changed 30 to 10\n**VERDICT:** **REJECT**",
+            "- Handle negative inputs: **[UNVERIFIED]** — no test found\n### VERDICT: REJECT",
+            "| Requirement | Status | Notes |\n| Handle negative inputs | **UNVERIFIED** | Missing test |\n**VERDICT:** REJECT",
+        ]
+        for txt in md_rejects:
+            ok, reason, _, gaps = up6._parse_spec_critique_decision(txt)
+            self.assertTrue(ok, f"Expected REJECT intercept for:\n{txt}")
+            self.assertTrue(bool(reason))
+            self.assertTrue(bool(gaps))
+
+        for txt in ("**VERDICT:** APPROVE", "### **VERDICT**: **APPROVED**", "- **VERDICT:** `VERIFIED_OK`"):
+            ok, reason, _, _ = up6._parse_spec_critique_decision(txt)
+            self.assertFalse(ok, f"Expected APPROVE for: {txt}")
+            self.assertEqual(reason, "approved")
+
+        ok_fb, reason_fb, _, gaps_fb = up6._parse_spec_critique_decision(
+            "After reviewing the diff, I must REJECT: negative input raises wrong exception."
+        )
+        self.assertTrue(ok_fb)
+        self.assertIn("negative input", reason_fb)
+        self.assertTrue(bool(gaps_fb))
+
+        self.assertFalse(up6._parse_spec_critique_decision("Everything looks solid; do not reject this change.")[0])
+
+        # Never fail-open if [CONTRADICTED]/[UNVERIFIED] checklist items exist without explicit APPROVE
+        ok_no_v, _, _, gaps_no_v = up6._parse_spec_critique_decision(
+            "1. [VERIFIED] Basic flow works\n"
+            "2. [CONTRADICTED] Return HTTP 400 on malformed header — code still returns 500\n"
+        )
+        self.assertTrue(ok_no_v)
+        self.assertTrue(any("[CONTRADICTED]" in g for g in gaps_no_v))
+
+    def test_95_bug1_stray_tool_call_stripping_and_critic_max_tokens_cap(self):
+        with_closed_tc = (
+            "1. **[CONTRADICTED]** Keep backward compatibility\n"
+            "**VERDICT:** REJECT: Removed public helper function.\n"
+            "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"git diff\"}}</tool_call>"
+        )
+        ok1, reason1, _, gaps1 = up6._parse_spec_critique_decision(with_closed_tc)
+        self.assertTrue(ok1)
+        self.assertNotIn("<tool_call>", reason1)
+        self.assertTrue(all("<tool_call>" not in g for g in gaps1))
+
+        captured_reqs: List[Dict[str, Any]] = []
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                captured_reqs.append(body)
+                return make_completion(content="VERDICT: APPROVE")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        cfg = up6.UnifiedProxyConfig(
+            profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True, presubmit_critique_max_tokens=36864
+        )
+        proxy = RunningProxy(cfg)
+        try:
+            msgs = _agent_msgs([
+                ("sed -i 's/a/b/' src/app.py", '{"returncode": 0, "output": ""}'),
+                ("pytest tests/test_app.py", '{"returncode": 0, "output": "1 passed"}'),
+            ])
+            st, _ = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(captured_reqs), 1)
+            self.assertLessEqual(captured_reqs[0]["max_tokens"], 16384)
+            self.assertIn("<tool_call>", captured_reqs[0]["messages"][0]["content"])
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_96_bug1_existing_test_file_modification_flagged_in_critic_prompt(self):
+        captured: List[str] = []
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                captured.append(body["messages"][1]["content"])
+                return make_completion(content="VERDICT: APPROVE")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            diff_mod_test = (
+                "diff --git a/tests/test_logger.py b/tests/test_logger.py\n"
+                "--- a/tests/test_logger.py\n"
+                "+++ b/tests/test_logger.py\n"
+                "@@ -10,1 +10,1 @@\n"
+                "-assert records[-2] == 'ready'\n"
+                "+assert records[-3] == 'ready'\n"
+            )
+            msgs_mod = _agent_msgs([
+                ("sed -i 's/-2/-3/' tests/test_logger.py", '{"returncode": 0, "output": ""}'),
+                ("git diff", json.dumps({"returncode": 0, "output": diff_mod_test})),
+            ], task="Fix duplicate log entry without weakening existing tests.")
+            st1, _ = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs_mod, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertIn("modified_existing_test_files=True", captured[0])
+            self.assertIn("tests/test_logger.py", captured[0])
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_97_bug2_presubmit_max_intercepts_default_2_and_never_empty_content(self):
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                return make_completion(
+                    content="**VERDICT:** REJECT: Empty payload crashes parser.\n```bash\npytest -k test_empty\n```"
+                )
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            msgs = _agent_msgs([("sed -i 's/a/b/' parser.py", '{"returncode": 0, "output": ""}')], task="Bug2 metal test")
+            st1, r1 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertTrue(r1["unified_meta"]["audit"].startswith("intercepted#1:"))
+            self.assertTrue(len(r1["choices"][0]["message"]["content"].strip()) > 20)
+            st2, r2 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertTrue(r2["unified_meta"]["audit"].startswith("intercepted#2:"))
+            st3, r3 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st3, 200)
+            self.assertEqual(r3["unified_meta"]["audit"], "cap_bypass:2")
+        finally:
+            proxy.close()
+            b1.close()
+
+        _, safe_cmd = up6._synthesize_spec_nudge(["[CONTRADICTED] Bad default"], "Default changed")
+        proc = subprocess.run(["/bin/sh", "-c", safe_cmd], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_98_bug3_classify_bash_and_parse_read_slice_strip_shell_boilerplate(self):
+        for cmd in (
+            "cd /app && sed -n '1,80p' foo.py",
+            "cd /app && cat bar.py",
+            "cd /app && grep -rn baz .",
+            "cd /app && git diff",
+            "cd /app && ls -la",
+            "cd '/app/my repo'; head -n 20 foo.py",
+            "set -e && export FOO=1 && cd /app && cat bar.py",
+        ):
+            self.assertEqual(up6.classify_bash_command(cmd), "read", f"Expected read for {cmd!r}")
+        self.assertEqual(up6.classify_bash_command("cd /app && pytest -q"), "test")
+        self.assertEqual(up6.classify_bash_command("cd /app && sed -i 's/a/b/' x.py"), "edit")
+        self.assertEqual(up6.parse_read_slice("cd /app && sed -n '1,80p' foo.py"), ("range", "foo.py", 1, 80))
+
+    def test_99_bug3_det_score_clean_finish_beats_truncated_and_no_n1_metric_inflation(self):
+        cfg = up6.UnifiedProxyConfig(profile="5090")
+        state = up6.RuntimeState(cfg)
+        msgs = _agent_msgs([
+            ("sed -n '1,100p' src/app.py", '{"returncode": 0, "output": "..."}'),
+            ("pytest", '{"returncode": 1, "output": "FAILED"}'),
+        ])
+        sig = up6.classify_agent_turn(msgs, cfg)
+        c_clean_dup = {
+            "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+            "natural": True, "panic": False, "fin": "tool_calls", "rtok": 200,
+            "r_mean": -0.15, "r_tail512": -0.15, "p_ans": 0.90,
+            "cmd": "sed -n '20,40p' src/app.py", "norm_cmd": "sed -n 20,40p src/app.py",
+            "read_slice": ("range", "src/app.py", 20, 40),
+            "action_kind": "read", "key": "TC:dup", "source": "A",
+            "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+        }
+        c_trunc = dict(c_clean_dup, natural=False, fin="length", cmd="cat src/other.py", norm_cmd="cat src/other.py", read_slice=("full", "src/other.py", 1, 10**9), key="TC:trunc")
+        winner, _ = up6._select_agent_winner([c_trunc, c_clean_dup], sig, msgs, "", "Inkling", state, "tool_calls")
+        self.assertEqual(winner["key"], "TC:dup")
+
+        # Late wrapup disables edit boost
+        turns = [("sed -i 's/a/b/' src/app.py", '{"returncode": 0, "output": ""}')]
+        turns += [(f"cat src/f_{i}.py", '{"returncode": 0, "output": "ok"}') for i in range(91)]
+        sig_late = up6.classify_agent_turn(_agent_msgs(turns), cfg)
+        mult_e, tag_e = up6._forward_progress_boost({"action_kind": "edit", "cmd": "sed -i 's/x/y/' src/app.py", "norm_cmd": ""}, sig_late, cfg)
+        self.assertEqual(mult_e, 1.0)
+        self.assertEqual(tag_e, "late_wrapup_edit_neutral")
+
+        # Single-candidate N=1 turn does not inflate forward_progress_boosts
+        b1 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("sed -i 's/1/2/' src/a.py")))
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        try:
+            m = _agent_msgs([("ls", '{"returncode": 0, "output": "a"}'), ("cat a", '{"returncode": 0, "output": "1"}')])
+            st, resp = p.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(resp["unified_meta"]["vote"], "single")
+            _, met = p.get_json("/metrics")
+            self.assertEqual(met["forward_progress_boosts"], 0)
+        finally:
+            p.close()
+            b1.close()
+
+    def test_100_bug4_hard_failure_rc0_and_content_loop_guard(self):
+        self.assertFalse(up6._is_hard_failure_obs('{"returncode": 0, "output": "pkg/a.go:42: func f()"}', cmd_kind="read"))
+        self.assertFalse(up6._is_hard_failure_obs('{"returncode": 0, "output": "OK -> ValueError: bad"}', cmd_kind="other"))
+        self.assertTrue(up6._is_hard_failure_obs('{"returncode": 0, "output": "FAILED tests/test_a.py::test_x"}', cmd_kind="test"))
+        self.assertTrue(up6._is_hard_failure_obs('{"returncode": 1, "output": ""}', cmd_kind="read"))
+
+        rep_block = "echo checking_repeated_tool_call_content_payload_1234567890_alpha_beta_gamma; " * 4
+
+        def _handler(body, i):
+            if i == 0:
+                chunks = [
+                    {"id": "clg", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "<tool_call>{\"cmd\":\""}}]},
+                ] + [
+                    {"id": "clg", "choices": [{"index": 0, "delta": {"content": rep_block}}]}
+                    for _ in range(30)
+                ] + ["[DONE]"]
+                return ("sse", chunks)
+            return make_completion(content="FINAL_ANSWER: rescued_metal_content_loop")
+
+        b1 = MockBackend(handler=_handler)
+        p = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, engine_has_0079="0", loop_guard=True))
+        try:
+            st, resp = p.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": [{"role": "user", "content": "hi"}], "temperature": 0.0, "max_tokens": 32768})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b1.requests), 2)
+            self.assertGreater(b1.requests[1]["body"].get("temperature", 0.0), 0.0)
+            self.assertNotIn("answer_max", b1.requests[1]["body"])  # qwen4_moe safety preserved!
+            _, met = p.get_json("/metrics")
+            self.assertEqual(met["loop_guard_aborts"], 1)
+            self.assertEqual(met["content_loop_guard_aborts"], 1)
+        finally:
+            p.close()
+            b1.close()
+
+    def test_101_bug4_deep_turn_effort_respects_backend_capabilities_qwen4_and_inkling2(self):
+        # 1. qwen4_moe with 0079=1: Tier-0 explore -> "auto" (1024); Tier-2 post_error -> "xhigh" (NOT "max"!)
+        b_q = MockBackend(
+            models=["Cyber-Frost-35B-NVFP4"],
+            health_payload={"status": "ok", "has_0079": True},
+            handler=lambda body, i: make_completion(tool_calls=bash_tc("git status")),
+        )
+        p_q = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b_q.url, engine_has_0079="1"))
+        try:
+            m_explore = _agent_msgs([
+                ("ls", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
+            m_err = _agent_msgs([
+                ("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 1, "output": "FAILED"}'),
+            ])
+            st1, r1 = p_q.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m_explore, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertEqual(b_q.requests[0]["body"]["reasoning_effort"], "auto")
+            self.assertEqual(b_q.requests[0]["body"]["adaptive_min_budget"], 1024)
+            self.assertFalse(r1["unified_meta"]["deep_effort_actuated"])
+
+            before = len(b_q.requests)
+            st2, r2 = p_q.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m_err, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertTrue(r2["unified_meta"]["deep_effort_actuated"])
+            for r in b_q.requests[before:]:
+                self.assertEqual(r["body"]["reasoning_effort"], "xhigh")
+                self.assertNotIn("adaptive_min_budget", r["body"])
+        finally:
+            p_q.close()
+            b_q.close()
+
+        # 2. inkling2 with 0079=1: Tier-0 explore -> "auto" (1024); Tier-2 post_error -> "max"; toggle DEEP_TURN_MAX_EFFORT=0 -> "auto"
+        b_i = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("git status")))
+        b_off = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("git status")))
+        p_i = RunningProxy(up6.UnifiedProxyConfig(profile="5090", model_profile="inkling2", backend=b_i.url, engine_has_0079="1"))
+        p_off = RunningProxy(up6.UnifiedProxyConfig(profile="5090", model_profile="inkling2", backend=b_off.url, engine_has_0079="1", deep_turn_max_effort=False))
+        try:
+            m_err = _agent_msgs([
+                ("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 1, "output": "FAILED"}'),
+            ])
+            st1, _ = p_i.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_err, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertEqual(b_i.requests[0]["body"]["reasoning_effort"], "max")
+
+            st2, _ = p_off.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_err, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertEqual(b_off.requests[0]["body"]["reasoning_effort"], "auto")
+            self.assertEqual(b_off.requests[0]["body"]["adaptive_min_budget"], 20480)
+        finally:
+            p_i.close()
+            p_off.close()
+            b_i.close()
+            b_off.close()
+
+    def test_102_p0_1_content_loop_guard_zero_false_positives_and_per_index_tc_tracking(self):
+        # 1. Normal 10+ method unittest file (>6000 chars) MUST return False
+        unittest_code = "\n\n".join(
+            f"    def test_case_{i:02d}_behavior(self):\n"
+            f"        res = compute_value(arg_a={i}, arg_b={i * 3 + 1}, mode='mode_{i}')\n"
+            f"        self.assertEqual(res.status_code, 200)\n"
+            f"        self.assertEqual(res.payload['item_{i}'], {i * 7 + 2})\n"
+            f"        self.assertTrue(res.verified_for_case_{i})\n"
+            for i in range(25)
+        )
+        self.assertGreaterEqual(len(unittest_code), 6000)
+        self.assertFalse(up6._detect_content_loop(unittest_code, len(unittest_code)))
+
+        # 2. 12+ item JSON fixture array (>6000 chars) MUST return False
+        json_fixture = json.dumps(
+            [
+                {
+                    "id": f"rec-{i:04d}",
+                    "name": f"service_endpoint_{i}_handler",
+                    "description": f"Validates request payload variant #{i} with offset {i * 17}",
+                    "tags": [f"tag_{i}", f"group_{i % 5}", f"tier_{i % 3}"],
+                    "enabled": (i % 2 == 0),
+                    "timeout_ms": 1000 + i * 250,
+                }
+                for i in range(30)
+            ],
+            indent=2,
+        )
+        self.assertGreaterEqual(len(json_fixture), 6000)
+        self.assertFalse(up6._detect_content_loop(json_fixture, len(json_fixture)))
+
+        # 3. 6+ `# ====` comment banners interleaved with normal code (>6000 chars) MUST return False
+        banner_code = "\n".join(
+            f"# {'=' * 78}\n# Section {i}: module_part_{i}\n# {'=' * 78}\n"
+            + "\n".join(f"def fn_{i}_{j}(x): return x + {i * 100 + j}" for j in range(15))
+            for i in range(10)
+        )
+        self.assertGreaterEqual(len(banner_code), 6000)
+        self.assertFalse(up6._detect_content_loop(banner_code, len(banner_code)))
+
+        # 4. `<tool_call>` inside fenced code blocks and heredocs MUST NOT trigger unclosed tag count!
+        fenced_doc = "```xml\n" + "<tool_call>\n" * 8 + "```\n"
+        self.assertEqual(up6._count_unclosed_tool_calls_outside_code(fenced_doc), (0, 0))
+        heredoc_cmd = "cat <<'EOF' > docs/example.md\n" + "<tool_call>\n" * 8 + "EOF\n"
+        self.assertEqual(up6._count_unclosed_tool_calls_outside_code(heredoc_cmd), (0, 0))
+        raw_spam = "<tool_call>foo\n" * 6
+        delta, _ = up6._count_unclosed_tool_calls_outside_code(raw_spam)
+        self.assertEqual(delta, 6)
+        self.assertTrue(up6._detect_content_loop(raw_spam, len(raw_spam), open_tc_delta=delta))
+
+        # 5. 12 parallel `sed -n` tool calls streamed over SSE MUST NOT abort (per-index tracking!)
+        def _parallel_12_handler(body, i):
+            chunks = [{"id": "par12", "choices": [{"index": 0, "delta": {"role": "assistant"}}]}]
+            for idx in range(12):
+                chunks.append({
+                    "id": "par12",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": idx,
+                                "id": f"call_{idx}",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": json.dumps({"command": f"sed -n '{idx * 40 + 1},{idx * 40 + 40}p' src/module.py"}),
+                                },
+                            }]
+                        },
+                    }],
+                })
+            chunks.append({"id": "par12", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+            chunks.append("[DONE]")
+            return ("sse", chunks)
+
+        b1 = MockBackend(handler=_parallel_12_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", loop_guard=True))
+        try:
+            msgs = _agent_msgs([("ls", '{"returncode": 0, "output": "src/"}'), ("pwd", '{"returncode": 0, "output": "/app"}')])
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(resp["choices"][0]["message"]["tool_calls"]), 12)
+            _, met = proxy.get_json("/metrics")
+            self.assertEqual(met["loop_guard_aborts"], 0)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_103_p0_2_extract_obs_output_head_tail_and_stdout_stderr(self):
+        head_diff = (
+            "diff --git a/src/core.py b/src/core.py\n--- a/src/core.py\n+++ b/src/core.py\n@@ -1 +1 @@\n-x=1\n+x=2\n"
+            + ("# filler context line\n" * 300)
+        )
+        tail_diff = (
+            "diff --git a/tests/test_core.py b/tests/test_core.py\n"
+            "--- a/tests/test_core.py\n+++ b/tests/test_core.py\n"
+            "@@ -20,1 +20,1 @@\n-assert res == 1\n+assert res == 2\n"
+        )
+        obs_head_tail_diff = json.dumps({"returncode": 0, "output_head": head_diff, "output_tail": tail_diff})
+        mod = up6._detect_modified_existing_test_files([(2, "git diff", "read", obs_head_tail_diff)], [])
+        self.assertEqual(mod, ["tests/test_core.py"])
+
+        obs_head_tail_fail = json.dumps({
+            "returncode": 0,
+            "output_head": "collecting tests...\n" + ("passed test_ok\n" * 400),
+            "output_tail": "FAILED tests/test_core.py::test_edge\n=== 1 failed, 400 passed in 2.1s ===\n",
+        })
+        self.assertTrue(up6._is_hard_failure_obs(obs_head_tail_fail, cmd_kind="test"))
+
+        obs_stdout_stderr = json.dumps({
+            "returncode": 0,
+            "stdout": "running suite...\nok",
+            "stderr": "FAILED tests/test_net.py::test_timeout",
+        })
+        self.assertTrue(up6._is_hard_failure_obs(obs_stdout_stderr, cmd_kind="test"))
+
+    def test_104_p0_3_redos_regex_guards_finish_under_50ms(self):
+        t0 = time.perf_counter()
+        evil_set = "set " + "-a " * 30 + "!"
+        self.assertEqual(up6._strip_shell_boilerplate(evil_set), evil_set)
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0)
+
+        t1 = time.perf_counter()
+        evil_banner = "=== 1 failed " + "=" * 30000 + "!\n"
+        self.assertFalse(up6._is_hard_failure_obs(json.dumps({"returncode": 0, "output": evil_banner}), cmd_kind="test"))
+        self.assertLess((time.perf_counter() - t1) * 1000.0, 50.0)
+
+    def test_105_p1_1_classify_bash_command_zero_false_edits_and_shell_chains(self):
+        self.assertEqual(up6.classify_bash_command("grep -ln handle src/"), "read")
+        self.assertEqual(up6.classify_bash_command('python3 -c "print(open(\'a.py\').read())"'), "other")
+        self.assertEqual(up6.classify_bash_command('python3 -c "print(open(\'a.py\', \'r\').read())"'), "other")
+        self.assertEqual(up6.classify_bash_command('python3 -c "open(\'a.py\', \'w\').write(\'x\')"'), "edit")
+        self.assertEqual(up6.classify_bash_command('python3 -c "open(\'a.py\', mode=\'a\').write(\'x\')"'), "edit")
+        self.assertEqual(up6.classify_bash_command('rg "fn foo() -> Result" src/'), "read")
+        self.assertEqual(up6.classify_bash_command('rg "=>" src/'), "read")
+        self.assertEqual(up6.classify_bash_command("awk 'length > 79' src/app.py"), "read")
+        self.assertEqual(up6.classify_bash_command("sed -n '1,20p' src/app.py # sed -i note"), "read")
+        self.assertEqual(up6.classify_bash_command("pytest -q > /tmp/final_test.log 2>&1"), "test")
+        self.assertEqual(up6.classify_bash_command("go test ./... 2>&1 | tee /tmp/test.log"), "test")
+        self.assertEqual(up6.classify_bash_command("yarn jest 2>&1 | tee -a /var/tmp/jest.out"), "test")
+        self.assertEqual(up6.classify_bash_command("pytest -q > results.txt"), "edit")
+        self.assertEqual(up6.classify_bash_command("cd /app && sleep 5 && pytest tests/"), "test")
+        self.assertEqual(up6.classify_bash_command("cd /app && sleep 5 && sed -i 's/a/b/' src/a.py"), "edit")
+        self.assertEqual(up6.classify_bash_command("VAR=1 && cat a.py"), "read")
+        self.assertEqual(up6.classify_bash_command("env PYTHONPATH=/app pytest -q"), "test")
+        _, nudge_cmd = up6._synthesize_spec_nudge(["[CONTRADICTED] Remove /tmp/shim hack and go.work"], "dirty shim")
+        self.assertEqual(up6.classify_bash_command(nudge_cmd), "other")
+        sig = up6.classify_agent_turn(_agent_msgs([(nudge_cmd, '{"returncode": 1, "output": "rejected"}')]), up6.UnifiedProxyConfig())
+        self.assertFalse(sig.dirty_shim_flag)
+
+    def test_106_p1_2_spec_critique_thinking_budget_length_retry_and_parser_edge_cases(self):
+        cleaned = up6._clean_md_line("* Handle `__init__` with **kwargs: **[UNVERIFIED]** — missing check")
+        self.assertTrue(cleaned.startswith("- "))
+        self.assertIn("__init__", cleaned)
+        self.assertIn("**kwargs", cleaned)
+        ok_b, _, _, gaps_b = up6._parse_spec_critique_decision("* Handle `__init__` with **kwargs: **[UNVERIFIED]** — missing check")
+        self.assertTrue(ok_b)
+        self.assertTrue(any("__init__" in g and "**kwargs" in g for g in gaps_b))
+
+        unclosed_before_v = "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"\nVERDICT: REJECT: Missing null check on input."
+        ok_u, reason_u, _, _ = up6._parse_spec_critique_decision(unclosed_before_v)
+        self.assertTrue(ok_u)
+        self.assertIn("Missing null check", reason_u)
+
+        prose_num = "1. [UNVERIFIED] Handle negative timeout — missing test\n2. APPROVED tests do not cover negative values\n"
+        self.assertTrue(up6._parse_spec_critique_decision(prose_num)[0])
+        self.assertTrue(up6._parse_spec_critique_decision("1. [CONTRADICTED] Default changed\nAPPROVE\n")[0])
+
+        self.assertFalse(up6._parse_spec_critique_decision("1. [VERIFIED] REJECT invalid tokens with 400\nAll requirements are verified and ready to submit.")[0])
+        self.assertFalse(up6._parse_spec_critique_decision("There is no need to ever REJECT this clean fix.")[0])
+        self.assertFalse(up6._parse_spec_critique_decision("Deciding APPROVE vs REJECT: everything is clean.")[0])
+        self.assertFalse(up6._parse_spec_critique_decision("1. [VERIFIED] State machine transitions to REJECT on error\nApproved and ready to submit.")[0])
+
+        ok_ji, reason_ji, _, gaps_ji = up6._parse_spec_critique_decision(json.dumps({"verdict": "REJECT: Missing empty check"}))
+        self.assertTrue(ok_ji)
+        self.assertIn("Missing empty check", reason_ji)
+        self.assertTrue(bool(gaps_ji))
+        self.assertFalse(up6._parse_spec_critique_decision("REJECT")[0])
+        self.assertFalse(up6._parse_spec_critique_decision("VERDICT: REJECT")[0])
+
+        critic_reqs: List[Dict[str, Any]] = []
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                critic_reqs.append(body)
+                if len(critic_reqs) == 1:
+                    return make_completion(reasoning="thinking too long...", content="", finish_reason="length")
+                return make_completion(content="1. [UNVERIFIED] Edge case Z\nVERDICT: REJECT: Edge case Z untested")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            msgs = _agent_msgs([("sed -i 's/1/2/' src/a.py", '{"returncode": 0, "output": ""}')], task="Metal critic retry test")
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(critic_reqs), 2)
+            self.assertEqual(critic_reqs[0]["thinking_budget"], 14336)
+            self.assertEqual(critic_reqs[1]["temperature"], 0.2)
+            self.assertEqual(critic_reqs[1]["thinking_budget"], 6144)
+            self.assertTrue(resp["unified_meta"]["audit"].startswith("intercepted#1:"))
+            st2, resp2 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertTrue(resp2["unified_meta"]["audit"].startswith("intercepted#2:"))
+            _, met = proxy.get_json("/metrics")
+            self.assertEqual(met["presubmit_spec_critiques"], 2)
+            self.assertEqual(met["presubmit_spec_rejects"], 2)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_107_p1_3_backend_capabilities_generic_and_strip_never_attach_adaptive_min_budget(self):
+        # 1. generic + 0079=1: eff=="high" (never "auto"), so adaptive_min_budget MUST NEVER be attached and deep_actuated==False!
+        b_gen = MockBackend(
+            models=["custom-openai-model"],
+            health_payload={"status": "ok", "has_0079": True},
+            handler=lambda body, i: (
+                make_completion(content="VERDICT: APPROVE")
+                if "pre-submission" in ((body.get("messages") or [{}])[0].get("content", "")).lower()
+                else make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+            ),
+        )
+        p_gen = RunningProxy(
+            up6.UnifiedProxyConfig(profile="mac-metal", model_profile="generic", backend=b_gen.url, engine_has_0079="1")
+        )
+        try:
+            m_explore = _agent_msgs([
+                ("ls", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
+            st1, r1 = p_gen.post_json("/v1/chat/completions", {"model": "custom-openai-model", "messages": m_explore, "tools": [BASH_TOOL]})
+            self.assertEqual(st1, 200)
+            self.assertFalse(r1["unified_meta"]["deep_effort_actuated"])
+            self.assertIsNone(r1["unified_meta"]["adaptive_min_budget"])
+            for req in b_gen.requests:
+                self.assertNotIn("adaptive_min_budget", req["body"])
+
+            # Also verify presubmit critique on generic + 0079=1 NEVER attaches adaptive_min_budget or increments deep_effort_escalations!
+            b_gen.requests.clear()
+            m_edit = _agent_msgs([("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}')], task="Generic presubmit")
+            st2, r2 = p_gen.post_json("/v1/chat/completions", {"model": "custom-openai-model", "messages": m_edit, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertFalse(r2["unified_meta"]["deep_effort_actuated"])
+            for req in b_gen.requests:
+                self.assertNotIn("adaptive_min_budget", req["body"])
+                self.assertNotIn("thinking_budget", req["body"])
+            _, met = p_gen.get_json("/metrics")
+            self.assertEqual(met["deep_effort_escalations"], 0)
+        finally:
+            p_gen.close()
+            b_gen.close()
+
+        # 2. default_effort_override="strip" + 0079=1: eff==None -> NEVER attaches reasoning_effort or adaptive_min_budget!
+        b_strip = MockBackend(
+            models=["non-reasoning-model"],
+            health_payload={"status": "ok", "has_0079": True},
+            handler=lambda body, i: make_completion(tool_calls=bash_tc("git status")),
+        )
+        p_strip = RunningProxy(
+            up6.UnifiedProxyConfig(
+                profile="mac-metal",
+                model_profile="generic",
+                default_effort_override="strip",
+                backend=b_strip.url,
+                engine_has_0079="1",
+            )
+        )
+        try:
+            m_explore = _agent_msgs([
+                ("ls", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "ok"}'),
+            ])
+            st, resp = p_strip.post_json("/v1/chat/completions", {"model": "non-reasoning-model", "messages": m_explore, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertFalse(resp["unified_meta"]["deep_effort_actuated"])
+            self.assertIsNone(resp["unified_meta"]["adaptive_min_budget"])
+            self.assertIsNone(resp["unified_meta"]["reasoning_effort"])
+            self.assertNotIn("reasoning_effort", b_strip.requests[0]["body"])
+            self.assertNotIn("adaptive_min_budget", b_strip.requests[0]["body"])
+        finally:
+            p_strip.close()
+            b_strip.close()
+
+        # 3. Loop-guard retry when supports_thinking_budget=False MUST pop max_completion_tokens!
+        loop_chunk = "Repeat the same invariant over and over again forever and ever! " * 6
+
+        def _loop_generic_handler(body, i):
+            if i == 0:
+                chunks = [
+                    {"id": "lg", "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": loop_chunk}}]}
+                    for _ in range(10)
+                ] + ["[DONE]"]
+                return ("sse", chunks)
+            return make_completion(content="FINAL_ANSWER: ok")
+
+        b_lg = MockBackend(models=["custom-openai-model"], handler=_loop_generic_handler)
+        p_lg = RunningProxy(
+            up6.UnifiedProxyConfig(profile="mac-metal", model_profile="generic", backend=b_lg.url, engine_has_0079="0", loop_guard=True)
+        )
+        try:
+            st, _ = p_lg.post_json(
+                "/v1/chat/completions",
+                {"model": "custom-openai-model", "messages": [{"role": "user", "content": "x"}], "max_completion_tokens": 16384},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b_lg.requests), 2)
+            self.assertNotIn("max_completion_tokens", b_lg.requests[1]["body"])
+            self.assertEqual(b_lg.requests[1]["body"]["max_tokens"], 8192)
+            self.assertNotIn("thinking_budget", b_lg.requests[1]["body"])
+        finally:
+            p_lg.close()
+            b_lg.close()
+
+    def test_108_p1_4_detect_modified_existing_test_files_sed_perl_and_narrow_diff(self):
+        for ecmd in (
+            "sed -i 's/foo bar/baz qux/' tests/test_spaces.py",
+            "sed -i.bak 's/1/2/' tests/test_bak.py",
+            "sed -i -e 's/1/2/' -e 's/3/4/' tests/test_multi_e.py",
+            "perl -pi -e 's/old/new/g' tests/test_perl.py",
+        ):
+            found = up6._detect_modified_existing_test_files([], [(1, ecmd, "edit", "")])
+            self.assertEqual(len(found), 1, f"Expected 1 test file for: {ecmd}")
+            self.assertTrue(found[0].startswith("tests/test_"))
+
+        full_diff_obs = json.dumps({
+            "returncode": 0,
+            "output": (
+                "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n"
+                "@@ -5 +5 @@\n-assert x == 1\n+assert x == 2\n"
+            ),
+        })
+        narrow_diff_obs = json.dumps({
+            "returncode": 0,
+            "output": "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-a\n+b\n",
+        })
+        found_agg = up6._detect_modified_existing_test_files(
+            [(2, "git diff", "read", full_diff_obs), (4, "git diff src/app.py", "read", narrow_diff_obs)],
+            [],
+        )
+        self.assertEqual(found_agg, ["tests/test_app.py"])
+
+    def test_109_p2_loop_guard_small_max_tokens_and_unified_meta_accuracy(self):
+        loop_chunk = "Repeat the same invariant over and over again forever and ever! " * 6
+
+        def _handler_small_mt(body, i):
+            if i == 0:
+                chunks = [
+                    {"id": "smt", "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": loop_chunk}}]}
+                    for _ in range(10)
+                ] + ["[DONE]"]
+                return ("sse", chunks)
+            return make_completion(content="FINAL_ANSWER: ok")
+
+        b1 = MockBackend(handler=_handler_small_mt)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", loop_guard=True))
+        try:
+            st, _ = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": [{"role": "user", "content": "x"}], "max_tokens": 512})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b1.requests), 2)
+            self.assertEqual(b1.requests[1]["body"]["thinking_budget"], 256)
+            self.assertLess(b1.requests[1]["body"]["thinking_budget"], 512)
+        finally:
+            proxy.close()
+            b1.close()
+
+        def _handler_esc(body, i):
+            if i == 0:
+                return make_completion(tool_calls=bash_tc("git status"), r_lp=-2.5)
+            return make_completion(tool_calls=bash_tc("git diff"), r_lp=-0.1)
+
+        b2 = MockBackend(handler=_handler_esc)
+        proxy2 = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b2.url, engine_has_0079="1"))
+        try:
+            msgs_t1 = _agent_msgs([
+                ("ls", '{"returncode": 0, "output": "a.py"}'),
+                ("pytest", '{"returncode": 0, "output": "1 passed"}'),
+            ])
+            st, resp = proxy2.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs_t1, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(resp["unified_meta"]["tier"], 2)
+            self.assertEqual(resp["unified_meta"]["reasoning_effort"], "max")
+            self.assertTrue(resp["unified_meta"]["deep_effort_actuated"])
+            self.assertIsNone(resp["unified_meta"]["adaptive_min_budget"])
+        finally:
+            proxy2.close()
+            b2.close()
+
+    def test_110_v64_nontool_longctx_min_budget_capability_gated(self):
+        long_prompt = "Context document line with distinct facts.\n" * 1000  # > 40,000 chars
+
+        # 1. inkling2 + 0079=1: long-context non-tool prompt gets adaptive_min_budget=4096 (on fast + esc),
+        #    preserves higher caller floor (8192), skips short prompts, and skips non-"auto" effort ("max")!
+        def _inkling_handler(body, i):
+            if i == 0:
+                return make_completion(content="FINAL_ANSWER: 42", r_lp=-1.2)
+            return make_completion(content="FINAL_ANSWER: 42", r_lp=-0.05)
+
+        b_i = MockBackend(handler=_inkling_handler)
+        p_i = RunningProxy(up6.UnifiedProxyConfig(profile="5090", model_profile="inkling2", backend=b_i.url, engine_has_0079="1"))
+        try:
+            st_h, h = p_i.get_json("/health")
+            self.assertEqual(st_h, 200)
+            self.assertEqual(h["version"], "unified_proxy_v6.4.1")
+            self.assertEqual(h["nontool_longctx_min_budget"], 4096)
+            self.assertTrue(h["capabilities"]["supports_adaptive_min_budget"])
+
+            st1, r1 = p_i.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": long_prompt}], "reasoning_effort": "auto"},
+            )
+            self.assertEqual(st1, 200)
+            self.assertEqual(r1["unified_meta"]["adaptive_min_budget"], 4096)
+            self.assertGreaterEqual(len(b_i.requests), 2)
+            for req in b_i.requests:
+                self.assertEqual(req["body"].get("reasoning_effort"), "auto")
+                self.assertEqual(req["body"].get("adaptive_min_budget"), 4096)
+
+            # Higher caller floor preserved
+            b_i.requests.clear()
+            st_hi, r_hi = p_i.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": long_prompt}], "reasoning_effort": "auto", "adaptive_min_budget": 8192},
+            )
+            self.assertEqual(st_hi, 200)
+            self.assertEqual(r_hi["unified_meta"]["adaptive_min_budget"], 8192)
+            hi_reqs = [r for r in b_i.requests if r["body"].get("adaptive_min_budget") == 8192]
+            self.assertGreaterEqual(len(hi_reqs), 1)
+
+            # Short non-tool prompt MUST NOT attach adaptive_min_budget
+            b_i.requests.clear()
+            st_s, r_s = p_i.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": "2+2?"}], "reasoning_effort": "auto"},
+            )
+            self.assertEqual(st_s, 200)
+            self.assertIsNone(r_s["unified_meta"]["adaptive_min_budget"])
+            short_reqs = [
+                r for r in b_i.requests
+                if any(m.get("content") == "2+2?" for m in (r["body"].get("messages") or []))
+            ]
+            self.assertGreaterEqual(len(short_reqs), 1)
+            self.assertNotIn("adaptive_min_budget", short_reqs[0]["body"])
+
+            # Explicit non-"auto" effort ("max") MUST NOT attach adaptive_min_budget
+            b_i.requests.clear()
+            st_m, r_m = p_i.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": long_prompt}], "reasoning_effort": "max"},
+            )
+            self.assertEqual(st_m, 200)
+            self.assertIsNone(r_m["unified_meta"]["adaptive_min_budget"])
+            max_reqs = [r for r in b_i.requests if r["body"].get("reasoning_effort") == "max"]
+            self.assertGreaterEqual(len(max_reqs), 1)
+            self.assertNotIn("adaptive_min_budget", max_reqs[0]["body"])
+        finally:
+            p_i.close()
+            b_i.close()
+
+        # 2. qwen4_moe on Mac Metal (stock TensorFold, engine_has_0079="auto"): NEVER leaks adaptive_min_budget!
+        b_q = MockBackend(
+            models=["Cyber-Frost-35B-NVFP4"],
+            health_payload={"status": "ok"},
+            handler=lambda body, i: make_completion(content="FINAL_ANSWER: 99"),
+        )
+        p_q = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b_q.url, engine_has_0079="auto"))
+        try:
+            st_q, r_q = p_q.post_json(
+                "/v1/chat/completions",
+                {"model": "Cyber-Frost-35B-NVFP4", "messages": [{"role": "user", "content": long_prompt}], "reasoning_effort": "auto"},
+            )
+            self.assertEqual(st_q, 200)
+            self.assertFalse(p_q.state.caps.supports_adaptive_min_budget)
+            self.assertIsNone(r_q["unified_meta"]["adaptive_min_budget"])
+            for req in b_q.requests:
+                self.assertEqual(req["body"].get("reasoning_effort"), "xhigh")
+                self.assertNotIn("adaptive_min_budget", req["body"])
+        finally:
+            p_q.close()
+            b_q.close()
+
+        # 3. generic + 0079=1: supports_adaptive_min_budget=False -> NEVER leaks adaptive_min_budget!
+        b_g = MockBackend(
+            models=["custom-openai-model"],
+            health_payload={"status": "ok", "has_0079": True},
+            handler=lambda body, i: make_completion(content="FINAL_ANSWER: 99"),
+        )
+        p_g = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="generic", backend=b_g.url, engine_has_0079="1"))
+        try:
+            st_g, r_g = p_g.post_json(
+                "/v1/chat/completions",
+                {"model": "custom-openai-model", "messages": [{"role": "user", "content": long_prompt}], "reasoning_effort": "auto"},
+            )
+            self.assertEqual(st_g, 200)
+            self.assertFalse(p_g.state.caps.supports_adaptive_min_budget)
+            self.assertIsNone(r_g["unified_meta"]["adaptive_min_budget"])
+            for req in b_g.requests:
+                self.assertEqual(req["body"].get("reasoning_effort"), "high")
+                self.assertNotIn("adaptive_min_budget", req["body"])
+        finally:
+            p_g.close()
+            b_g.close()
+
+        # 4. Explicit supports_adaptive_min_budget=False on inkling2 + 0079=1 blocks adaptive_min_budget cleanly!
+        b_noamb = MockBackend(handler=lambda body, i: make_completion(content="FINAL_ANSWER: 1"))
+        p_noamb = RunningProxy(up6.UnifiedProxyConfig(profile="5090", model_profile="inkling2", backend=b_noamb.url, engine_has_0079="1"))
+        try:
+            p_noamb.state.caps.supports_adaptive_min_budget = False
+            st_n, r_n = p_noamb.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": long_prompt}], "reasoning_effort": "auto"},
+            )
+            self.assertEqual(st_n, 200)
+            self.assertIsNone(r_n["unified_meta"]["adaptive_min_budget"])
+            self.assertNotIn("adaptive_min_budget", b_noamb.requests[0]["body"])
+        finally:
+            p_noamb.close()
+            b_noamb.close()
+
+    def test_111_v64_fix3a_unresolved_failed_test_blocks_cap_bypass_and_clears_on_clean_rerun(self):
+        self.assertFalse(up6._test_cmd_supersedes("pytest tests/test_a.py -k test_happy", "pytest tests/test_a.py"))
+        self.assertFalse(up6._test_cmd_supersedes("pytest tests/test_a.py --deselect tests/test_a.py::test_edge", "pytest tests/test_a.py"))
+        self.assertFalse(up6._test_cmd_supersedes("pytest tests/test_b.py", "pytest tests/test_a.py"))
+        self.assertTrue(up6._test_cmd_supersedes("cd /app && pytest tests/test_a.py -v 2>&1 | tail -n 20", "pytest tests/test_a.py -q"))
+        self.assertTrue(up6._test_cmd_supersedes("pytest tests/test_a.py", "pytest tests/test_a.py::TestX::test_broken"))
+        self.assertFalse(up6._test_cmd_supersedes("go test -run TestBar ./pkg/foo/...", "go test ./pkg/foo/..."))
+        self.assertFalse(up6._test_cmd_supersedes("go test ./pkg/foo", "go test ./pkg/foo/..."))
+        self.assertTrue(up6._test_cmd_supersedes("go test ./...", "go test ./pkg/foo/..."))
+        self.assertFalse(up6._test_cmd_supersedes("npm test -- tests/a.test.js -t one", "npm test -- tests/a.test.js"))
+        self.assertTrue(up6._test_cmd_supersedes("npm test", "npm test -- tests/a.test.js"))
+
+        cfg_s = up6.UnifiedProxyConfig(profile="mac-metal")
+        sig_eph = up6.classify_agent_turn(
+            _agent_msgs([
+                ("python3 /tmp/repro.py", '{"returncode": 1, "output": "AssertionError"}'),
+                ("pytest", '{"returncode": 127, "output": "bash: pytest: command not found"}'),
+            ]),
+            cfg_s,
+        )
+        self.assertEqual(sig_eph.unresolved_failed_test_cmd, "")
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                return make_completion(content="1. [CONTRADICTED] Full suite failing\nVERDICT: REJECT: Run full test file")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(models=["Cyber-Frost-35B-NVFP4"], health_payload={"status": "ok"}, handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, engine_has_0079="auto", presubmit_spec_critique=True))
+        try:
+            task = "Metal Fix 3A failed test guard"
+            m0 = _agent_msgs([("sed -i 's/1/2/' src/core.py", '{"returncode": 0, "output": ""}')], task=task)
+            proxy.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m0, "tools": [BASH_TOOL]})  # #1
+            proxy.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m0, "tools": [BASH_TOOL]})  # #2
+
+            m_narrow = _agent_msgs(
+                [
+                    ("sed -i 's/1/2/' src/core.py", '{"returncode": 0, "output": ""}'),
+                    ("pytest tests/test_core.py", '{"returncode": 1, "output": "FAILED tests/test_core.py::test_edge"}'),
+                    ("sed -i 's/2/3/' src/core.py", '{"returncode": 0, "output": ""}'),
+                    ("pytest tests/test_core.py -k test_happy", '{"returncode": 0, "output": "1 passed"}'),
+                ],
+                task=task,
+            )
+            st3, r3 = proxy.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m_narrow, "tools": [BASH_TOOL]})
+            self.assertEqual(st3, 200)
+            self.assertTrue(r3["unified_meta"]["audit"].startswith("intercepted#3:bypass_blocked_failed_test:"), r3["unified_meta"]["audit"])
+            self.assertTrue(r3["unified_meta"]["presubmit_bypass_blocked_failed_test"])
+            self.assertIn("pytest tests/test_core.py", r3["choices"][0]["message"]["content"])
+
+            m_clean = _agent_msgs(
+                [
+                    ("sed -i 's/1/2/' src/core.py", '{"returncode": 0, "output": ""}'),
+                    ("pytest tests/test_core.py", '{"returncode": 1, "output": "FAILED tests/test_core.py::test_edge"}'),
+                    ("sed -i 's/2/3/' src/core.py", '{"returncode": 0, "output": ""}'),
+                    ("cd /app && pytest tests/test_core.py -v", '{"returncode": 0, "output": "5 passed"}'),
+                ],
+                task=task,
+            )
+            st4, r4 = proxy.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m_clean, "tools": [BASH_TOOL]})
+            self.assertEqual(st4, 200)
+            self.assertEqual(r4["unified_meta"]["audit"], "cap_bypass:3")
+            _, met = proxy.get_json("/metrics")
+            self.assertEqual(met["presubmit_bypass_blocked_failed_test"], 1)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_112_v64_fix3b_zero_prod_edit_blocks_cap_bypass_forces_2b_reaudit(self):
+        self.assertTrue(up6._is_test_or_scratch_only_edit({}, "cat <<'EOF' > tests/test_new.py\nassert True\nEOF"))
+        self.assertTrue(up6._is_test_or_scratch_only_edit({}, 'echo "a > b" > /tmp/check.txt'))
+        self.assertTrue(up6._is_test_or_scratch_only_edit({}, "rm -f /tmp/repro.py"))
+        self.assertFalse(up6._is_test_or_scratch_only_edit({}, "sed -i 's/a/b/' src/app.py"))
+        self.assertFalse(up6._is_test_or_scratch_only_edit({}, "rm -f /tmp/repro.py && python3 - <<'EOF'\nopen('src/app.py','w').write('x')\nEOF"))
+
+        def _msgs_with_intercept(task_txt: str, post_turns: List[Tuple[str, str]]) -> List[Dict[str, Any]]:
+            ms: List[Dict[str, Any]] = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": task_txt},
+                {"role": "assistant", "content": "", "tool_calls": bash_tc("sed -i 's/1/2/' src/app.py")},
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"returncode": 0, "output": ""}'},
+                {
+                    "role": "assistant",
+                    "content": "PRE-SUBMIT REVIEW REJECTED — Do NOT submit yet. Verify and fix these concrete gaps:\n1. [CONTRADICTED] Missing prod fix",
+                    "tool_calls": bash_tc("printf 'PRE-SUBMIT REVIEW REJECTED\\n'; false"),
+                },
+                {"role": "tool", "tool_call_id": "call_2", "content": '{"returncode": 1, "output": "PRE-SUBMIT REVIEW REJECTED"}'},
+            ]
+            for idx, (c, o) in enumerate(post_turns, 3):
+                ms.append({"role": "assistant", "content": "", "tool_calls": bash_tc(c)})
+                ms.append({"role": "tool", "tool_call_id": f"call_{idx}", "content": o})
+            return ms
+
+        critic_mode = ["reject"]
+        critic_prompts: List[str] = []
+
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                critic_prompts.append((body.get("messages") or [{}, {}])[1].get("content", ""))
+                if critic_mode[0] == "approve":
+                    return make_completion(content="1. [VERIFIED] Spec satisfied\nVERDICT: APPROVE")
+                return make_completion(content="1. [UNVERIFIED] Missing error check\nVERDICT: REJECT: Missing error check")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            m_a = _msgs_with_intercept("Metal Fix 3B Scenario A", [
+                ("cat <<'EOF' > /tmp/scratch.py\nprint(1)\nEOF", '{"returncode": 0, "output": ""}'),
+                ("cat <<'EOF' > tests/test_extra.py\ndef test_ok(): assert True\nEOF", '{"returncode": 0, "output": ""}'),
+            ])
+            proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_a, "tools": [BASH_TOOL]})
+            proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_a, "tools": [BASH_TOOL]})
+            st3, r3 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_a, "tools": [BASH_TOOL]})
+            self.assertEqual(st3, 200)
+            self.assertIn("ZERO PRODUCTION SOURCE EDITS", critic_prompts[-1])
+            self.assertTrue(r3["unified_meta"]["audit"].startswith("intercepted#3:bypass_blocked_no_prod_edit:"))
+            self.assertTrue(r3["unified_meta"]["presubmit_bypass_blocked_no_prod_edit"])
+
+            critic_mode[0] = "approve"
+            st4, r4 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_a, "tools": [BASH_TOOL]})
+            self.assertEqual(st4, 200)
+            self.assertEqual(r4["unified_meta"]["audit"], "approved:approved")
+
+            critic_mode[0] = "reject"
+            m_c = _msgs_with_intercept("Metal Fix 3B Scenario C", [
+                ("sed -i 's/2/3/' src/app.py", '{"returncode": 0, "output": ""}'),
+            ])
+            proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_c, "tools": [BASH_TOOL]})
+            proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_c, "tools": [BASH_TOOL]})
+            st_c3, r_c3 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": m_c, "tools": [BASH_TOOL]})
+            self.assertEqual(st_c3, 200)
+            self.assertEqual(r_c3["unified_meta"]["audit"], "cap_bypass:2")
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_113_v64_hard_max_intercepts_ceiling_4_always_allows_submit(self):
+        def _handler(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                return make_completion(content="1. [CONTRADICTED] Still broken\nVERDICT: REJECT: Still broken")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(handler=_handler)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", presubmit_spec_critique=True))
+        try:
+            _, h = proxy.get_json("/health")
+            self.assertEqual(h["presubmit_hard_max_intercepts"], 4)
+            msgs_worst = [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Metal hard ceiling 4 guard"},
+                {"role": "assistant", "content": "", "tool_calls": bash_tc("sed -i 's/1/2/' src/a.py")},
+                {"role": "tool", "tool_call_id": "c1", "content": '{"returncode": 0, "output": ""}'},
+                {
+                    "role": "assistant",
+                    "content": "PRE-SUBMIT REVIEW REJECTED — Do NOT submit yet.",
+                    "tool_calls": bash_tc("pytest tests/test_a.py"),
+                },
+                {"role": "tool", "tool_call_id": "c2", "content": '{"returncode": 1, "output": "FAILED tests/test_a.py::test_1"}'},
+            ]
+            for expected_n in (1, 2, 3, 4):
+                st, r = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs_worst, "tools": [BASH_TOOL]})
+                self.assertEqual(st, 200)
+                self.assertTrue(r["unified_meta"]["audit"].startswith(f"intercepted#{expected_n}:"))
+            st5, r5 = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs_worst, "tools": [BASH_TOOL]})
+            self.assertEqual(st5, 200)
+            self.assertEqual(r5["unified_meta"]["audit"], "cap_bypass:4")
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_114_v64_fix3c_bg_detach_launch_penalized_in_2c_consensus_zero_false_positives(self):
+        self.assertTrue(up6._is_bg_detach_launch("nohup pytest -q > /tmp/a.log 2>&1 &"))
+        self.assertTrue(up6._is_bg_detach_launch("go test ./... > /tmp/t.log 2>&1 & echo $!"))
+        self.assertFalse(up6._is_bg_detach_launch("pytest -q > /tmp/a.log 2>&1"))
+        self.assertFalse(up6._is_bg_detach_launch("cd /app && pytest -q && echo done"))
+        self.assertFalse(up6._is_bg_detach_launch("echo err >&2 && pytest"))
+        self.assertFalse(up6._is_bg_detach_launch("pytest tests/a.py & pytest tests/b.py & wait"))
+
+        cfg = up6.UnifiedProxyConfig(profile="mac-metal", bg_detach_penalty=0.30)
+        state = up6.RuntimeState(cfg)
+        msgs = _agent_msgs([("sed -i 's/1/2/' src/a.py", '{"returncode": 0, "output": ""}')])
+        sig = up6.classify_agent_turn(msgs, cfg)
+
+        def _mk(cmd, key, conf):
+            return {
+                "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+                "natural": True, "panic": False, "fin": "tool_calls", "rtok": 120,
+                "r_mean": conf, "r_tail512": conf, "p_ans": 0.9,
+                "cmd": cmd, "norm_cmd": up6.normalize_bash_command(cmd),
+                "read_slice": None, "action_kind": up6.classify_bash_command(cmd), "key": key, "source": "A",
+                "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+            }
+
+        bg1 = _mk("nohup pytest -q > /tmp/a.log 2>&1 &", "TC:bg", -0.05)
+        bg2 = _mk("nohup pytest -q > /tmp/a.log 2>&1 &", "TC:bg", -0.06)
+        fg = _mk("pytest -q tests/test_core.py", "TC:fg", -0.25)
+        winner, _ = up6._select_agent_winner([bg1, bg2, fg], sig, msgs, "", "Cyber-Frost-35B-NVFP4", state, "tool_calls")
+        self.assertEqual(winner["key"], "TC:fg")
+        self.assertTrue(bg1["penalized"])
+        self.assertEqual(state.metrics.snapshot()["bg_detach_penalties"], 2)
+
+        bg_only1 = _mk("nohup pytest -q > /tmp/a.log 2>&1 &", "TC:bg", -0.1)
+        bg_only2 = _mk("nohup pytest -q > /tmp/a.log 2>&1 &", "TC:bg", -0.1)
+        w_all_bg, _ = up6._select_agent_winner([bg_only1, bg_only2], sig, msgs, "", "Cyber-Frost-35B-NVFP4", state, "tool_calls")
+        self.assertEqual(w_all_bg["key"], "TC:bg")
+        self.assertFalse(bg_only1["penalized"])
+
+    def test_115_v64_reviewer_p0_p1_p2_regression_suite(self):
+        # [P0-1] O(N) _is_trailing_bg_echo_only / _is_bg_detach_launch: ZERO ReDoS!
+        evil_tail = "echo " * 25 + "\n!"
+        t0 = time.perf_counter()
+        self.assertFalse(up6._is_trailing_bg_echo_only(evil_tail))
+        self.assertFalse(up6._is_bg_detach_launch("sleep 1 & " + evil_tail))
+        evil_timeout = "timeout " + "-s " * 50 + "foo"
+        self.assertEqual(up6._strip_shell_boilerplate(evil_timeout), evil_timeout)
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0)
+
+        # [P1-2] Heredoc body `&` and `<&0` fd dup MUST NOT trigger _is_bg_detach_launch!
+        self.assertFalse(up6._is_bg_detach_launch("cat <&0 > /tmp/out.txt"))
+        self.assertFalse(up6._is_bg_detach_launch("cat <<'EOF' > src/app.py\n# run bg &\nfoo &\nEOF"))
+
+        # [P2] Quote-aware redirection stripping preserves `pytest -k "a > b"`!
+        self.assertEqual(up6._strip_shell_redirs_for_test_parse('pytest -k "a > b" > /tmp/t.log 2>&1'), 'pytest -k "a > b"')
+        sig_q = up6._parse_single_test_segment('pytest -k "a > b" tests/test_a.py > /tmp/t.log 2>&1')
+        self.assertIsNotNone(sig_q)
+        self.assertEqual(sig_q[2].get("k"), {"a > b"})
+
+        # [P1-1] All 8 test-command parser & supersede edge cases:
+        wrapped_pytest = "cd /app && timeout 300 env QT_QPA_PLATFORM=offscreen PYTHONPATH=/app python3 -m pytest tests/test_a.py"
+        self.assertEqual(up6.classify_bash_command(wrapped_pytest), "test")
+        self.assertTrue(up6._test_cmd_supersedes(wrapped_pytest, "pytest tests/test_a.py"))
+        self.assertTrue(up6._test_cmd_supersedes("pytest -r a tests/test_a.py", "pytest tests/test_a.py"))
+        self.assertFalse(up6._test_cmd_supersedes('go test -ginkgo.focus "MySuite" ./pkg/...', "go test ./pkg/..."))
+        self.assertFalse(up6._test_cmd_supersedes("go test -test.run TestFoo ./pkg/...", "go test ./pkg/..."))
+        self.assertFalse(up6._test_cmd_supersedes("pytest tests/ --ignore=a.py --ignore=b.py", "pytest tests/ --ignore=a.py"))
+        self.assertTrue(up6._test_cmd_supersedes("pytest tests/ --ignore=a.py", "pytest tests/ --ignore=a.py --ignore=b.py"))
+        self.assertFalse(up6._test_cmd_supersedes("go test .", "go test ./pkg/foo"))
+        self.assertFalse(up6._test_cmd_supersedes("go test ./pkg", "go test ./pkg/foo"))
+        self.assertFalse(up6._test_cmd_supersedes("npm test", "npm run test:integration"))
+        self.assertFalse(up6._test_cmd_supersedes("npm run test:unit", "npm run test:integration"))
+        self.assertFalse(up6._test_cmd_supersedes("python3 -m unittest discover -s tests -p test_foo.py", "python3 -m unittest discover -s tests"))
+        self.assertTrue(up6._test_cmd_supersedes("python3 -m unittest tests.test_mod", "python3 -m unittest tests.test_mod.TestCls.test_one"))
+
+        cfg = up6.UnifiedProxyConfig(profile="mac-metal")
+        sig_cmp = up6.classify_agent_turn(
+            _agent_msgs([
+                ("pytest tests/test_a.py", '{"returncode": 1, "output": "FAILED tests/test_a.py::test_1"}'),
+                ("sed -i 's/1/2/' src/a.py && pytest tests/test_a.py", '{"returncode": 0, "output": "3 passed"}'),
+            ]),
+            cfg,
+        )
+        self.assertEqual(sig_cmp.unresolved_failed_test_cmd, "")
+
+        # [P0-2] Timeouts without test failure + `git stash` baseline probes do NOT poison unresolved_failed_test_cmd!
+        sig_clean = up6.classify_agent_turn(
+            _agent_msgs([
+                ("pytest tests/test_slow.py", '{"returncode": 124, "output": "Command timed out after 120s"}'),
+                ("pytest tests/test_killed.py", '{"returncode": 137, "output": "Killed"}'),
+                ("pytest tests/test_harness_to.py", '{"returncode": -1, "output": "Command timed out"}'),
+                ("git stash && pytest tests/test_base.py && git stash pop", '{"returncode": 1, "output": "FAILED tests/test_base.py::test_env"}'),
+            ]),
+            cfg,
+        )
+        self.assertEqual(sig_clean.unresolved_failed_test_cmd, "")
+
+        # [P0-2] Fix 3A routes through 2B re-audit and APPROVEs genuine pre-existing container failures!
+        captured_prompts: List[str] = []
+
+        def _handler_approve_env(body, i):
+            sys_txt = (body.get("messages") or [{}])[0].get("content", "")
+            if "pre-submission" in sys_txt.lower():
+                captured_prompts.append((body.get("messages") or [{}, {}])[1].get("content", ""))
+                if len(captured_prompts) <= 2:
+                    return make_completion(content="1. [UNVERIFIED] Verify env\nVERDICT: REJECT: Verify failure on HEAD")
+                return make_completion(content="1. [VERIFIED] Container failure verified on clean HEAD\nVERDICT: APPROVE")
+            return make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"))
+
+        b1 = MockBackend(models=["Cyber-Frost-35B-NVFP4"], health_payload={"status": "ok"}, handler=_handler_approve_env)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b1.url, engine_has_0079="auto", presubmit_spec_critique=True))
+        try:
+            m = _agent_msgs(
+                [
+                    ("sed -i 's/1/2/' src/a.py", '{"returncode": 0, "output": ""}'),
+                    ("go test ./pkg/fs/...", '{"returncode": 1, "output": "FAIL\\tpkg/fs"}'),
+                ],
+                task="Metal Fix 3A 2B re-audit approve test",
+            )
+            proxy.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m, "tools": [BASH_TOOL]})
+            proxy.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m, "tools": [BASH_TOOL]})
+            st3, r3 = proxy.post_json("/v1/chat/completions", {"model": "Cyber-Frost-35B-NVFP4", "messages": m, "tools": [BASH_TOOL]})
+            self.assertEqual(st3, 200)
+            self.assertEqual(r3["unified_meta"]["audit"], "approved:approved")
+            self.assertTrue(r3["unified_meta"]["presubmit_bypass_blocked_failed_test"])
+            self.assertIn("BYPASS BLOCKED — UNRESOLVED FAILED TEST COMMAND", captured_prompts[-1])
+        finally:
+            proxy.close()
+            b1.close()
+
+
+# ---------------------------------------------------------------------------
+# 16. v6.4.1 Anti-Loop Escape (Fix 3A), Default-OFF 2B & BG-Detach (Fix 3B),
+#     Minimal 210K Compaction Mode (Fix 3C), Stale Reasoning Compaction (P1),
+#     Exact Zero-Reasoning Telemetry Integrity, & Mac-Metal Profile Guards
+# ---------------------------------------------------------------------------
+
+class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
+    def test_116_v641_defaults_2b_and_bg_detach_off_and_optin_reproducibility(self):
+        # 1. Clean env defaults: 2B critique OFF, presubmit audit OFF, bg_detach OFF, stuck anti-repeat ON, minimal ON (210K)
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in (
+                "PRESUBMIT_SPEC_CRITIQUE", "PRESUBMIT_AUDIT_ENABLE", "BG_DETACH_PENALTY",
+                "DISABLE_STUCK_QUORUM", "ANTI_REPEAT_ON_STUCK", "PROXY_MINIMAL_MODE",
+                "CONTEXT_COMPACT_TRIGGER_TOKENS", "CONTEXT_COMPACT_TOKEN_LIMIT",
+            )
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            cfg = up6.UnifiedProxyConfig.from_env({"profile": "5090"})
+        self.assertFalse(cfg.presubmit_spec_critique)
+        self.assertFalse(cfg.presubmit_audit_enable)
+        self.assertEqual(cfg.bg_detach_penalty, 0.0)
+        self.assertTrue(cfg.disable_stuck_quorum)
+        self.assertTrue(cfg.anti_repeat_on_stuck)
+        self.assertTrue(cfg.proxy_minimal_mode)
+        self.assertEqual(cfg.effective_compact_token_limit, 210000)
+
+        # Explicit opt-in to full multi-sample consensus mode via PROXY_MINIMAL_MODE=0
+        with mock.patch.dict(os.environ, dict(clean_env, PROXY_MINIMAL_MODE="0"), clear=True):
+            cfg_cons = up6.UnifiedProxyConfig.from_env({"profile": "5090"})
+        self.assertFalse(cfg_cons.proxy_minimal_mode)
+        self.assertEqual(cfg_cons.effective_compact_token_limit, int(262144 * 0.92))
+
+        # 2. Opt-in env reproducibility: PRESUBMIT_SPEC_CRITIQUE=1 auto-enables presubmit_audit_enable,
+        #    while explicit PRESUBMIT_AUDIT_ENABLE=0 overrides it!
+        with mock.patch.dict(os.environ, dict(clean_env, PRESUBMIT_SPEC_CRITIQUE="1", BG_DETACH_PENALTY="0.30"), clear=True):
+            cfg_opt = up6.UnifiedProxyConfig.from_env({"profile": "5090"})
+        self.assertTrue(cfg_opt.presubmit_spec_critique)
+        self.assertTrue(cfg_opt.presubmit_audit_enable)
+        self.assertAlmostEqual(cfg_opt.bg_detach_penalty, 0.30)
+
+        with mock.patch.dict(
+            os.environ,
+            dict(clean_env, PRESUBMIT_SPEC_CRITIQUE="1", PRESUBMIT_AUDIT_ENABLE="0"),
+            clear=True,
+        ):
+            cfg_override = up6.UnifiedProxyConfig.from_env({"profile": "5090"})
+        self.assertTrue(cfg_override.presubmit_spec_critique)
+        self.assertFalse(cfg_override.presubmit_audit_enable)
+
+        # 3. Default submit passes straight through with ZERO Tier-3 LLM calls and audit == "disabled"
+        b1 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")))
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        try:
+            st_h, h = proxy.get_json("/health")
+            self.assertEqual(st_h, 200)
+            self.assertEqual(h["version"], "unified_proxy_v6.4.1")
+            self.assertFalse(h["presubmit_spec_critique"])
+            self.assertFalse(h["presubmit_audit_enable"])
+            self.assertEqual(h["bg_detach_penalty"], 0.0)
+            self.assertTrue(h["disable_stuck_quorum"])
+            self.assertTrue(h["anti_repeat_on_stuck"])
+            self.assertFalse(h["proxy_minimal_mode"])
+
+            msgs = _agent_msgs([
+                ("sed -i 's/a/b/' src/app.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 0, "output": "5 passed"}'),
+            ])
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b1.requests), 1)
+            self.assertEqual(resp["unified_meta"]["audit"], "disabled")
+            args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertIn("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", args["command"])
+        finally:
+            proxy.close()
+            b1.close()
+
+        # 4. Default BG_DETACH_PENALTY=0 MUST NOT penalize or zero-out detached background launches!
+        state = up6.RuntimeState(up6.UnifiedProxyConfig(profile="5090"))
+        sig = up6.classify_agent_turn(_agent_msgs([("sed -i 's/1/2/' a.ts", '{"returncode": 0, "output": ""}')]), state.cfg)
+        bg = {
+            "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+            "natural": True, "panic": False, "fin": "tool_calls", "rtok": 80,
+            "r_mean": -0.05, "r_tail512": -0.05, "p_ans": 0.95,
+            "cmd": "nohup yarn jest src/a.test.ts > /tmp/j.log 2>&1 &",
+            "norm_cmd": "nohup yarn jest src/a.test.ts > /tmp/j.log 2>&1 &",
+            "read_slice": None, "action_kind": "test", "key": "TC:bg", "source": "A",
+            "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+        }
+        fg = {
+            "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+            "natural": True, "panic": False, "fin": "tool_calls", "rtok": 80,
+            "r_mean": -0.35, "r_tail512": -0.35, "p_ans": 0.80,
+            "cmd": "yarn jest src/a.test.ts",
+            "norm_cmd": "yarn jest src/a.test.ts",
+            "read_slice": None, "action_kind": "test", "key": "TC:fg", "source": "A",
+            "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+        }
+        winner, _ = up6._select_agent_winner([bg, fg], sig, [], "", "Inkling", state, "tool_calls")
+        self.assertEqual(winner["key"], "TC:bg")
+        self.assertFalse(bg["penalized"])
+        self.assertGreater(bg["weight"], 0.5)
+        self.assertEqual(state.metrics.snapshot()["bg_detach_penalties"], 0)
+
+    def test_117_v641_fix3a_no_quorum2_on_stuck_poll_wrapup_and_anti_mode_escape(self):
+        repeated_cmd = 'cat /tmp/build.log; pgrep -f "go build" | head -3'
+        escape_cmd = "go test ./pkg/core/... -count=1"
+
+        def _handler_escape(body, i):
+            if i in (0, 1):
+                return make_completion(tool_calls=bash_tc(repeated_cmd), r_lp=-0.02)
+            return make_completion(tool_calls=bash_tc(escape_cmd), r_lp=-0.35)
+
+        b1 = MockBackend(handler=_handler_escape)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        try:
+            msgs_stuck = _agent_msgs([
+                ("sed -i 's/1/2/' pkg/core/a.go", '{"returncode": 0, "output": ""}'),
+                (repeated_cmd, '{"returncode": 0, "output": "still building..."}'),
+                (repeated_cmd, '{"returncode": 0, "output": "still building..."}'),
+            ])
+            sig = up6.classify_agent_turn(msgs_stuck, proxy.cfg)
+            self.assertEqual(sig.tier, 2)
+            self.assertEqual(sig.reason, "stuck_repeated_cmd_or_error")
+            self.assertEqual(sig.last_norm_cmd, up6.normalize_bash_command(repeated_cmd))
+
+            st, resp = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs_stuck, "tools": [BASH_TOOL], "temperature": 1.0},
+            )
+            self.assertEqual(st, 200)
+            args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertEqual(args["command"], escape_cmd)
+            self.assertIn("anti_repeat_escape", resp["unified_meta"]["route"])
+            self.assertNotIn(":q2", resp["unified_meta"]["route"])
+            for r in b1.requests:
+                self.assertGreaterEqual(r["body"].get("temperature", 1.0), 1.0)
+                self.assertIn(r["body"].get("reasoning_effort"), ("auto", "max"))
+            _, met = proxy.get_json("/metrics")
+            self.assertEqual(met["quorum2_early_cancels"], 0)
+            self.assertEqual(met["stuck_quorum_bypassed"], 1)
+            self.assertEqual(met["stuck_anti_repeat_escapes"], 1)
+        finally:
+            proxy.close()
+            b1.close()
+
+        # 2. If c1 on stuck / late_trajectory_wrapup ALREADY emits a non-repeating command -> N=1 fast commit!
+        b2 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("git diff --stat"), r_lp=-0.1))
+        p2 = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b2.url, engine_has_0079="1", late_turn_threshold=4))
+        try:
+            msgs_wrap = _agent_msgs([
+                ("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 0, "output": "1 passed"}'),
+                ("ls", '{"returncode": 0, "output": "a.py"}'),
+                ("cat a.py", '{"returncode": 0, "output": "x=2"}'),
+            ])
+            sig_w = up6.classify_agent_turn(msgs_wrap, p2.cfg)
+            self.assertEqual(sig_w.reason, "late_trajectory_wrapup")
+            st2, r2 = p2.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs_wrap, "tools": [BASH_TOOL]})
+            self.assertEqual(st2, 200)
+            self.assertEqual(len(b2.requests), 1)
+            self.assertEqual(r2["unified_meta"]["route"], "tier2:late_trajectory_wrapup:single_clean")
+            self.assertEqual(r2["unified_meta"]["n_samples"], 1)
+        finally:
+            p2.close()
+            b2.close()
+
+        # 3. If ALL escape candidates still repeat, falls back cleanly without error or quorum amplification!
+        b3 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc(repeated_cmd), r_lp=-0.1))
+        p3 = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b3.url, engine_has_0079="1"))
+        try:
+            msgs_stuck3 = _agent_msgs([
+                (repeated_cmd, '{"returncode": 0, "output": "ok"}'),
+                (repeated_cmd, '{"returncode": 0, "output": "ok"}'),
+            ])
+            st3, r3 = p3.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs_stuck3, "tools": [BASH_TOOL]})
+            self.assertEqual(st3, 200)
+            self.assertEqual(r3["unified_meta"]["route"], "tier2:stuck_repeated_cmd_or_error:anti_repeat_fallback")
+            self.assertEqual(len(b3.requests), 3)
+        finally:
+            p3.close()
+            b3.close()
+
+        # 4. DISABLE_STUCK_QUORUM=1 + ANTI_REPEAT_ON_STUCK=0 -> pure N=1 single-stream pass-through
+        b4 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc(repeated_cmd), r_lp=-0.1))
+        p4 = RunningProxy(up6.UnifiedProxyConfig(
+            profile="5090", backend=b4.url, engine_has_0079="1",
+            disable_stuck_quorum=True, anti_repeat_on_stuck=False,
+        ))
+        try:
+            msgs_stuck4 = _agent_msgs([
+                (repeated_cmd, '{"returncode": 0, "output": "ok"}'),
+                (repeated_cmd, '{"returncode": 0, "output": "ok"}'),
+            ])
+            st4, r4 = p4.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs_stuck4, "tools": [BASH_TOOL]})
+            self.assertEqual(st4, 200)
+            self.assertEqual(len(b4.requests), 1)
+            self.assertEqual(r4["unified_meta"]["route"], "tier2:stuck_repeated_cmd_or_error:single_no_quorum")
+        finally:
+            p4.close()
+            b4.close()
+
+    def test_118_v641_fix3a_statistical_simulation_p85_proves_no_loop_amplification(self):
+        import random
+
+        rng = random.Random(64100)
+        p_repeat = 0.85
+        n_trials = 2000
+        rep_cmd = 'grep -n "eventUpdates" src/hooks/useEvents.ts | head -20'
+        alt_cmd = "pytest tests/test_events.py -q"
+        msgs = _agent_msgs([
+            (rep_cmd, '{"returncode": 0, "output": "line 42: eventUpdates"}'),
+            (rep_cmd, '{"returncode": 0, "output": "line 42: eventUpdates"}'),
+        ])
+
+        def _mk_cand(is_rep: bool) -> Dict[str, Any]:
+            cmd = rep_cmd if is_rep else alt_cmd
+            return {
+                "code": 200, "valid_action": True, "syntax_error": False, "tc_valid": True, "has_tcs": True,
+                "natural": True, "panic": False, "fin": "tool_calls", "rtok": 50,
+                "r_mean": -0.05 if is_rep else -0.25, "r_tail512": -0.05 if is_rep else -0.25, "p_ans": 0.9,
+                "cmd": cmd, "norm_cmd": up6.normalize_bash_command(cmd),
+                "read_slice": None, "action_kind": up6.classify_bash_command(cmd),
+                "key": "BASH:" + up6.normalize_bash_command(cmd), "source": "A",
+                "weight": 0.0, "penalized": False, "penalty_reason": "", "progress_tag": "",
+            }
+
+        cfg_legacy = up6.UnifiedProxyConfig(profile="5090", disable_stuck_quorum=False, anti_repeat_on_stuck=False)
+        cfg_v641 = up6.UnifiedProxyConfig(profile="5090", disable_stuck_quorum=True, anti_repeat_on_stuck=True, stuck_escape_n=2)
+        sig_legacy = up6.classify_agent_turn(msgs, cfg_legacy)
+        sig_v641 = up6.classify_agent_turn(msgs, cfg_v641)
+        state_legacy = up6.RuntimeState(cfg_legacy)
+
+        legacy_repeats = 0
+        v641_repeats = 0
+        single_repeats = 0
+
+        for _ in range(n_trials):
+            draws = [rng.random() < p_repeat for _ in range(3)]
+            if draws[0]:
+                single_repeats += 1
+
+            c_leg = [_mk_cand(d) for d in draws]
+            w_leg, _ = up6._select_agent_winner(c_leg, sig_legacy, msgs, "", "Inkling", state_legacy, "tool_calls", allow_arbiter=False)
+            if w_leg["norm_cmd"] == sig_legacy.last_norm_cmd:
+                legacy_repeats += 1
+
+            c_new = [_mk_cand(draws[0])]
+            if up6._is_stuck_repeat_candidate(c_new[0], sig_v641):
+                for d in draws[1:]:
+                    c = _mk_cand(d)
+                    c_new.append(c)
+                    if not up6._is_stuck_repeat_candidate(c, sig_v641):
+                        break
+            non_rep = [c for c in c_new if not up6._is_stuck_repeat_candidate(c, sig_v641)]
+            w_new = non_rep[0] if non_rep else c_new[0]
+            if w_new["norm_cmd"] == sig_v641.last_norm_cmd:
+                v641_repeats += 1
+
+        rate_legacy = legacy_repeats / n_trials
+        rate_single = single_repeats / n_trials
+        rate_v641 = v641_repeats / n_trials
+
+        self.assertGreater(rate_legacy, 0.91, f"Expected legacy quorum2 amplification >0.91, got {rate_legacy:.4f}")
+        self.assertLess(rate_v641, rate_single - 0.15, f"Expected v6.4.1 ({rate_v641:.4f}) << single ({rate_single:.4f})")
+        self.assertLess(rate_v641, 0.68, f"Expected v6.4.1 repeat rate ~0.614 (<0.68), got {rate_v641:.4f}")
+
+    def test_119_v641_fix3c_minimal_mode_pure_passthrough_zero_rtok_and_kv_invariance(self):
+        def _zero_rtok_handler(body, i):
+            return {
+                "id": f"chatcmpl-min-{i}",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": body.get("model", "Inkling"),
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "", "tool_calls": bash_tc("echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT")},
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {
+                    "prompt_tokens": 2400,
+                    "completion_tokens": 38,
+                    "total_tokens": 2438,
+                    "prompt_tokens_details": {"cached_tokens": 2200},
+                    "completion_tokens_details": {"reasoning_tokens": 0},
+                },
+            }
+
+        b1 = MockBackend(handler=_zero_rtok_handler)
+        cfg = up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1", proxy_minimal_mode=True)
+        self.assertEqual(cfg.effective_compact_token_limit, 210000)
+        proxy = RunningProxy(cfg)
+        try:
+            st_h, h = proxy.get_json("/health")
+            self.assertEqual(st_h, 200)
+            self.assertTrue(h["proxy_minimal_mode"])
+            self.assertEqual(h["context_compact_token_limit"], 210000)
+
+            msgs_hard = _agent_msgs([
+                ("sed -i 's/1/2/' src/a.py", '{"returncode": 0, "output": ""}'),
+                ("pytest", '{"returncode": 1, "output": "AssertionError: fail"}'),
+                ("pytest", '{"returncode": 1, "output": "AssertionError: fail"}'),
+            ])
+            st, resp = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": msgs_hard, "tools": [BASH_TOOL], "reasoning_effort": "auto", "temperature": 1.0},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b1.requests), 1)
+            sent = b1.requests[0]["body"]
+            self.assertEqual(sent.get("reasoning_effort"), "auto")
+            self.assertNotIn("adaptive_min_budget", sent)
+            self.assertNotIn("thinking_budget", sent)
+            self.assertNotIn("min_p", sent)
+            self.assertNotIn("logprobs", sent)
+            self.assertEqual(sent.get("temperature"), 1.0)
+            self.assertEqual(resp["unified_meta"]["mode"], "minimal")
+            self.assertEqual(resp["unified_meta"]["route"], "minimal_passthrough")
+            self.assertEqual(resp["unified_meta"]["audit"], "disabled")
+            self.assertEqual(resp["unified_meta"]["n_samples"], 1)
+            self.assertEqual(resp["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+            self.assertEqual(resp["usage"]["completion_tokens"], 38)
+
+            st_nt, resp_nt = proxy.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": "Compute 17 * 19"}], "reasoning_effort": "max"},
+            )
+            self.assertEqual(st_nt, 200)
+            self.assertEqual(len(b1.requests), 2)
+            sent_nt = b1.requests[1]["body"]
+            self.assertNotIn("tools", sent_nt)
+            self.assertEqual(sent_nt.get("reasoning_effort"), "max")
+            self.assertEqual(resp_nt["unified_meta"]["mode"], "minimal")
+
+            _, met = proxy.get_json("/metrics")
+            self.assertEqual(met["minimal_mode_requests"], 2)
+            self.assertEqual(met["zero_reasoning_turns"], 2)
+            self.assertEqual(met["reasoning_tokens_total"], 0)
+            self.assertEqual(met["presubmit_audits"], 0)
+            self.assertEqual(met["quorum2_early_cancels"], 0)
+        finally:
+            proxy.close()
+            b1.close()
+
+        args = up6.build_arg_parser().parse_args(["--minimal-mode"])
+        self.assertTrue(args.minimal_mode)
+        with mock.patch.dict(os.environ, {"PROXY_MINIMAL_MODE": "1"}):
+            cfg_env = up6.UnifiedProxyConfig.from_env({"profile": "5090"})
+        self.assertTrue(cfg_env.proxy_minimal_mode)
+        self.assertEqual(cfg_env.effective_compact_token_limit, 210000)
+
+    def test_120_v641_fix3c_minimal_mode_210k_quantized_compaction_and_live_calibration(self):
+        cfg = up6.UnifiedProxyConfig(profile="5090", context_window=262144, proxy_minimal_mode=True, verbose=False)
+        state = up6.RuntimeState(cfg)
+        self.assertEqual(cfg.effective_compact_token_limit, 210000)
+
+        msgs = [{"role": "system", "content": "SYS_210K"}, {"role": "user", "content": "Dense XML task"}]
+        for i in range(20):
+            msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": f"H{i}_" + ("X" * 29500) + f"_T{i}"})
+        body = {"messages": msgs, "tools": [BASH_TOOL]}
+
+        out_pre, did_pre = up6.maybe_compact_proactive(body, state)
+        self.assertFalse(did_pre)
+
+        state.record_prompt_tokens(body, {"prompt_tokens": 218500})
+        out1, did1 = up6.maybe_compact_proactive(body, state)
+        self.assertTrue(did1)
+        self.assertEqual(out1["messages"][0]["content"], "SYS_210K")
+        self.assertEqual(out1["messages"][-8:], msgs[-8:])
+        fp = up6.conversation_fingerprint(msgs)
+        wm1, pl1 = state.compaction_watermarks.get(fp)
+        self.assertEqual(wm1 % 8, 0)
+        self.assertGreaterEqual(wm1, 8)
+        self.assertEqual(state.metrics.context_compactions, 1)
+
+        msgs_t2 = list(msgs) + [
+            {"role": "assistant", "content": "", "tool_calls": bash_tc("git status", call_id="c21")},
+            {"role": "tool", "tool_call_id": "c21", "content": '{"returncode": 0, "output": "ok"}'},
+        ]
+        out2, did2 = up6.maybe_compact_proactive({"messages": msgs_t2, "tools": [BASH_TOOL]}, state)
+        self.assertTrue(did2)
+        self.assertEqual(out2["messages"][: len(msgs)], out1["messages"])
+        self.assertEqual(state.compaction_watermarks.get(fp), (wm1, pl1))
+        self.assertEqual(state.metrics.context_compaction_reuses, 1)
+
+    def test_121_v641_lane5_stale_assistant_reasoning_compaction_220k_and_kv_prefix(self):
+        for minimal_flag in (False, True):
+            cfg = up6.UnifiedProxyConfig(
+                profile="5090",
+                context_window=262144,
+                proxy_minimal_mode=minimal_flag,
+                context_compact_trigger_tokens=(0 if minimal_flag else 210000),
+                verbose=False,
+            )
+            state = up6.RuntimeState(cfg)
+            msgs: List[Dict[str, Any]] = [
+                {"role": "system", "content": "SYS_REASONING_COMPACT"},
+                {"role": "user", "content": "Solve long multi-step engineering task."},
+            ]
+            for i in range(120):
+                msgs.append({
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": f"Turn {i} detailed reasoning trace: " + ("R" * 6000),
+                    "tool_calls": bash_tc(f"cat file_{i}.py", call_id=f"c_{i}"),
+                })
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": f"c_{i}",
+                    "content": '{"returncode": 0, "output": "ok"}',
+                })
+            body = {"messages": msgs, "tools": [BASH_TOOL]}
+            pre_chars = up6.estimate_prompt_chars(body)
+            self.assertGreater(pre_chars, 720000)
+
+            out1, did1 = up6.maybe_compact_proactive(body, state)
+            self.assertTrue(did1, f"Expected stale reasoning compaction for minimal={minimal_flag}")
+            post_chars = up6.estimate_prompt_chars(out1)
+            self.assertLess(post_chars, cfg.effective_compact_token_limit * 3.2)
+            self.assertEqual(out1["messages"][0], msgs[0])
+            self.assertEqual(out1["messages"][-8:], msgs[-8:])
+            self.assertIn("reasoning_content", out1["messages"][-2])
+            self.assertNotIn("reasoning_content", out1["messages"][2])
+            self.assertEqual(out1["messages"][2]["tool_calls"], msgs[2]["tool_calls"])
+
+            fp = up6.conversation_fingerprint(msgs)
+            wm1, pl1 = state.compaction_watermarks.get(fp)
+            self.assertEqual(wm1 % 8, 0)
+            msgs_next = list(msgs) + [
+                {"role": "assistant", "content": "", "reasoning_content": "Fresh thinking", "tool_calls": bash_tc("ls", call_id="c_next")},
+                {"role": "tool", "tool_call_id": "c_next", "content": '{"returncode": 0, "output": "ok"}'},
+            ]
+            out2, did2 = up6.maybe_compact_proactive({"messages": msgs_next, "tools": [BASH_TOOL]}, state)
+            self.assertTrue(did2)
+            self.assertEqual(out2["messages"][: len(msgs)], out1["messages"])
+            self.assertEqual(state.compaction_watermarks.get(fp), (wm1, pl1))
+
+        reas_only = [{"role": "system", "content": "s"}, {"role": "assistant", "content": "", "reasoning_content": "A" * 2000}] + [
+            {"role": "tool", "tool_call_id": f"x{i}", "content": "ok"} for i in range(10)
+        ]
+        comp_m, freed_m, _ = up6._apply_compaction_range(reas_only, watermark=8, pass_level=1)
+        self.assertGreater(freed_m, 1500)
+        self.assertIn("compacted", comp_m[1].get("reasoning_content", ""))
+
+    def test_122_v641_exact_zero_reasoning_tokens_telemetry_integrity(self):
+        self.assertEqual(up6._extract_reasoning_tokens({"completion_tokens_details": {"reasoning_tokens": 0}}, "", 45), 0)
+        self.assertEqual(up6._extract_reasoning_tokens({"reasoning_tokens": 0}, "", 45), 0)
+        self.assertEqual(up6._extract_reasoning_tokens({}, "", 45), 0)
+        self.assertEqual(up6._extract_reasoning_tokens({}, "thought", 45), 45)
+        self.assertEqual(up6._extract_reasoning_tokens({"completion_tokens_details": {"reasoning_tokens": 12}}, "thought", 45), 12)
+
+        def _zero_r_agent(body, i):
+            return {
+                "id": f"chatcmpl-zr-{i}",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "Inkling",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "", "tool_calls": bash_tc("ls -la")},
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {
+                    "prompt_tokens": 1500,
+                    "completion_tokens": 41,
+                    "total_tokens": 1541,
+                    "prompt_tokens_details": {"cached_tokens": 1400},
+                    "completion_tokens_details": {"reasoning_tokens": 0},
+                },
+            }
+
+        b1 = MockBackend(handler=_zero_r_agent)
+        proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        try:
+            msgs = _agent_msgs([
+                ("pwd", '{"returncode": 0, "output": "/app"}'),
+                ("ls", '{"returncode": 0, "output": "src"}'),
+            ])
+            st, resp = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(resp["usage"]["completion_tokens"], 41)
+            self.assertEqual(resp["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+            _, met = proxy.get_json("/metrics")
+            self.assertEqual(met["reasoning_tokens_total"], 0)
+            self.assertEqual(met["zero_reasoning_turns"], 1)
+        finally:
+            proxy.close()
+            b1.close()
+
+    def test_123_v641_0079_auto_max_kv_invariance_end_to_end(self):
+        for has_0079, allowed in (("1", {"auto", "max"}), ("0", {"max"})):
+            b1 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc(f"cat f{i}.py"), r_lp=-0.1))
+            proxy = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079=has_0079, late_turn_threshold=4))
+            try:
+                scenarios = [
+                    _agent_msgs([("ls", '{"returncode": 0, "output": "a"}'), ("pwd", '{"returncode": 0, "output": "/app"}')]),
+                    _agent_msgs([("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}')]),
+                    _agent_msgs([("cat x", '{"returncode": 0, "output": "1"}'), ("cat x", '{"returncode": 0, "output": "1"}')]),
+                    _agent_msgs([("sed -i 's/1/2/' a.py", '{"returncode": 0, "output": ""}'), ("pytest", '{"returncode": 1, "output": "AssertionError"}')]),
+                ]
+                for msgs in scenarios:
+                    st, _ = proxy.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+                    self.assertEqual(st, 200)
+                self.assertGreaterEqual(len(b1.requests), 4)
+                for req in b1.requests:
+                    eff = req["body"].get("reasoning_effort")
+                    self.assertIn(eff, allowed, f"KV invariance violation for 0079={has_0079}: got effort={eff!r}")
+            finally:
+                proxy.close()
+                b1.close()
+
+    def test_124_v641_mac_metal_anti_repeat_serial_minimal_qwen4_and_no_disk_prompt_cache(self):
+        # 1. mac-metal profile (consensus_max_parallel=1) serializes anti-repeat escape cleanly and stops as soon as c2 escapes!
+        rep_cmd = "cat /tmp/build.log"
+        esc_cmd = "pytest tests/test_core.py -q"
+        b1 = MockBackend(
+            models=["Inkling-2-Mini-Derisked"],
+            health_payload={"status": "ok", "has_0079": True},
+            handler=lambda body, i: make_completion(tool_calls=bash_tc(rep_cmd if i == 0 else esc_cmd), r_lp=-0.1),
+        )
+        p_metal = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", backend=b1.url, engine_has_0079="1"))
+        try:
+            msgs = _agent_msgs([
+                (rep_cmd, '{"returncode": 0, "output": "building"}'),
+                (rep_cmd, '{"returncode": 0, "output": "building"}'),
+            ])
+            st, resp = p_metal.post_json("/v1/chat/completions", {"model": "Inkling-2-Mini-Derisked", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b1.requests), 2)  # serial: c1 repeated, c2 escaped immediately -> no 3rd draw!
+            self.assertIn("anti_repeat_escape", resp["unified_meta"]["route"])
+            args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertEqual(args["command"], esc_cmd)
+        finally:
+            p_metal.close()
+            b1.close()
+
+        # 2. PROXY_MINIMAL_MODE=1 on mac-metal + qwen4_moe safely remaps auto -> xhigh without leaking adaptive_min_budget
+        b2 = MockBackend(
+            models=["Cyber-Frost-35B-NVFP4"],
+            health_payload={"status": "ok"},
+            handler=lambda body, i: make_completion(tool_calls=bash_tc("ls")),
+        )
+        p_q4 = RunningProxy(up6.UnifiedProxyConfig(profile="mac-metal", model_profile="qwen4_moe", backend=b2.url, engine_has_0079="0", proxy_minimal_mode=True))
+        try:
+            st, resp = p_q4.post_json(
+                "/v1/chat/completions",
+                {"model": "Cyber-Frost-35B-NVFP4", "messages": _agent_msgs([("pwd", '{"returncode": 0, "output": "/app"}')]), "tools": [BASH_TOOL], "reasoning_effort": "auto"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(len(b2.requests), 1)
+            self.assertEqual(b2.requests[0]["body"]["reasoning_effort"], "xhigh")
+            self.assertNotIn("adaptive_min_budget", b2.requests[0]["body"])
+            self.assertEqual(resp["unified_meta"]["mode"], "minimal")
+        finally:
+            p_q4.close()
+            b2.close()
+
+        # 3. Verify mac-metal/profiles/inkling2-mini-derisked.env keeps --prompt-cache-disk OFF (0 SSD writes!)
+        #    and leaves TF_INKLING2_ANSWER_TEMP unset (uniform T=1.0, matching 0069 OFF default).
+        profile_env = os.path.join(os.path.dirname(_THIS_DIR), "mac-metal", "profiles", "inkling2-mini-derisked.env")
+        if os.path.exists(profile_env):
+            with open(profile_env, "r", encoding="utf-8") as fh:
+                env_raw = fh.read()
+            env_txt = env_raw.lower()
+            self.assertNotIn("prompt-cache-disk", env_txt)
+            self.assertNotIn("prompt_cache_disk", env_txt)
+            active_lines = [ln.strip() for ln in env_raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            self.assertFalse(
+                any(ln.startswith("TF_INKLING2_ANSWER_TEMP=") for ln in active_lines),
+                "TF_INKLING2_ANSWER_TEMP must remain unset by default (uniform T=1.0)",
+            )
+
+    def test_125_v641_p0_3_compaction_preserves_6k_first_user_task_prompt_fingerprint_and_kv_watermark(self):
+        # [P0-3] Regression guard: a 6,000-char initial user task prompt (msgs[1]) MUST NEVER be truncated
+        # in pass 1 OR pass 2 of _apply_compaction_range! Preserving msgs[1] verbatim keeps the task spec
+        # intact, keeps conversation_fingerprint(msgs) invariant across compaction, ensures record_prompt_tokens
+        # updates the exact same fp bucket queried on turn t+1, and preserves bit-exact multiples-of-8 KV prefix reuse.
+        task_prompt_6k = (
+            "TASK_HEAD_SENTINEL: Resolve concurrency bug in storage engine.\n"
+            + ("Spec requirement detail line explaining edge case behavior.\n" * 55)
+            + "TASK_MIDDLE_CRITICAL_SENTINEL_MUST_SURVIVE_PASS1_AND_PASS2\n"
+            + ("Additional acceptance criterion and compatibility contract.\n" * 55)
+            + "TASK_TAIL_SENTINEL: Do not break existing public interfaces."
+        )
+        self.assertGreater(len(task_prompt_6k), 6000)
+
+        for minimal_flag in (False, True):
+            cfg = up6.UnifiedProxyConfig(
+                profile="5090",
+                context_window=262144,
+                proxy_minimal_mode=minimal_flag,
+                context_compact_trigger_tokens=(0 if minimal_flag else 210000),
+                verbose=False,
+            )
+            state = up6.RuntimeState(cfg)
+            msgs: List[Dict[str, Any]] = [
+                {"role": "system", "content": "SYS_P0_3_GUARD"},
+                {"role": "user", "content": task_prompt_6k},
+            ]
+            for i in range(60):
+                msgs.append({
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": f"Turn {i} deep reasoning: " + ("R" * 5000),
+                    "tool_calls": bash_tc(f"cat module_{i}.py", call_id=f"c_{i}"),
+                })
+                msgs.append({
+                    "role": "tool",
+                    "tool_call_id": f"c_{i}",
+                    "content": f"OUT_{i}_" + ("T" * 7500) + f"_END_{i}",
+                })
+
+            body = {"messages": msgs, "tools": [BASH_TOOL]}
+            fp_before = up6.conversation_fingerprint(msgs)
+            self.assertGreater(up6.estimate_prompt_chars(body), 740000)
+
+            for pl in (1, 2):
+                c_direct, freed_direct, _ = up6._apply_compaction_range(msgs, watermark=len(msgs) - 8, pass_level=pl)
+                self.assertGreater(freed_direct, 500000)
+                self.assertEqual(c_direct[0], msgs[0])
+                self.assertEqual(c_direct[1]["content"], task_prompt_6k, f"msgs[1] mutated at pass_level={pl}!")
+                self.assertIn("TASK_MIDDLE_CRITICAL_SENTINEL_MUST_SURVIVE_PASS1_AND_PASS2", c_direct[1]["content"])
+                self.assertEqual(up6.conversation_fingerprint(c_direct), fp_before)
+
+            out1, did1 = up6.maybe_compact_proactive(body, state)
+            self.assertTrue(did1)
+            self.assertEqual(out1["messages"][0], msgs[0])
+            self.assertEqual(out1["messages"][1]["content"], task_prompt_6k)
+            self.assertEqual(out1["messages"][-8:], msgs[-8:])
+            fp_after = up6.conversation_fingerprint(out1["messages"])
+            self.assertEqual(fp_after, fp_before)
+
+            wm1, pl1 = state.compaction_watermarks.get(fp_before)
+            self.assertEqual(wm1 % 8, 0)
+            self.assertGreaterEqual(wm1, 8)
+
+            state.record_prompt_tokens(out1, {"prompt_tokens": 115000})
+            self.assertIn(fp_before, state.token_calibration._conv)
+            self.assertEqual(len(state.token_calibration._conv), 1)
+            self.assertEqual(state.token_calibration._conv[fp_before][1], 115000)
+
+            msgs_next = list(msgs) + [
+                {"role": "assistant", "content": "", "reasoning_content": "next turn", "tool_calls": bash_tc("git diff", call_id="c_next")},
+                {"role": "tool", "tool_call_id": "c_next", "content": '{"returncode": 0, "output": "clean"}'},
+            ]
+            self.assertEqual(up6.conversation_fingerprint(msgs_next), fp_before)
+            out2, did2 = up6.maybe_compact_proactive({"messages": msgs_next, "tools": [BASH_TOOL]}, state)
+            self.assertTrue(did2)
+            self.assertEqual(out2["messages"][1]["content"], task_prompt_6k)
+            self.assertEqual(out2["messages"][: len(msgs)], out1["messages"])
+            self.assertEqual(state.compaction_watermarks.get(fp_before), (wm1, pl1))
+            self.assertEqual(state.metrics.context_compaction_reuses, 1)
+
+    def test_126_v641_p2_escape_metric_only_on_c1_replacement_minimal_seed_and_500_guard(self):
+        # 1. _run_stuck_anti_repeat_escape MUST NOT increment stuck_anti_repeat_escapes when winner is c1!
+        rep_cmd = "cat /tmp/build.log"
+        non_rep_cmd = "git status"
+
+        def _handler_c1_trunc_escape_reps(body, i):
+            if i == 0:
+                return make_completion(tool_calls=bash_tc(non_rep_cmd), finish_reason="length", r_lp=-0.1)
+            return make_completion(tool_calls=bash_tc(rep_cmd), finish_reason="tool_calls", r_lp=-0.05)
+
+        b1 = MockBackend(handler=_handler_c1_trunc_escape_reps)
+        p1 = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        try:
+            msgs = _agent_msgs([
+                (rep_cmd, '{"returncode": 0, "output": "ok"}'),
+                (rep_cmd, '{"returncode": 0, "output": "ok"}'),
+            ])
+            st, resp = p1.post_json("/v1/chat/completions", {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL]})
+            self.assertEqual(st, 200)
+            args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+            self.assertEqual(args["command"], non_rep_cmd)
+            _, met = p1.get_json("/metrics")
+            self.assertEqual(met["stuck_quorum_bypassed"], 1)
+            self.assertEqual(met["stuck_anti_repeat_escapes"], 0)
+        finally:
+            p1.close()
+            b1.close()
+
+        # 2. handle_minimal_request preserves caller `seed` if provided
+        b2 = MockBackend(handler=lambda body, i: make_completion(tool_calls=bash_tc("ls")))
+        p2 = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b2.url, engine_has_0079="1", proxy_minimal_mode=True))
+        try:
+            st_s, _ = p2.post_json(
+                "/v1/chat/completions",
+                {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}], "seed": 424242},
+            )
+            self.assertEqual(st_s, 200)
+            self.assertEqual(b2.requests[0]["body"].get("seed"), 424242)
+        finally:
+            p2.close()
+            b2.close()
+
+        # 3. run_chat_resilient catches internal exceptions inside handle_minimal_request -> clean JSON 500!
+        cfg_err = up6.UnifiedProxyConfig(profile="5090", backend="http://127.0.0.1:1", proxy_minimal_mode=True, verbose=False)
+        st_err = up6.RuntimeState(cfg_err)
+        with mock.patch.object(up6, "handle_minimal_request", side_effect=RuntimeError("boom_minimal")):
+            code, payload = up6.run_chat_resilient({"model": "Inkling", "messages": [{"role": "user", "content": "hi"}]}, "", st_err)
+        self.assertEqual(code, 500)
+        self.assertEqual(payload["error"]["type"], "proxy_exception")
+        self.assertIn("boom_minimal", payload["error"]["message"])
+
+    def test_127_v641_qwen4_moe_skips_logprobs_and_compact_token_limit_alias(self):
+        # 1. qwen4_moe NEVER sends logprobs=True unless caller explicitly requests it (zero HTTP 400 retries!)
+        def strict_no_logprobs_handler(body, i):
+            if body.get("logprobs"):
+                return (400, {"error": {"message": "logprobs is not supported on qwen4_metal"}})
+            if body.get("tools"):
+                return make_completion(tool_calls=bash_tc("git status"), content="")
+            return make_completion(content="42", reasoning="checked")
+
+        b_q4 = MockBackend(handler=strict_no_logprobs_handler)
+        p_q4 = RunningProxy(
+            up6.UnifiedProxyConfig(
+                profile="mac-metal",
+                model_profile="qwen4_moe",
+                backend=b_q4.url,
+                engine_has_0079="0",
+                nontool_py_tool=False,
+            )
+        )
+        try:
+            st_h, h = p_q4.get_json("/health")
+            self.assertEqual(st_h, 200)
+            self.assertFalse(h["capabilities"]["supports_logprobs"])
+
+            # Agent turn (consensus mode): must succeed in 1 upstream call without logprobs=True
+            st_a, _ = p_q4.post_json(
+                "/v1/chat/completions",
+                {"model": "Cyber-Frost-35B-NVFP4", "messages": _agent_msgs([]), "tools": [BASH_TOOL]},
+            )
+            self.assertEqual(st_a, 200)
+            self.assertEqual(len(b_q4.requests), 1)
+            self.assertNotIn("logprobs", b_q4.requests[0]["body"])
+
+            # Non-tool turn (consensus mode): must succeed in 1 upstream call without logprobs=True
+            st_n, r_n = p_q4.post_json(
+                "/v1/chat/completions",
+                {"model": "Cyber-Frost-35B-NVFP4", "messages": [{"role": "user", "content": "What is 6 * 7?"}]},
+            )
+            self.assertEqual(st_n, 200)
+            self.assertEqual(len(b_q4.requests), 2)
+            self.assertNotIn("logprobs", b_q4.requests[1]["body"])
+            self.assertEqual(r_n["choices"][0]["message"]["content"], "42")
+
+            # Caller explicitly requesting logprobs=True still forwards it transparently
+            st_exp, _ = p_q4.post_json(
+                "/v1/chat/completions",
+                {"model": "Cyber-Frost-35B-NVFP4", "messages": [{"role": "user", "content": "hi"}], "logprobs": True},
+            )
+            self.assertEqual(st_exp, 400)
+            self.assertTrue(b_q4.requests[-1]["body"].get("logprobs"))
+        finally:
+            p_q4.close()
+            b_q4.close()
+
+        # 2. Generic backend rejecting logprobs on request 1 auto-learns supports_logprobs=False for request 2
+        b_gen = MockBackend(handler=strict_no_logprobs_handler)
+        p_gen = RunningProxy(
+            up6.UnifiedProxyConfig(
+                profile="5090",
+                model_profile="generic",
+                backend=b_gen.url,
+                engine_has_0079="0",
+                nontool_py_tool=False,
+            )
+        )
+        try:
+            st1, _ = p_gen.post_json("/v1/chat/completions", {"model": "Gen", "messages": [{"role": "user", "content": "a"}]})
+            self.assertEqual(st1, 200)
+            self.assertEqual(len(b_gen.requests), 2)  # 1x 400 + 1x clean retry
+            self.assertFalse(p_gen.state.caps.supports_logprobs)
+
+            st2, _ = p_gen.post_json("/v1/chat/completions", {"model": "Gen", "messages": [{"role": "user", "content": "b"}]})
+            self.assertEqual(st2, 200)
+            self.assertEqual(len(b_gen.requests), 3)  # Zero extra 400!
+            self.assertNotIn("logprobs", b_gen.requests[2]["body"])
+        finally:
+            p_gen.close()
+            b_gen.close()
+
+        # 3. CONTEXT_COMPACT_TOKEN_LIMIT env alias & --consensus-mode / --no-minimal-mode CLI flag
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("PROXY_MINIMAL_MODE", "CONTEXT_COMPACT_TRIGGER_TOKENS", "CONTEXT_COMPACT_TOKEN_LIMIT")
+        }
+        with mock.patch.dict(os.environ, dict(clean_env, CONTEXT_COMPACT_TOKEN_LIMIT="195000"), clear=True):
+            cfg_lim = up6.UnifiedProxyConfig.from_env({"profile": "5090"})
+        self.assertTrue(cfg_lim.proxy_minimal_mode)
+        self.assertEqual(cfg_lim.effective_compact_token_limit, 195000)
+
+        args_c = up6.build_arg_parser().parse_args(["--consensus-mode"])
+        self.assertTrue(args_c.consensus_mode)
+        args_nm = up6.build_arg_parser().parse_args(["--no-minimal-mode"])
+        self.assertTrue(args_nm.consensus_mode)
+        # Mutually exclusive CLI guard: --minimal-mode + --consensus-mode must fail cleanly
+        with self.assertRaises(SystemExit):
+            up6.build_arg_parser().parse_args(["--minimal-mode", "--consensus-mode"])
+
+    def test_128_v100_release_health_probe_auth_unlatched_rebuild_and_first_nonempty_user(self):
+        # 1. /health exposes single-source SemVer "release": "1.0.0" + optional "git_sha"
+        b1 = MockBackend(handler=lambda body, i: make_completion(content="ok"))
+        p1 = RunningProxy(up6.UnifiedProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
+        try:
+            st_h, h = p1.get_json("/health")
+            self.assertEqual(st_h, 200)
+            self.assertEqual(h["release"], "1.0.0")
+            self.assertEqual(h["version"], "unified_proxy_v6.4.1")
+            self.assertIn("git_sha", h)
+        finally:
+            p1.close()
+            b1.close()
+
+        # 2. _probe_backend_metadata sends Bearer cfg.api_key fallback when upstream_api_key is unset,
+        #    and ensure_capabilities("") does NOT latch _probed_profile when backend probe fails.
+        seen_auth = []
+
+        class AuthModelsServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                seen_auth.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/health":
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                if self.path == "/v1/models":
+                    if self.headers.get("Authorization") != "Bearer secret-probe-key":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    payload = json.dumps({"data": [{"id": "Cyber-Frost-35B-NVFP4"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthModelsServer)
+        srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            cfg_auth = up6.UnifiedProxyConfig(
+                profile="mac-metal",
+                model_profile="auto",
+                backend=url,
+                engine_has_0079="auto",
+                api_key="secret-probe-key",
+                verbose=False,
+            )
+            st_auth = up6.RuntimeState(cfg_auth)
+            caps_auth = st_auth.ensure_capabilities("")
+            self.assertEqual(caps_auth.model_profile, "qwen4_moe")
+            self.assertFalse(caps_auth.has_0079)
+            self.assertIn(("/v1/models", "Bearer secret-probe-key"), seen_auth)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # When backend is unreachable during /health probe (request_model == ""), _probed_profile MUST NOT latch!
+        cfg_unreach = up6.UnifiedProxyConfig(
+            profile="mac-metal",
+            model_profile="auto",
+            backend="http://127.0.0.1:1",
+            engine_has_0079="auto",
+            verbose=False,
+        )
+        st_unreach = up6.RuntimeState(cfg_unreach)
+        st_unreach.ensure_capabilities("")
+        self.assertFalse(st_unreach._probed_profile)
+        caps_later = st_unreach.ensure_capabilities("Cyber-Frost-35B-NVFP4")
+        self.assertEqual(caps_later.model_profile, "qwen4_moe")
+        self.assertFalse(caps_later.has_0079)
+
+        # 3. Learned supports_logprobs=False persists across _rebuild_caps_locked even when profile changes!
+        cfg_lp = up6.UnifiedProxyConfig(profile="5090", model_profile="inkling2", backend="http://127.0.0.1:1", verbose=False)
+        st_lp = up6.RuntimeState(cfg_lp)
+        st_lp.mark_logprobs_unsupported()
+        self.assertFalse(st_lp.caps.supports_logprobs)
+        self.assertFalse(st_lp.caps.supports_split_reasoning_logprobs)
+        with st_lp._cap_lock:
+            st_lp._rebuild_caps_locked("generic", False)
+        self.assertFalse(st_lp.caps.supports_logprobs)
+        self.assertFalse(st_lp.caps.supports_split_reasoning_logprobs)
+
+        # 4. handle_minimal_request remaps unsupported explicit reasoning_effort cleanly
+        b_min = MockBackend(handler=lambda body, i: make_completion(content="ok"))
+        cfg_min = up6.UnifiedProxyConfig(profile="5090", model_profile="generic", backend=b_min.url, engine_has_0079="0", proxy_minimal_mode=True)
+        p_min = RunningProxy(cfg_min)
+        try:
+            p_min.state.caps.supported_efforts = ("none", "low", "medium", "high")
+            st_m, _ = p_min.post_json(
+                "/v1/chat/completions",
+                {"model": "Gen", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "max"},
+            )
+            self.assertEqual(st_m, 200)
+            self.assertEqual(b_min.requests[0]["body"].get("reasoning_effort"), "high")
+        finally:
+            p_min.close()
+            b_min.close()
+
+        # 5. _apply_compaction_range aligns first_user_idx with conversation_fingerprint on leading empty user turn
+        real_task = "TASK_SPEC_REAL_USER_PROMPT: " + ("requirement detail " * 250)
+        msgs = [
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": ""},
+            {"role": "user", "content": real_task},
+        ]
+        for i in range(14):
+            msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": f"TOOL_{i}_" + ("X" * 5000)})
+        fp_before = up6.conversation_fingerprint(msgs)
+        c_msgs, freed, _ = up6._apply_compaction_range(msgs, watermark=10, pass_level=2)
+        self.assertGreater(freed, 0)
+        self.assertEqual(c_msgs[2]["content"], real_task)
+        self.assertEqual(up6.conversation_fingerprint(c_msgs), fp_before)
 
 
 if __name__ == "__main__":
