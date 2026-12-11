@@ -96,12 +96,13 @@ docker compose up -d
 docker compose logs -f
 ```
 
-### Step 2C — Launch on Apple Silicon Mac (Metal 4, Native macOS, `0 B` SSD Writes)
+### Step 2C — Build & Launch on Apple Silicon Mac (Metal 4, Native macOS, `0 B` SSD Writes)
 
-Starts **`dunno` (Metal 4)** on `:8890` + **`dunno-proxy`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
+Builds **`dunno` (Metal 4)** from pinned upstream TensorFold (`ee3be612b`) + [`patches/metal/`](patches/metal/) into `mac-metal/bin/dunno`, then starts `dunno` on `:8890` + **`dunno-proxy`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
 
 ```bash
-MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked --dunno-bin /path/to/dunno
+./scripts/build_metal.sh
+MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked
 ./mac-metal/serve_metal.sh health
 ```
 
@@ -117,8 +118,9 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 ### Step 3 — Verify Everything
 
 ```bash
-# 1. Verify SHA-256 checksums of all ordered patches + PATCH_ORDER.txt
+# 1. Verify SHA-256 checksums of all CUDA SM120 and Apple Silicon Metal patches
 (cd patches && sha256sum -c SHA256SUMS.txt)
+(cd patches/metal && shasum -a 256 -c SHA256SUMS.txt)
 
 # 2. Offline Python unit tests (DUNNO Proxy: 128 tests, Metal preflight: 6 tests, SWE-bench runner & verifier)
 python3 -B -I proxy/test_dunno_proxy.py
@@ -205,12 +207,14 @@ dunno-engine/
 │   ├── docker-compose.direct.yml   # Optional Direct Mode override (:8889 dunno-engine only)
 │   └── .env.example                # Ready-to-copy DUNNO_* env template
 ├── scripts/
-│   └── build_cuda.sh               # Reproducible DUNNO Engine 1.0.0 CUDA SM120 builder (+ portable 0-zmm/GLIBC<=2.34 gates)
+│   ├── build_cuda.sh               # Reproducible DUNNO Engine 1.0.0 CUDA SM120 builder (+ portable 0-zmm/GLIBC<=2.34 gates)
+│   └── build_metal.sh              # Reproducible DUNNO Engine 1.0.0 Apple Silicon Metal 4 builder (pinned ee3be612b)
 ├── patches/
 │   ├── PATCH_ORDER.txt             # Exact sequential apply order for the ordered SM120 + DUNNO patch stack (0062..0082)
-│   ├── SHA256SUMS.txt              # SHA-256 verification manifest for ordered patches + PATCH_ORDER.txt
+│   ├── SHA256SUMS.txt              # SHA-256 verification manifest for ordered CUDA patches + PATCH_ORDER.txt
 │   ├── 0054..0061-*.patch          # Foundation Shared-KV, Paged Host KV, BF16 Full-Attn, Async DMA, SM120 cost curves
-│   └── 0062..0082-*.patch          # Ordered SM120 + DUNNO patches (Suffix spec, NVMe KV, SM120 kernels, 0075, 0079, 0081, 0082)
+│   ├── 0062..0082-*.patch          # Ordered SM120 + DUNNO patches (Suffix spec, NVMe KV, SM120 kernels, 0075, 0079, 0081, 0082)
+│   └── metal/                      # Apple Silicon Metal 4 patch stack (0001..0002, PATCH_ORDER.txt, SHA256SUMS.txt)
 ├── proxy/
 │   ├── dunno_proxy.py              # DUNNO Proxy 1.0.0 (5090, 6000, colab & mac-metal; Minimal 210K default + opt-in consensus)
 │   └── test_dunno_proxy.py         # 128 offline unit & E2E tests for dunno_proxy.py
@@ -233,3 +237,80 @@ dunno-engine/
 **DUNNO Engine** is licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE)).
 
 Model weights and speculative drafters are **not** included in this repository and remain subject to their respective upstream licenses (Thinking Machines Lab Apache-2.0 + Model Acceptable Use Policy, Blackfrost AI derivative terms, Inco AI Apache-2.0, Qwen / RadixArk Apache-2.0). See **[`CREDITS.md`](CREDITS.md)** and **[`NOTICE`](NOTICE)** for full upstream attribution to **TensorFold (Ash Hart & Jürgen Schmied)**, **MiaAI-Lab**, **Blackfrost AI**, **Thinking Machines Lab**, **Inco AI**, **z-lab**, **Qwen / RadixArk**, **Scale AI**, **Harbor**, **mini-swe-agent**, **Zig**, **xgrammar / dlpack / picojson**, **libjpeg-turbo**, and **libwebp**.
+
+---
+
+## Agent / AI Reproduction Guide
+
+*Copy this section (or point an AI coding agent such as Claude Code, Codex, Antigravity, or Cursor at `README.md`) to reproduce **DUNNO Engine `1.0.0`** end-to-end with zero benchmaxing and `0 B` default inference SSD writes.*
+
+### 0. Non-Negotiable Invariants (Verify Before & After)
+1. **Single-Source Version:** Read root [`VERSION`](VERSION) (`1.0.0`). Every built binary (`dunno --version`), Docker image (`dunno-engine:1.0.0`), portable tarball (`dunno-engine-sm120-1.0.0.tar.gz`), and proxy `/health` (`"release": "1.0.0"`) must match `VERSION`.
+2. **Zero Inference SSD Writes:** Keep `--prompt-cache-disk` OFF and `DUNNO_INKLING2_KV_DISK_DIR` / `TF_INKLING2_KV_DISK_DIR` UNSET by default on every platform.
+3. **Uniform Sampling (`0069` OFF):** Keep `DUNNO_INKLING2_ANSWER_TEMP` and `TF_INKLING2_ANSWER_TEMP` UNSET (uniform `T=1.0`, `top_p=1.0`, `top_k=0`).
+4. **Patch Integrity First:** Verify both SHA-256 manifests before building:
+   ```bash
+   (cd patches && sha256sum -c SHA256SUMS.txt)
+   (cd patches/metal && shasum -a 256 -c SHA256SUMS.txt)
+   ```
+
+### 1. Download Identical Model Weights (Not Bundled)
+Download into a local directory `$MODEL_ROOT` (using `huggingface-cli` or `hf download`):
+- **Default SWE / Agentic Model (all platforms):** `Blackfrost-AI/Inkling-2-Mini-Derisked` + speculative drafter `incoai/Inkling-2-Mini-DFlash2`
+- **Optional Apple Silicon Metal Qwen4 Profiles:** `Blackfrost-AI/Cyber-Frost-35B-NVFP4` (+ `Blackfrost-AI/Cyber-Frost-35B-DFlash2`) and `RadixArk/Qwen4-35B-A3B-NVFP4`
+
+### 2. Build & Serve by Target Platform
+
+#### A. NVIDIA RTX 5090 (32 GB) or RTX PRO 6000 Blackwell (96 GB) — CUDA SM120
+```bash
+# 1. Build reproducible Docker image from pinned upstream TensorFold (dc2ca8a1) + MiaAI-Lab (43aa991) + patches/0054..0082
+./scripts/build_cuda.sh
+
+# 2. Configure and launch default Proxy Mode stack (rtx5090 -> :8897, rtx6000 -> :8888)
+cd rtx5090   # or: cd rtx6000
+cp .env.example .env
+# Set MODEL_DIR, DRAFTER_DIR, and DUNNO_API_KEY (e.g. openssl rand -hex 24) in .env
+docker compose up -d
+```
+
+#### B. Google Colab G4 (RTX PRO 6000)
+```bash
+# 1. Build portable x86_64_v3 tarball (enforces 0 AVX-512 zmm instructions & GLIBC <= 2.34)
+./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.0.tar.gz
+
+# 2. Provision, upload, and verify via SSH tunnel on localhost:8888
+./colab/dunno-colab start
+./colab/dunno-colab status
+```
+
+#### C. Apple Silicon Mac (M-series, Native macOS Metal 4)
+```bash
+# 1. Requires Xcode Metal Toolchain + Zig 0.17.x; clones pinned ashhart/TensorFold (ee3be612b) + patches/metal/0001..0002
+./scripts/build_metal.sh
+
+# 2. Start native Metal engine (:8890) + DUNNO Proxy (:8891) with macOS memory preflight & 0 B SSD writes
+MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked
+./mac-metal/serve_metal.sh health
+```
+
+### 3. Full Verification Gate (Run Before Claiming Reproduction)
+```bash
+# 1. Offline unit tests (145/145 must pass)
+python3 -B -I proxy/test_dunno_proxy.py
+python3 -B -I mac-metal/test_preflight_mac_mem.py
+python3 -B -I swebench/test_run_swebench.py
+python3 -B swebench/test_verify_regrade.py
+
+# 2. Live 6-gate E2E smoke test (point BASE_URL at :8897 [5090], :8888 [6000/Colab], or :8891 [Metal])
+DUNNO_API_KEY="$DUNNO_API_KEY" BASE_URL="http://127.0.0.1:8891" MODEL="Inkling-2-Mini-Derisked" \
+  python3 colab/e2e_verify.py
+
+# 3. Optional: 7-test throughput & KV-cache benchmark suite
+DUNNO_API_KEY="$DUNNO_API_KEY" python3 benchmarks/bench_suite.py --base-url http://127.0.0.1:8891/v1 --model Inkling-2-Mini-Derisked
+```
+
+### 4. Reproduce SWE-bench Pro HARD-51 (`39/51 = 76.47%` Raw / `39/49 = 79.59%` Solvable)
+1. Clone [`scaleapi/SWE-bench_Pro-os`](https://github.com/scaleapi/SWE-bench_Pro-os) (`v2.0.0`) with Harbor + `mini-swe-agent`.
+2. Apply [`swebench/host_mini_swe_try_finally.patch`](swebench/host_mini_swe_try_finally.patch) so patches are cleanly extracted even on agent time-limit exit (`try...finally`).
+3. Run [`swebench/run_swebench.sh`](swebench/run_swebench.sh) using [`swebench/mini_local.yaml`](swebench/mini_local.yaml) (`step_limit: 0`, `reasoning_effort: max`, `PROXY_MINIMAL_MODE=1`, `210K` compaction; disclose `command_timeout=300` vs stock `60`).
+4. Independently re-grade patches in fresh clean Docker containers using [`swebench/verify_regrade.py`](swebench/verify_regrade.py) (see [`swebench/REGRADING.md`](swebench/REGRADING.md)) and verify `51/51` shared == fresh parity.

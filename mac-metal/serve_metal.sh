@@ -81,6 +81,7 @@ resolve_dunno_bin() {
   fi
   local cand
   for cand in \
+    "$SCRIPT_DIR/bin/dunno" \
     "$HOME/src/dunno-metal/zig-out/native/bin/dunno" \
     "$HOME/src/dunno-metal/zig-out/bin/dunno"; do
     if [ -x "$cand" ]; then
@@ -96,7 +97,7 @@ resolve_dunno_bin() {
     command -v tensorfold-native
     return 0
   fi
-  echo "[dunno-metal] ERROR: dunno binary not found. Pass --dunno-bin /path/to/dunno or set DUNNO_BIN." >&2
+  echo "[dunno-metal] ERROR: dunno binary not found. Run ./scripts/build_metal.sh (installs to mac-metal/bin/dunno), or pass --dunno-bin /path/to/dunno." >&2
   exit 1
 }
 

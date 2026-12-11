@@ -51,10 +51,13 @@ Empirical M5 Max Metal telemetry shows `32K` `c=4` multi-stream decode collapses
 ## 3. Quick Start
 
 ```bash
-# Optional: create mac-metal/.env with DUNNO_API_KEY, DUNNO_BIN, and MODEL_ROOT (gitignored)
+# 0. Build the native macOS arm64 DUNNO Engine binary from scratch (installs mac-metal/bin/dunno)
+./scripts/build_metal.sh
+
+# Optional: create mac-metal/.env with DUNNO_API_KEY and MODEL_ROOT (gitignored)
 
 # 1. Start Inkling-2-Mini-Derisked (or cyber-frost-35b / qwen4-35b-a3b-base)
-MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked --dunno-bin /path/to/dunno
+MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked
 
 # 2. Check health & status
 ./mac-metal/serve_metal.sh status
@@ -62,7 +65,7 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 
 # 3. Switch models cleanly (always stop first — 1 model resident at a time!)
 ./mac-metal/serve_metal.sh stop
-MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start cyber-frost-35b --dunno-bin /path/to/dunno
+MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start cyber-frost-35b
 ```
 
 ### Benchmark Parity Modes

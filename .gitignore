@@ -9,6 +9,7 @@ secret.env
 *.log
 
 # Large binaries, model weights & caches
+mac-metal/bin/
 cache/
 nv-cache/
 work/
