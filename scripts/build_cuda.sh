@@ -19,7 +19,8 @@
 #      preservation + general tool-call wrap + internal chosen-token NLL (0081), DUNNO rebrand +
 #      DUNNO_* environment bridge (0082), opt-in BF16 sliding rings + fouroversix_mae (0083),
 #      answer-phase loop guard + think_arm panic fix + opt-in DUNNO_PGMD=1 (0084), and
-#      prompt_cache_policy.zig fix + Zero-RoPE delete-only KV splice (0085)
+#      dual-fit same-turn KV anchor pinning (findSameTurnAnchor in lane_cache_queue.zig keepDecoded) +
+#      dunno_env.zig prefix wildcard cleanup (0085)
 #   5. Vision codecs (libjpeg-turbo 3.1.4.1 + libwebp 1.6.0) and xgrammar v0.2.8.
 #      For portable builds (--cpu x86_64_v3 or --export-tarball), pins glibc 2.34 via Zig target
 #      `${ZIG_ARCH}-linux-gnu.2.34` and enforces automated 0-zmm & GLIBC<=2.34 gates across all shipped ELFs.
@@ -185,7 +186,7 @@ done < <(awk '!/^[[:space:]]*(#|$)/ { print $2 }' "$PATCH_ORDER_FILE")
 if [[ "$RELEASE_VERSION" != "1.0.0" ]]; then
   for req_num in 0083 0084 0085; do
     if ! printf '%s\n' "${ORDERED_PATCHES[@]}" | grep -q "^${req_num}-"; then
-      die "Release ${RELEASE_VERSION} requires CUDA patch ${req_num}-*.patch in $PATCH_ORDER_FILE (copy exported v101_patches/cuda/*.patch into patches/, update PATCH_ORDER.txt & regenerate SHA256SUMS.txt)."
+      die "Release ${RELEASE_VERSION} requires CUDA patch ${req_num}-*.patch in $PATCH_ORDER_FILE (add ${req_num}-*.patch into patches/, update patches/PATCH_ORDER.txt & regenerate patches/SHA256SUMS.txt)."
     fi
   done
 fi
@@ -396,7 +397,7 @@ WORKDIR /workspace
 DOCKERFILE
 
 elapsed=$(( $(date +%s) - t0 ))
-log "Built $TAG in ${elapsed}s; verifying 0081 + 0082 symbols inside image ..."
+log "Built $TAG in ${elapsed}s; verifying 0081..0085 symbols inside image ..."
 docker run --rm --network none --entrypoint sh "$TAG" -c '
   set -e
   ver_out="$(dunno --version)"
@@ -405,6 +406,7 @@ docker run --rm --network none --entrypoint sh "$TAG" -c '
   for sym in \
     TF_INKLING2_SHARED_KV \
     TF_INKLING2_FULL_KV_BF16 \
+    TF_INKLING2_RING_KV_BF16 \
     TF_INKLING2_SUFFIX_SPEC \
     TF_INKLING2_KV_DISK_DIR \
     TF_INKLING2_SLIDING_V2 \
@@ -412,6 +414,7 @@ docker run --rm --network none --entrypoint sh "$TAG" -c '
     TF_INKLING2_COMBINE_V2 \
     TF_INKLING2_WIDE_GRAPH_CAP \
     TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT \
+    DUNNO_PGMD \
     "or the next tool call" \
     "Deep Unified Neural Network Optimizer"; do
     cnt=$(grep -a -cF "$sym" /opt/dunno/native/bin/dunno || true)

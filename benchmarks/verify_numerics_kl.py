@@ -13,7 +13,7 @@ reference (`R`), with zero external dependencies and zero benchmark-specific tun
   C      : Opt-in lossy speed profile — ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1
   C_4o6  : C + DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1 (checkpoint `fouroversix_mae`)
 
-Verdict thresholds (Fable Lane 2 Kill Test):
+Verdict thresholds (KL Numerics Verification Gate):
   EQUIVALENT       : median first-token KL < 1e-3 nats AND >= 10/12 (83.3%) 16-token match
   MATERIALLY_LOSSY : median first-token KL > 1e-2 nats OR  <=  6/12 (50.0%) 16-token match
   BORDERLINE       : between thresholds -> run Stratified-15 before promoting as default
@@ -222,7 +222,7 @@ def classify_verdict(
     prefix16_matched: int,
     total_prompts: int,
 ) -> str:
-    """Apply Fable Lane 2 kill-test classification."""
+    """Apply KL Numerics Verification Gate classification."""
     if total_prompts <= 0 or math.isnan(median_first_kl):
         return "INSUFFICIENT_DATA"
     match_ratio = prefix16_matched / total_prompts
@@ -493,7 +493,7 @@ def cmd_self_test(_args: argparse.Namespace) -> int:
     kl_disj = topk_kl_nats(p2, q_disj)
     assert math.isfinite(kl_disj) and kl_disj > 0.0
 
-    # 4. Verdict thresholds match Fable Lane 2 spec exactly
+    # 4. Verdict thresholds match KL Numerics Verification Gate spec exactly
     assert classify_verdict(5e-4, 11, 12) == "EQUIVALENT"
     assert classify_verdict(5e-4, 10, 12) == "EQUIVALENT"
     assert classify_verdict(5e-4, 9, 12) == "BORDERLINE"

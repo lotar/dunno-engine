@@ -26,7 +26,7 @@
   - **`Inkling-2-Mini-Derisked`** (DFlash2 + `auto`): **`70 / 72 (97.22%)`** General-72 (`46/48` + **`24 / 24 = 100%`** unseen-24); Mia `CORE6` `4/6` (`31/38 = 81.6%` total; **`4/5 = 31/32 = 96.9%`** agentic-5).
   - **`Qwen4-35B-A3B-NVFP4` (Base)** (native `--mtp-drafts 1` + `xhigh`): **`71 / 72 (98.61%)`** General-72 (`48/48` + `23/24`); Mia `CORE6` `2/6` (`33/38 = 86.8%` total; `2/5 = 29/32 = 90.6%` agentic-5).
   - **`Cyber-Frost-35B-NVFP4`** (`--drafter` DFlash2 + `xhigh`): **`68 / 72 (94.44%)`** General-72 (`45/48` + `23/24`); Mia `CORE6` `2/6` (`29/38 = 76.3%` total; `2/5 = 29/32 = 90.6%` agentic-5).
-  - **Release `1.0.1` Metal 4 & KV Upgrades:** Qwen4 MTP KV-resume **`+19.0%`** (`25.03 → 29.79 tok/s`, `17/17` SHA), Inkling-2 GPU Verify + Keyed-Gumbel DFlash2 **`+18.8%`** overall `T=1.0` (`40.0 → 47.5 tok/s`, cold `50.9 tok/s`, peak `+25.1%`, `8/8` SHA), Zero-RoPE Delete-Only KV Splice (**median `89.45×` faster compaction TTFT**, max `170.5×`, `5.2×` lower KL, `100%` 0-hole bit-exact), Metal `c >= 2` batch concurrency (Inkling-2 `c=4` `82.2/132.1 tok/s`, Qwen4 `c=2` `+41–62%` / `49.8–52.5 tok/s`, `0` SHA mismatches), and proxy min-yield compaction + `prompt_cache_policy.zig` fix (**`-48.4%` / `9.8M` tok** HARD-51 KV misses eliminated).
+  - **Release `1.0.1` Metal 4 & KV Upgrades:** Qwen4 MTP KV-resume **`+19.0%`** (`25.03 → 29.79 tok/s`, `17/17` SHA), Inkling-2 GPU Verify + Keyed-Gumbel DFlash2 **`+18.8%`** overall `T=1.0` (`40.0 → 47.5 tok/s`, cold `50.9 tok/s`, peak `+25.1%`, `8/8` SHA), Metal Zero-RoPE Delete-Only KV Splice (**median `89.45×` faster compaction TTFT**, max `170.5×`, `5.2×` lower KL, `100%` 0-hole bit-exact, Metal `0003`), Metal `c >= 2` batch concurrency (Inkling-2 `c=4` `82.2/132.1 tok/s`, Qwen4 `c=2` `+41–62%` / `49.8–52.5 tok/s`, `0` SHA mismatches), and proxy min-yield compaction + dual-fit same-turn KV anchor pinning (`findSameTurnAnchor` in CUDA `0085` / Metal `0003`, **`-48.4%` / `9.8M` tok** HARD-51 KV misses eliminated).
 - **SM120 Engine Speed & Stability (100% `temp=0.0` SHA-256 bit-exact):**
   - **`321.1 tok/s`** `n=1` decode on RTX 5090 (**`+39.0%`** vs prior shared-KV baseline), **`450–466 tok/s`** `n=2` agg. (**`+47.6%`** vs upstream TensorFold `v3.5`), **`597.5 tok/s`** `n=4` agg. on RTX PRO 6000 (**`+23.6%`** vs earlier paged-KV baseline).
   - **`446 tok/s` mean / `630 tok/s` peak** on codebase edits with Hybrid Suffix-Lookup + DFlash2 (`+40.7%` on 5090; `394 / 554 tok/s` `+36.7%` on 6000).
@@ -175,7 +175,7 @@ proxy/dunno_proxy.py (dunno-proxy/1.0.1 — PROXY_MINIMAL_MODE=1 default, PROXY_
 DUNNO Engine 1.0.1 (`dunno` binary — CUDA SM120 + Apple Silicon Metal 4; forked from TensorFold)
       • Single-weight Inkling-2-Mini-Derisked + DFlash2 + Suffix-Lookup Hybrid Spec (0062+0072)
       • Exact 39/51 numerics defaults + opt-in BF16 sliding rings & fouroversix_mae (0083)
-      • Answer-phase loop guard + think_arm fix + opt-in DUNNO_PGMD=1 (0084) + Zero-RoPE KV splice (0085/0003)
+      • Answer-phase loop guard + think_arm fix + opt-in DUNNO_PGMD=1 (0084/0003) + dual-fit KV anchor pinning (0085/0003) + Metal Zero-RoPE KV splice (0003)
       • Clean 0055/0079 auto KV prefix hygiene + chosen-token NLL (0081) + Soft Landing (0070+0078)
       • Uniform T=1.0 (0069 ANSWER_TEMP OFF) + --prompt-cache-disk OFF default (0 B inference SSD writes)
       • SM120 SLIDING_V2 / CONV_V2 / QKV_V2 / COMBINE_V2 + Self-Healing Graph Cache (0075)

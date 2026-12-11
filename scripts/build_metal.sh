@@ -162,7 +162,7 @@ if (( ${#METAL_PATCHES[@]} == 0 )); then
 fi
 if [[ "$RELEASE_VERSION" != "1.0.0" ]]; then
   if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "0003-dunno-v101-metal-speed-kv-safety.patch"; then
-    echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires 0003-dunno-v101-metal-speed-kv-safety.patch in ${METAL_PATCH_ORDER} (copy exported v101_patches/metal/0003-dunno-v101-metal-speed-kv-safety.patch into patches/metal/, update PATCH_ORDER.txt & regenerate SHA256SUMS.txt)." >&2
+    echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires 0003-dunno-v101-metal-speed-kv-safety.patch in ${METAL_PATCH_ORDER} (add 0003-dunno-v101-metal-speed-kv-safety.patch into patches/metal/, update patches/metal/PATCH_ORDER.txt & regenerate patches/metal/SHA256SUMS.txt)." >&2
     exit 1
   fi
 fi
@@ -192,12 +192,22 @@ if [[ ! -x "$BUILT_BIN" ]]; then
   exit 1
 fi
 
-# 7. Verify version string & branding before installing
+# 7. Verify version string, branding & v1.0.1 (0003) symbols before installing
 VER_OUT="$("$BUILT_BIN" --version 2>&1 || true)"
 echo "[build_metal] Built binary version: ${VER_OUT}"
 if ! printf '%s\n' "$VER_OUT" | grep -qF "dunno ${RELEASE_VERSION} "; then
   echo "[build_metal] ERROR: Version check failed (expected 'dunno ${RELEASE_VERSION} ', got '${VER_OUT}')" >&2
   exit 1
+fi
+if [[ "$RELEASE_VERSION" != "1.0.0" ]]; then
+  for sym in TF_INK2_KV_SPLICE DUNNO_PGMD; do
+    cnt="$(strings "$BUILT_BIN" | grep -cF "$sym" || true)"
+    echo "[build_metal] Symbol ${sym}: ${cnt}"
+    if [[ "$cnt" -le 0 ]]; then
+      echo "[build_metal] ERROR: Expected v1.0.1 (0003) symbol '${sym}' missing from ${BUILT_BIN}" >&2
+      exit 1
+    fi
+  done
 fi
 
 # 8. Install binary, compat symlink, and upstream notices

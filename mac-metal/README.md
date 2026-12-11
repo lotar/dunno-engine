@@ -45,7 +45,7 @@ Native macOS Metal 4 launcher for **DUNNO Engine `1.0.1`** (`dunno`) + **DUNNO P
 - *Historical `1.0.0` Metal smoke baseline:* `60.7 tok/s`, `99.28%` post-wrap KV hit, `0 B` SSD writes.
 
 ### Optional Serial Consensus Mode (`PROXY_MINIMAL_MODE=0`)
-Empirical M5 Max Metal telemetry shows `32K` `c=4` multi-stream decode collapses aggregate throughput by **`3.6×`** vs `c=1`. `--profile mac-metal` defaults to:
+Historical `1.0.0` M5 Max Metal telemetry showed `32K` `c=4` multi-stream decode collapsing aggregate throughput by **`3.6×`** vs `c=1` (fixed in `v1.0.1` `0003` batching above). For conservative serial consensus, `--profile mac-metal` still defaults to:
 - `CONSENSUS_N=2`, `CONSENSUS_MAX_PARALLEL=1`
 - `NONTOOL_CONSENSUS_N=2`, `NONTOOL_PARALLEL_ESCALATE=0`
 - `PRESUBMIT_CRITIQUE_MAX_TOKENS=16384`, `ADAPTIVE_FLOOR_PRESUBMIT=12288`
