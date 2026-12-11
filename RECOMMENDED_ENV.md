@@ -36,7 +36,7 @@ Key capabilities in the ordered stack:
 - **`0079`:** Native `reasoning_effort="auto"` (KV-prefix-safe `max` chat template + in-stream draft-confidence & backtracking-cue tier promotion + per-request `adaptive_min_budget`).
 - **`0080`:** Fixes Zig 0.14/0.17 typed slice coercion (`&[_]u32{...}`) in `zig/src/core/lanes/stream.zig` so the full Zig test suite passes cleanly (`2,875 / 2,875`).
 - **`0081`:** Clean `0055`/`0079` `auto` KV prefix preservation (`first_forced_at` / `shouldKeepDecoded` reply-keep gate skipping post-decode snapshots on forced warn/wrap/loop/length turns), general tool-call wrap, unconditional `think_start`, and internal chosen-token NLL (with BV `in_cand` guard).
-- **`0082`:** DUNNO Engine branding (`dunno` binary, `/health` `"engine": "dunno"` / `"brand": "DUNNO"` / `"based_on": "tensorfold"`, `"dunno"` SSE telemetry key, and first-class `DUNNO_*` environment variable bridge with `TF_*` / `TENSORFOLD_*` fallback).
+- **`0082`:** DUNNO Engine branding (`dunno` binary, engine `/health` `"engine": "dunno"` / `"brand": "DUNNO Engine"` / `"based_on": "tensorfold"`, proxy `/health` `"brand": "DUNNO"`, `"dunno"` SSE telemetry key, and first-class `DUNNO_*` environment variable bridge with `TF_*` / `TENSORFOLD_*` fallback).
 
 ---
 

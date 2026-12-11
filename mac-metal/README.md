@@ -31,7 +31,7 @@ Native macOS Metal 4 launcher for **DUNNO Engine `1.0.0`** (`dunno`) + **DUNNO P
 | `cyber-frost-35b` | `Cyber-Frost-35B-NVFP4` | `qwen4_moe` | `Cyber-Frost-35B-NVFP4` (+ optional `Cyber-Frost-35B-DFlash2`, `WEIGHTS_GIB=30`) | `131K` (`120K` compact) / constant `xhigh` / `--mtp-drafts 1` *(or `--draft-mode drafter`)* |
 | `qwen4-35b-a3b-base` | `Qwen4-35B-A3B-NVFP4` | `qwen4_moe` | `Qwen4-35B-A3B-NVFP4` (RadixArk ModelOpt 0.48.0 official quant, `WEIGHTS_GIB=30`) | `131K` (`120K` compact) / constant `xhigh` / `--mtp-drafts 1` |
 
-*All profile variables use `${VAR:-default}` — override `MODEL_ROOT` (for example `MODEL_ROOT=/Volumes/LLM/models-fast`), `PROXY_MINIMAL_MODE=0`, `REASONING_EFFORT`, or ports cleanly via environment variables or `mac-metal/.env`. Optional macOS LaunchAgent template: `mac-metal/launchd/com.dunno-engine.metal.plist.template`.*
+*All profile variables use `${VAR:-default}` — override `MODEL_ROOT` (for example `MODEL_ROOT=/path/to/models`), `PROXY_MINIMAL_MODE=0`, `REASONING_EFFORT`, or ports cleanly via environment variables or `mac-metal/.env`. Optional macOS LaunchAgent template: `mac-metal/launchd/com.dunno-engine.metal.plist.template`.*
 
 ### Verified M5 Max Metal 3-Way Results (Serial Consensus `PROXY_MINIMAL_MODE=0`, `0 B` SSD Writes)
 - **`Inkling-2-Mini-Derisked`** (`--drafter` DFlash2 + `auto`, `PROXY_MINIMAL_MODE=0`): **`70/72 (97.22%)`** General-72 (`46/48` + **`24/24 = 100%`** unseen-24); Mia `CORE6` `4/6` (`31/38 = 81.6%` total; **`4/5 = 31/32 = 96.9%`** agentic-5).

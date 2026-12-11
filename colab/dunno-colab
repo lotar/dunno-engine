@@ -132,6 +132,12 @@ session_exists() {
 
 cmd_start() {
   ensure_secret
+  if [[ ! -s "$LOCAL_PREBUILT" ]]; then
+    die "Missing portable DUNNO tarball: $LOCAL_PREBUILT
+Build it once first with:
+  ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz
+(Or set LOCAL_PREBUILT=/path/to/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz to reuse an existing tarball.)"
+  fi
   if [[ -f "$TUNNEL_PID_FILE" ]] && kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; then
     log "Pausing existing SSH tunnel before reconfiguring G4..."
     stop_tunnel
@@ -142,13 +148,6 @@ cmd_start() {
     "$COLAB_BIN" new -s "$SESSION" --gpu G4
   else
     log "Reusing active Colab session: $SESSION"
-  fi
-
-  if [[ ! -s "$LOCAL_PREBUILT" ]]; then
-    die "Missing portable DUNNO tarball: $LOCAL_PREBUILT
-Build it once first with:
-  ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz
-(Or set LOCAL_PREBUILT=/path/to/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz to reuse an existing tarball.)"
   fi
 
   log "Uploading setup script, secret.env, and DUNNO ${RELEASE_VERSION} binary bundle ($(du -h "$LOCAL_PREBUILT" | awk '{print $1}')) to G4..."

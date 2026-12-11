@@ -4526,7 +4526,7 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             b2.close()
 
         # 3. Verify mac-metal/profiles/inkling2-mini-derisked.env keeps --prompt-cache-disk OFF (0 SSD writes!)
-        #    and leaves TF_INKLING2_ANSWER_TEMP unset (uniform T=1.0, matching 0069 OFF default).
+        #    and leaves BOTH DUNNO_INKLING2_ANSWER_TEMP and TF_INKLING2_ANSWER_TEMP unset (uniform T=1.0, 0069 OFF default).
         profile_env = os.path.join(os.path.dirname(_THIS_DIR), "mac-metal", "profiles", "inkling2-mini-derisked.env")
         if os.path.exists(profile_env):
             with open(profile_env, "r", encoding="utf-8") as fh:
@@ -4536,8 +4536,8 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             self.assertNotIn("prompt_cache_disk", env_txt)
             active_lines = [ln.strip() for ln in env_raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
             self.assertFalse(
-                any(ln.startswith("TF_INKLING2_ANSWER_TEMP=") for ln in active_lines),
-                "TF_INKLING2_ANSWER_TEMP must remain unset by default (uniform T=1.0)",
+                any(ln.startswith(("DUNNO_INKLING2_ANSWER_TEMP=", "TF_INKLING2_ANSWER_TEMP=")) for ln in active_lines),
+                "DUNNO_INKLING2_ANSWER_TEMP and TF_INKLING2_ANSWER_TEMP must remain unset by default (uniform T=1.0)",
             )
 
     def test_125_v641_p0_3_compaction_preserves_6k_first_user_task_prompt_fingerprint_and_kv_watermark(self):

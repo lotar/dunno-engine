@@ -302,7 +302,7 @@ RUN --mount=type=cache,id=dunno-zig-global,target=/root/.cache/zig \
     cd /src && \
     NFP_FLAG=""; if [ "${NATIVE_FP_DECODE}" = "1" ]; then NFP_FLAG="-Dnative-fp-decode=true"; fi && \
     TARGET_FLAG=""; if [ "${PORTABLE_BUILD}" = "1" ]; then TARGET_FLAG="-Dtarget=${ZIG_ARCH}-linux-gnu.2.34"; fi && \
-    /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm="${SM}" ${TARGET_FLAG} -Dcpu="${ZIG_CPU}" ${NFP_FLAG} -Doptimize=fast --prefix /opt/dunno \
+    /opt/zig/zig build -Dversion="${RELEASE_VERSION}" -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm="${SM}" ${TARGET_FLAG} -Dcpu="${ZIG_CPU}" ${NFP_FLAG} -Doptimize=fast --prefix /opt/dunno \
       -j"$(nproc)" fatbins native && \
     if [ -x /opt/dunno/native/bin/dunno ]; then \
       ln -sf /opt/dunno/native/bin/dunno /opt/dunno/native/bin/tensorfold-native; \
@@ -328,6 +328,11 @@ RUN --mount=type=cache,id=dunno-zig-global,target=/root/.cache/zig \
     cp /opt/xgrammar/3rdparty/dlpack/LICENSE /opt/dunno/share/doc/dunno/LICENSES-grammar/dlpack-Apache-2.0.txt && \
     if [ -f /opt/xgrammar/3rdparty/picojson/LICENSE ]; then \
       cp /opt/xgrammar/3rdparty/picojson/LICENSE /opt/dunno/share/doc/dunno/LICENSES-grammar/picojson-BSD-2-Clause.txt; \
+    else \
+      pjh="$(find /opt/xgrammar -name 'picojson.h' -print -quit || true)"; \
+      if [ -n "$pjh" ]; then \
+        sed -n '1,/\*\//p' "$pjh" > /opt/dunno/share/doc/dunno/LICENSES-grammar/picojson-BSD-2-Clause.txt; \
+      fi; \
     fi
 COPY --from=codecs /opt/codecs/lib/ /opt/dunno/native/lib/
 COPY --from=codecs /opt/codecs/doc/ /opt/dunno/share/doc/dunno/LICENSES-codecs/
@@ -397,7 +402,9 @@ elapsed=$(( $(date +%s) - t0 ))
 log "Built $TAG in ${elapsed}s; verifying 0081 + 0082 symbols inside image ..."
 docker run --rm --network none --entrypoint sh "$TAG" -c '
   set -e
-  dunno --version
+  ver_out="$(dunno --version)"
+  echo "  version: $ver_out"
+  printf "%s\n" "$ver_out" | grep -qF "dunno ${1} "
   for sym in \
     TF_INKLING2_SHARED_KV \
     TF_INKLING2_FULL_KV_BF16 \
@@ -415,7 +422,7 @@ docker run --rm --network none --entrypoint sh "$TAG" -c '
     test "$cnt" -gt 0
   done
   test -s /opt/dunno/native/lib/libtfgrammar.so
-'
+' _ "$RELEASE_VERSION"
 
 # --- 4. Optional portable tarball export (for bare-metal / Google Colab G4) ---
 if [[ "$EXPORT_TARBALL" == 1 ]]; then
