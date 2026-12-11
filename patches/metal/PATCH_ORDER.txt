@@ -1,5 +1,6 @@
-# DUNNO Engine v1.0.0 — Apple Silicon Metal 4 Patch Stack
+# DUNNO Engine v1.0.1 — Apple Silicon Metal 4 Patch Stack
 # Base upstream commit: ashhart/TensorFold @ ee3be612b94dc719e30a7c5faacfc18cd97d3955
 # Applied strictly in order by scripts/build_metal.sh (verified via SHA256SUMS.txt).
 01  0001-dunno-metal-unified-v6p1-qwen4.patch  Inkling-2-Mini clean engine hygiene + Qwen4-35B NVFP4/Block-FP8 Metal 4
 02  0002-dunno-metal-rebrand.patch             DUNNO Engine 1.0.0 rebrand, dunno CLI/telemetry, and DUNNO_* env bridge
+03  0003-dunno-v101-metal-speed-kv-safety.patch  DUNNO Engine v1.0.1 Metal 4 speed (MTP resume, GPU draw+Gumbel, c>=2 batch), Zero-RoPE KV splice & loop/PGMD/anchor safety

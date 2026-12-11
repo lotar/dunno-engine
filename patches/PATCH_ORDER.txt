@@ -22,3 +22,6 @@
 18  0080-v6p-fix-stream-test-slice.patch     Fixes Zig 0.14 typed slice coercion (&[_]u32{...}) in stream.zig adaptive effort unit tests (2,875/2,875 PASS)
 19  0081-v6p1-clean-auto-kv-and-nll.patch    v6p.1 clean 0055/0079 auto KV prefix preservation (first_forced_at/shouldKeepDecoded), general tool-call wrap, unconditional think_start, internal chosen-token NLL (BV in_cand guard)
 20  0082-dunno-rebrand.patch                 DUNNO Engine 1.0.0 rebrand, dunno CLI/telemetry, and DUNNO_* env bridge (with TF_*/TENSORFOLD_* fallback)
+21  0083-exact-ring-bf16-and-fouroversix.patch  Decoupled BF16 sliding rings (+86 MB/slot) & checkpoint fouroversix_mae scaling
+22  0084-pgmd-and-answer-loop-guard.patch       Answer-phase loop guard, think_arm panic fix, min_p BV warning & opt-in DUNNO_PGMD=1
+23  0085-v101-eviction-anchor-and-env-hygiene.patch  Dual-fit same-turn KV anchor pinning (keepDecoded) & dunno_env.zig prefix cleanup
