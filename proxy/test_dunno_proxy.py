@@ -5069,6 +5069,72 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
         self.assertTrue(nout3["messages"][3]["content"].startswith(nmsgs[3]["content"][:200]))
         self.assertNotIn("_END", nout3["messages"][3]["content"])
 
+    def test_bv_guardrail_for_min_p_and_top_p(self):
+        """Fact 5 guardrail: min_p > 0 or 0 < top_p < 1 without top_k in 1..64 enforces top_k=64 + warns."""
+        dp._BV_GUARD_WARNED_KEYS.clear()
+        b1 = MockBackend(handler=lambda body, i: make_completion(content="ok"))
+        cfg_on = dp.DunnoProxyConfig(
+            profile="5090",
+            backend=b1.url,
+            engine_has_0079="1",
+            thinking_min_p=0.04,
+            min_p_bv_guard=True,
+            bv_safe_top_k=64,
+        )
+        cfg_off = dp.DunnoProxyConfig(
+            profile="5090",
+            backend=b1.url,
+            engine_has_0079="1",
+            thinking_min_p=0.0,
+            min_p_bv_guard=True,
+            bv_safe_top_k=64,
+            proxy_minimal_mode=True,
+        )
+        p_on = RunningProxy(cfg_on)
+        p_min = RunningProxy(cfg_off)
+        try:
+            # 1) THINKING_MIN_P=0.04 with no top_k -> enforces top_k=64 to keep BV active
+            st1, _ = p_on.post_json("/v1/chat/completions", {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}]})
+            self.assertEqual(st1, 200)
+            self.assertAlmostEqual(b1.requests[0]["body"]["min_p"], 0.04)
+            self.assertEqual(b1.requests[0]["body"]["top_k"], 64)
+
+            # 2) Explicit valid top_k=32 is preserved
+            st2, _ = p_on.post_json("/v1/chat/completions", {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}], "top_k": 32})
+            self.assertEqual(st2, 200)
+            self.assertEqual(b1.requests[1]["body"]["top_k"], 32)
+
+            # 3) Explicit out-of-range top_k=128 with min_p>0 is clamped to 64
+            st3, _ = p_on.post_json("/v1/chat/completions", {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}], "top_k": 128})
+            self.assertEqual(st3, 200)
+            self.assertEqual(b1.requests[2]["body"]["top_k"], 64)
+
+            # 4) Default minimal mode (min_p=0, top_p=1) does NOT inject top_k or min_p
+            st4, _ = p_min.post_json("/v1/chat/completions", {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}], "temperature": 1.0, "top_p": 1.0})
+            self.assertEqual(st4, 200)
+            self.assertNotIn("top_k", b1.requests[3]["body"])
+            self.assertNotIn("min_p", b1.requests[3]["body"])
+
+            # 5) Minimal mode with caller top_p=0.95 and no top_k -> enforces top_k=64
+            st5, _ = p_min.post_json("/v1/chat/completions", {"model": "Inkling", "messages": [{"role": "user", "content": "hi"}], "temperature": 1.0, "top_p": 0.95})
+            self.assertEqual(st5, 200)
+            self.assertEqual(b1.requests[4]["body"]["top_k"], 64)
+
+            # 6) Greedy (temperature=0.0) is untouched
+            req_g = {"temperature": 0.0, "min_p": 0.05}
+            dp._apply_thinking_min_p(req_g, cfg_on)
+            self.assertNotIn("top_k", req_g)
+
+            # 7) Health endpoint reports min_p_bv_guard and bv_safe_top_k
+            st_h, h = p_on.get_json("/health")
+            self.assertEqual(st_h, 200)
+            self.assertTrue(h["min_p_bv_guard"])
+            self.assertEqual(h["bv_safe_top_k"], 64)
+        finally:
+            p_on.close()
+            p_min.close()
+            b1.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

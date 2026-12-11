@@ -850,6 +850,8 @@ class DunnoProxyConfig:
     deep_turn_max_effort: bool = True
     deep_effort_tiers: Tuple[str, ...] = _DEFAULT_DEEP_EFFORT_TIERS
     thinking_min_p: float = 0.0  # 0.0 = disabled / passthrough caller min_p
+    min_p_bv_guard: bool = True  # enforce top_k in 1..64 + warn when min_p>0 or top_p<1 so Block Verification is never silently disabled
+    bv_safe_top_k: int = 64  # max mini_bv.law_k (1..64) applied by min_p_bv_guard
 
     # Consensus & Scoring knobs
     consensus_n_5090: Optional[int] = None
@@ -1109,6 +1111,8 @@ class DunnoProxyConfig:
             deep_turn_max_effort=_env_bool("DEEP_TURN_MAX_EFFORT", True),
             deep_effort_tiers=_parse_str_list(e("DEEP_EFFORT_TIERS"), _DEFAULT_DEEP_EFFORT_TIERS),
             thinking_min_p=max(0.0, min(1.0, float(e("THINKING_MIN_P", "0.0")))),
+            min_p_bv_guard=_env_bool("MIN_P_BV_GUARD", True),
+            bv_safe_top_k=max(1, min(64, int(e("BV_SAFE_TOP_K", "64")))),
             consensus_n_5090=cons_n,
             consensus_max_parallel=cons_par,
             consensus_temps=_parse_float_list(e("CONSENSUS_TEMPS", "0.6,0.7,0.8"), (0.6, 0.7, 0.8)),
@@ -5033,14 +5037,90 @@ def _is_deep_effort_turn(floor_reason: str, cfg: DunnoProxyConfig) -> bool:
     return (floor_reason or "").strip().lower() in cfg.deep_effort_tiers
 
 
+_BV_GUARD_WARNED_KEYS: set = set()
+
+
+def _guard_bv_sampling(req: Dict[str, Any], cfg: DunnoProxyConfig) -> None:
+    """Block-Verification Guardrail (Fact 5): prevent silent BV fallback on min_p > 0 or top_p < 1.
+
+    `mini_bv.zig` requires either full-vocabulary sampling (`top_k == 0`, `top_p == 1`, `min_p == 0`)
+    OR `top_k in 1..64` (`mini_bv.law_k = 64`). Setting `min_p > 0` or `0 < top_p < 1` without
+    `top_k in 1..64` silently disables Block Verification and falls back to the slower keyed race.
+    When `cfg.min_p_bv_guard` is enabled (default True), emit a loud warning and enforce
+    `top_k = cfg.bv_safe_top_k` (default 64) so Block Verification is NEVER silently disabled.
+    """
+    temp = req.get("temperature")
+    if temp is not None:
+        try:
+            if float(temp) <= 0.0:
+                return
+        except (TypeError, ValueError):
+            pass
+
+    eff_min_p = 0.0
+    if req.get("min_p") is not None:
+        try:
+            eff_min_p = float(req["min_p"])
+        except (TypeError, ValueError):
+            eff_min_p = 0.0
+
+    eff_top_p = 1.0
+    if req.get("top_p") is not None:
+        try:
+            eff_top_p = float(req["top_p"])
+        except (TypeError, ValueError):
+            eff_top_p = 1.0
+
+    needs_bv_topk = (eff_min_p > 0.0) or (0.0 < eff_top_p < 1.0)
+    if not needs_bv_topk:
+        return
+
+    raw_top_k = req.get("top_k")
+    eff_top_k = 0
+    if raw_top_k is not None:
+        try:
+            eff_top_k = int(raw_top_k)
+        except (TypeError, ValueError):
+            eff_top_k = 0
+
+    if 1 <= eff_top_k <= 64:
+        return
+
+    safe_k = max(1, min(64, int(getattr(cfg, "bv_safe_top_k", 64))))
+    guard_on = bool(getattr(cfg, "min_p_bv_guard", True))
+    warn_key = (round(eff_min_p, 4), round(eff_top_p, 4), eff_top_k, guard_on, safe_k)
+    if guard_on:
+        req["top_k"] = safe_k
+        if warn_key not in _BV_GUARD_WARNED_KEYS:
+            _BV_GUARD_WARNED_KEYS.add(warn_key)
+            print(
+                f"[dunno-proxy] WARNING: min_p={eff_min_p} / top_p={eff_top_p} with top_k={eff_top_k} "
+                f"would silently disable Inkling-2 DFlash2 Block Verification (mini_bv requires top_k in 1..64); "
+                f"enforcing top_k={safe_k} to keep Block Verification active (set MIN_P_BV_GUARD=0 to disable).",
+                file=sys.stderr,
+                flush=True,
+            )
+    else:
+        if warn_key not in _BV_GUARD_WARNED_KEYS:
+            _BV_GUARD_WARNED_KEYS.add(warn_key)
+            print(
+                f"[dunno-proxy] WARNING: min_p={eff_min_p} / top_p={eff_top_p} with top_k={eff_top_k} "
+                f"DISABLES Inkling-2 DFlash2 Block Verification (falling back to slower keyed race) because "
+                f"MIN_P_BV_GUARD=0! Set top_k in 1..64 or MIN_P_BV_GUARD=1 to keep Block Verification active.",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
 def _apply_thinking_min_p(req: Dict[str, Any], cfg: DunnoProxyConfig) -> None:
-    """Forward caller's `min_p` cleanly, or inject `THINKING_MIN_P` when configured (> 0.0)."""
+    """Forward caller's `min_p` cleanly, or inject `THINKING_MIN_P` when configured (> 0.0), then guard BV."""
     if cfg.thinking_min_p > 0.0:
         if req.get("min_p") is None:
             req["min_p"] = cfg.thinking_min_p
     else:
         if "min_p" in req and req["min_p"] is None:
             req.pop("min_p", None)
+    _guard_bv_sampling(req, cfg)
 
 
 def apply_kv_safe_effort(
@@ -8238,6 +8318,9 @@ def handle_minimal_request(
         else:
             req.pop("reasoning_effort", None)
 
+    # Guard against silent Block Verification disablement when caller explicitly passes min_p>0 or top_p<1
+    _guard_bv_sampling(req, cfg)
+
     winner_src = cfg.backend_name
     code, j = upstream_stream_collect(
         cfg.backend,
@@ -8484,6 +8567,8 @@ def make_handler_class(state: RuntimeState):
                         "context_compact_token_limit": state.cfg.effective_compact_token_limit,
                         "context_compact_min_yield_chars": state.cfg.context_compact_min_yield_chars,
                         "thinking_min_p": state.cfg.thinking_min_p,
+                        "min_p_bv_guard": state.cfg.min_p_bv_guard,
+                        "bv_safe_top_k": state.cfg.bv_safe_top_k,
                         "adaptive_floors": {
                             "explore": state.cfg.adaptive_floor_explore,
                             "edit": state.cfg.adaptive_floor_edit,
@@ -8706,11 +8791,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         f"bg_detach_pen={cfg.bg_detach_penalty} | "
         f"nontool={cfg.nontool_consensus_n}x(par={int(cfg.nontool_parallel_escalate)}) | "
         f"floors={cfg.adaptive_floor_explore}/{cfg.adaptive_floor_edit}/{cfg.adaptive_floor_error}/{cfg.adaptive_floor_consec_error}/{cfg.adaptive_floor_presubmit} | "
-        f"deep_effort={int(cfg.deep_turn_max_effort)} | min_p={cfg.thinking_min_p} | "
+        f"deep_effort={int(cfg.deep_turn_max_effort)} | min_p={cfg.thinking_min_p}(bv_guard={int(cfg.min_p_bv_guard)},k={cfg.bv_safe_top_k}) | "
         f"presubmit={int(cfg.presubmit_audit_enable)}/spec_critique={int(cfg.presubmit_spec_critique)} | "
         f"presubmit_cap={cfg.presubmit_max_intercepts}(hard={cfg.presubmit_hard_max_intercepts}) | critique_max_tok={min(max(2048, cfg.presubmit_critique_max_tokens), 16384)} | "
         f"loop_guard={int(cfg.loop_guard)} | compact={int(cfg.context_compact)}@{cfg.effective_compact_token_limit}/{cfg.context_window}"
     )
+    if cfg.thinking_min_p > 0.0:
+        state.log(
+            f"WARNING: THINKING_MIN_P={cfg.thinking_min_p} is active — mini_bv full-vocab Block Verification "
+            f"requires min_p=0 & top_p=1 (or top_k in 1..64); min_p_bv_guard={int(cfg.min_p_bv_guard)} "
+            f"(enforcing top_k={cfg.bv_safe_top_k} when top_k is outside 1..64)."
+        )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
