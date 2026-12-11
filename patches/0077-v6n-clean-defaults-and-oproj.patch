@@ -1,5 +1,5 @@
 From da79a6f8b72d133f6060b44684422c14b26b90a7 Mon Sep 17 00:00:00 2001
-From: Antigravity W3-B <w3b@local>
+From: DUNNO Engine Builder <dunno@local>
 Date: Mon, 7 Dec 2026 06:06:36 +0000
 Subject: [PATCH] v6n: default MOE_GLUE_V2 OFF, isolate COMBINE_V2, and add
  RT=16 single-weight-load LOOP_LIN_V2/LOOP_DOWN_V2 (0077)

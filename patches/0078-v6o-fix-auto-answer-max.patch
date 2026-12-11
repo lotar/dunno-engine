@@ -1,5 +1,5 @@
 From d73ed30c95c0bf5c41c589a3d9cc25d65f0b5b7b Mon Sep 17 00:00:00 2001
-From: Antigravity W3-B <w3b@local>
+From: DUNNO Engine Builder <dunno@local>
 Date: Mon, 7 Dec 2026 09:04:08 +0000
 Subject: [PATCH] v6o: fix AUTO_THINK_LANDING artificial answer_max clamp so
  early-ending thoughts keep full max_tokens headroom (0078)

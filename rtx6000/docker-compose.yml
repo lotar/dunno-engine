@@ -1,20 +1,20 @@
 # Self-contained 1-command Docker recipe for 1x NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)
-# Production default: 4-fixed Minimal max (TensorFold v6p.1 + Unified Proxy v6.4.1 Minimal 210K + 0069 OFF + max effort)
+# Production default: DUNNO Minimal (max, 210K) — DUNNO 1.0.0 CUDA engine + DUNNO Proxy Minimal 210K (uniform T=1.0, max effort)
 # Single-weight default: Inkling-2-Mini-Derisked (0 B inference SSD writes; --prompt-cache-disk OFF by default)
 #
 # Quick start (Proxy Mode — default):
-#   cp .env.example .env            # edit MODEL_DIR, DRAFTER_DIR, TENSORFOLD_API_KEY
+#   cp .env.example .env            # edit MODEL_DIR, DRAFTER_DIR, DUNNO_API_KEY
 #   docker compose up -d
 #   # Endpoint (localhost only): http://127.0.0.1:8888/v1 (model: Inkling-2-Mini-Derisked)
 #
 # Optional Direct Mode (engine only, no proxy container):
-#   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d tensorfold
+#   docker compose -f docker-compose.yml -f docker-compose.direct.yml up -d dunno-engine
 #   # Endpoint (localhost only): http://127.0.0.1:8889/v1
 
 services:
-  tensorfold:
-    image: ${IMAGE:-tensorfold-inkling2:1.0.0}
-    container_name: inkling2-6000-engine
+  dunno-engine:
+    image: ${IMAGE:-dunno-engine:1.0.0}
+    container_name: dunno-6000-engine
     restart: unless-stopped
     ipc: host
     expose:
@@ -24,52 +24,52 @@ services:
       - "${DRAFTER_DIR:?Set DRAFTER_DIR in .env}:/models/draft:ro"
       - nv-cache:/cache/nv
       # Optional: uncomment to enable persistent NVMe KV cache across container restarts (0063 + 0072b)
-      # - kv-disk:/var/cache/inkling2-kv
+      # - kv-disk:/var/cache/dunno-kv
     environment:
-      TENSORFOLD_API_KEY: "${TENSORFOLD_API_KEY:?Set TENSORFOLD_API_KEY in .env}"
-      TENSORFOLD_MEMORY_RESERVE_GIB: "${TENSORFOLD_MEMORY_RESERVE_GIB:-4}"
+      DUNNO_API_KEY: "${DUNNO_API_KEY:?Set DUNNO_API_KEY in .env}"
+      DUNNO_MEMORY_RESERVE_GIB: "${DUNNO_MEMORY_RESERVE_GIB:-4}"
       CUDA_CACHE_PATH: "/cache/nv"
       # --- Memory & All-VRAM Shared Paged KV (96 GB VRAM) ---
-      TF_INKLING2_SHARED_KV: "1"
-      TF_INKLING2_KV_HOST_GIB: "${KV_HOST_GIB:-0}"
-      TF_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-1}"
-      TF_REASONING_FIELD: "${TF_REASONING_FIELD:-both}"
-      TF_INKLING2_THINK_WARN_MAX: "${THINK_WARN_MAX:-32768}"
+      DUNNO_INKLING2_SHARED_KV: "1"
+      DUNNO_INKLING2_KV_HOST_GIB: "${KV_HOST_GIB:-0}"
+      DUNNO_INKLING2_FULL_KV_BF16: "${FULL_KV_BF16:-1}"
+      DUNNO_REASONING_FIELD: "${DUNNO_REASONING_FIELD:-both}"
+      DUNNO_INKLING2_THINK_WARN_MAX: "${THINK_WARN_MAX:-32768}"
       # --- SM120 Calibrated Speculative Cost Curve (RTX PRO 6000 Measured Exact) ---
-      # Leave TF_INKLING2_DRAFT_CONFIDENCE UNSET (setting it disables vcap).
-      TF_INKLING2_COST_PROFILE: "sm120"
-      TF_INKLING2_SHARED_COSTS_SPEC: "${SHARED_COSTS_SPEC:-1:10.2,2:10.98,3:11.94,4:12.40,5:13.04,6:13.68,7:14.10,8:14.68,10:15.73,12:16.75,14:17.31,16:20.21,20:21.74,24:23.03,28:24.49,32:25.72,36:27.93,40:29.45,48:33.0,64:40.0}"
-      TF_INKLING2_HOLD_COSTS_SPEC: "${HOLD_COSTS_SPEC:-1:0.83,2:0.85,3:0.94,4:0.96,5:1.22,8:1.23}"
-      # --- Verified v6p SM120 Kernel & Occupancy Flags (RTX PRO 6000 Winners) ---
-      TF_INKLING2_SLIDING_V2: "1"
-      TF_INKLING2_CONV_V2: "1"
-      TF_INKLING2_QKV_V2: "1"
-      TF_INKLING2_COMBINE_V2: "1"
-      TF_INKLING2_PDL: "${TF_INKLING2_PDL:-1}"
-      TF_INKLING2_DFLASH_CHUNKS: "${DFLASH_CHUNKS:-32}"
-      TF_QMMF_HALF_BELOW: "${QMMF_HALF_BELOW:-600}"
-      TF_INKLING2_PROMPT_ROWS: "${PROMPT_ROWS:-8192}"
-      TF_INKLING2_WIDE_GRAPH_CAP: "${WIDE_GRAPH_CAP:-48}"
+      # Leave DUNNO_INKLING2_DRAFT_CONFIDENCE UNSET (setting it disables vcap).
+      DUNNO_INKLING2_COST_PROFILE: "sm120"
+      DUNNO_INKLING2_SHARED_COSTS_SPEC: "${SHARED_COSTS_SPEC:-1:10.2,2:10.98,3:11.94,4:12.40,5:13.04,6:13.68,7:14.10,8:14.68,10:15.73,12:16.75,14:17.31,16:20.21,20:21.74,24:23.03,28:24.49,32:25.72,36:27.93,40:29.45,48:33.0,64:40.0}"
+      DUNNO_INKLING2_HOLD_COSTS_SPEC: "${HOLD_COSTS_SPEC:-1:0.83,2:0.85,3:0.94,4:0.96,5:1.22,8:1.23}"
+      # --- Verified SM120 Kernel & Occupancy Flags (RTX PRO 6000 Winners) ---
+      DUNNO_INKLING2_SLIDING_V2: "1"
+      DUNNO_INKLING2_CONV_V2: "1"
+      DUNNO_INKLING2_QKV_V2: "1"
+      DUNNO_INKLING2_COMBINE_V2: "1"
+      DUNNO_INKLING2_PDL: "${DUNNO_INKLING2_PDL:-1}"
+      DUNNO_INKLING2_DFLASH_CHUNKS: "${DFLASH_CHUNKS:-32}"
+      DUNNO_QMMF_HALF_BELOW: "${QMMF_HALF_BELOW:-600}"
+      DUNNO_INKLING2_PROMPT_ROWS: "${PROMPT_ROWS:-8192}"
+      DUNNO_INKLING2_WIDE_GRAPH_CAP: "${WIDE_GRAPH_CAP:-48}"
       # --- Explicitly Disabled / Rejected Kernels ---
-      TF_INKLING2_LOOP_V2: "0"
-      TF_INKLING2_MOE_V2: "0"
-      TF_INKLING2_MOE_GLUE_V2: "0"
-      TF_INKLING2_EXPERTS_SM120: "0"
-      TF_INKLING2_LOOP_LIN_V2: "0"
-      TF_INKLING2_LOOP_DOWN_V2: "0"
+      DUNNO_INKLING2_LOOP_V2: "0"
+      DUNNO_INKLING2_MOE_V2: "0"
+      DUNNO_INKLING2_MOE_GLUE_V2: "0"
+      DUNNO_INKLING2_EXPERTS_SM120: "0"
+      DUNNO_INKLING2_LOOP_LIN_V2: "0"
+      DUNNO_INKLING2_LOOP_DOWN_V2: "0"
       # --- Hybrid Suffix-Lookup Speculation (0062 + 0072) ---
-      TF_INKLING2_SUFFIX_SPEC: "${SUFFIX_SPEC:-1}"
-      TF_INKLING2_SUFFIX_MAX_DRAFT: "${SUFFIX_MAX_DRAFT:-15}"
+      DUNNO_INKLING2_SUFFIX_SPEC: "${SUFFIX_SPEC:-1}"
+      DUNNO_INKLING2_SUFFIX_MAX_DRAFT: "${SUFFIX_MAX_DRAFT:-15}"
       # --- Native Adaptive Effort + Soft Think Landing (0079 + 0081 + 0070 + 0078; 0069 ANSWER_TEMP intentionally OFF / uniform T=1.0) ---
-      TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT: "${ADAPTIVE_TEMPLATE_EFFORT:-max}"
-      TF_INKLING2_ADAPTIVE_CONF_THR: "${ADAPTIVE_CONF_THR:-0.75}"
-      TF_INKLING2_ADAPTIVE_CUE_THR: "${ADAPTIVE_CUE_THR:-1}"
-      TF_INKLING2_AUTO_THINK_LANDING: "${AUTO_THINK_LANDING:-1}"
-      TF_INKLING2_AUTO_ANSWER_RESERVE: "${AUTO_ANSWER_RESERVE:-4096}"
+      DUNNO_INKLING2_ADAPTIVE_TEMPLATE_EFFORT: "${ADAPTIVE_TEMPLATE_EFFORT:-max}"
+      DUNNO_INKLING2_ADAPTIVE_CONF_THR: "${ADAPTIVE_CONF_THR:-0.75}"
+      DUNNO_INKLING2_ADAPTIVE_CUE_THR: "${ADAPTIVE_CUE_THR:-1}"
+      DUNNO_INKLING2_AUTO_THINK_LANDING: "${AUTO_THINK_LANDING:-1}"
+      DUNNO_INKLING2_AUTO_ANSWER_RESERVE: "${AUTO_ANSWER_RESERVE:-4096}"
       # --- NVMe KV Cache Threads (0063 + 0072b; disk cache OFF by default for 0 B inference SSD writes) ---
-      TF_INKLING2_NVME_IO_THREADS: "${NVME_IO_THREADS:-8}"
+      DUNNO_INKLING2_NVME_IO_THREADS: "${NVME_IO_THREADS:-8}"
     command:
-      - tensorfold-native
+      - dunno
       - serve
       - /models/ink
       - --name
@@ -120,25 +120,26 @@ services:
       retries: 30
       start_period: 60s
 
-  unified_proxy:
+  dunno-proxy:
     image: python:3.12-slim
-    container_name: inkling2-6000-proxy
+    container_name: dunno-6000-proxy
     restart: unless-stopped
     depends_on:
-      tensorfold:
+      dunno-engine:
         condition: service_healthy
     ports:
       - "127.0.0.1:${PROXY_PORT:-8888}:8888"
     volumes:
-      - ../proxy/unified_proxy_v6.py:/app/unified_proxy_v6.py:ro
+      - ../proxy/dunno_proxy.py:/app/dunno_proxy.py:ro
+      - ../VERSION:/VERSION:ro
     environment:
       PYTHONUNBUFFERED: "1"
       BIND: "0.0.0.0"
       PORT: "8888"
       PROXY_PROFILE: "6000"
-      BACKEND: "http://tensorfold:8889"
+      BACKEND: "http://dunno-engine:8889"
       ENGINE_HAS_0079: "${ENGINE_HAS_0079:-1}"
-      TENSORFOLD_API_KEY: "${TENSORFOLD_API_KEY:?Set TENSORFOLD_API_KEY in .env}"
+      DUNNO_API_KEY: "${DUNNO_API_KEY:?Set DUNNO_API_KEY in .env}"
       PROXY_MINIMAL_MODE: "${PROXY_MINIMAL_MODE:-1}"
       CONTEXT_COMPACT: "${CONTEXT_COMPACT:-1}"
       CONTEXT_COMPACT_TOKEN_LIMIT: "${CONTEXT_COMPACT_TOKEN_LIMIT:-210000}"
@@ -153,7 +154,7 @@ services:
     command:
       - python3
       - -u
-      - /app/unified_proxy_v6.py
+      - /app/dunno_proxy.py
       - --profile
       - "6000"
       - --bind
@@ -161,7 +162,7 @@ services:
       - --port
       - "8888"
       - --backend
-      - "http://tensorfold:8889"
+      - "http://dunno-engine:8889"
       - --engine-has-0079
       - "${ENGINE_HAS_0079:-1}"
     healthcheck:

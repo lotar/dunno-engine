@@ -1,5 +1,5 @@
 From ae5ff2576daf75dbd27c0b9e5dced0991f1f0661 Mon Sep 17 00:00:00 2001
-From: TensorFold SM120 Builder <sm120@tensorfold.local>
+From: DUNNO Engine Builder <dunno@local>
 Date: Thu, 10 Dec 2026 13:51:32 +0100
 Subject: [PATCH] 0081-v6p1: clean 0055/0079 auto KV prefix preservation,
  general tool-call wrap, internal chosen-token NLL (with BV in_cand guard)

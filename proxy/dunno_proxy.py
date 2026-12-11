@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Unified Proxy v6.4.1 (unified_proxy_v6.py) — Multi-Model & Mac/Metal-Aware Adaptive Effort & Anti-Loop Proxy.
+"""DUNNO Proxy (dunno_proxy.py) — Deep Unified Neural Network Optimizer Multi-Model Adaptive Effort & Anti-Loop Proxy.
 
 Unifies the battle-tested transport, resilience, adaptive reasoning effort, and consensus layers
 across 1x RTX 5090 (32 GB), 1x RTX PRO 6000 (96 GB), and Apple Silicon Metal (`--profile mac-metal`)
 for Inkling-2-Mini, Qwen 4 MoE (e.g. Cyber-Frost-35B / Qwen4-35B-A3B), and generic OpenAI backends
 with ZERO external dependencies (100% Python 3 standard library) and ZERO benchmark/repo/task-specific heuristics.
 
-Key Capabilities (v6.4.1):
+Key Capabilities:
   1. CLI, Hardware & Model-Profile Support (`--profile 5090|6000|mac-metal`,
      `--model-profile auto|inkling2|qwen4_moe|generic`, `--backend`, `--secondary-backend`, `--engine-has-0079`,
      `--minimal-mode`, plus environment variable overrides for every tunable knob):
@@ -26,7 +26,7 @@ Key Capabilities (v6.4.1):
          - Hard/critical turns (`DEEP_TURN_MAX_EFFORT=1`, `DEEP_EFFORT_TIERS=initial_plan,edit,post_error,consec_error,tier2_critical,presubmit`):
            actuates deep effort (`caps.resolve_effort("agent_deep")` / `"critique_deep"`) bypassing `"auto"` early-exit gates;
            when `DEEP_TURN_MAX_EFFORT=0`, uses `reasoning_effort="auto"` with dynamic `adaptive_min_budget` floors.
-       * When `engine_has_0079=0` (stock TensorFold / Qwen4 MoE / generic): sends constant model-appropriate
+       * When `engine_has_0079=0` (backends without native 0079 / Qwen4 MoE / generic): sends constant model-appropriate
          `reasoning_effort` (`max` on Inkling2, `xhigh` on Qwen4 MoE) on ALL agent turns and varies
          `thinking_budget` when supported (Tier 0: 1024, Tier 1: 4096, Tier 2-3: TOOL_THINK_BUDGET).
      - Anti-Loop Escape (`DISABLE_STUCK_QUORUM=1`, `ANTI_REPEAT_ON_STUCK=1` default): NEVER runs majority-vote
@@ -46,7 +46,7 @@ Key Capabilities (v6.4.1):
   5. Non-Tool / General Chat & Reasoning Mode:
      - Native `0079` `reasoning_effort="auto"` (or model-profile `nontool_fast -> nontool_esc`) + isolated `run_python`,
        with capability-gated `NONTOOL_LONGCTX_MIN_BUDGET=4096` floor on >=40K-char prompts.
-  6. Battle-Tested Resilience & Telemetry Integrity (v6.4.1):
+  6. Battle-Tested Resilience & Telemetry Integrity:
      - Exact `reasoning_tokens` accounting (preserves genuine `0` reasoning-token turns without clobbering to `ctok`).
      - Deterministic `tools` & historical `tool_calls` canonicalization + JSON repair (including double-encoded args).
      - Inline `<think>...</think>` streaming fallback splitter when upstream omits `reasoning_content`.
@@ -89,19 +89,16 @@ import zlib
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
-PROXY_VERSION = "unified_proxy_v6.4.1"
-PROXY_SHORT_VERSION = "v6.4.1"
-
-
 def _read_release_version() -> str:
-    try:
-        vpath = Path(__file__).resolve().parent.parent / "VERSION"
-        if vpath.is_file():
-            val = vpath.read_text(encoding="utf-8").strip()
-            if val:
-                return val
-    except Exception:
-        pass
+    here = Path(__file__).resolve()
+    for vpath in (here.parent / "VERSION", here.parent.parent / "VERSION"):
+        try:
+            if vpath.is_file():
+                val = vpath.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
     return "1.0.0"
 
 
@@ -125,6 +122,8 @@ def _read_git_sha() -> Optional[str]:
 
 RELEASE_VERSION = _read_release_version()
 GIT_SHA = _read_git_sha()
+PROXY_VERSION = f"dunno-proxy/{RELEASE_VERSION}"
+PROXY_SHORT_VERSION = RELEASE_VERSION
 
 _NO_QUORUM_TIER2_REASONS = frozenset({
     "stuck_repeated_cmd_or_error",
@@ -588,7 +587,7 @@ def parse_allowed_efforts_from_400(raw_txt: str) -> Optional[Tuple[str, ...]]:
 
 
 # ---------------------------------------------------------------------------
-# Backend Capabilities & Model Profiles (v6.4)
+# Backend Capabilities & Model Profiles
 # ---------------------------------------------------------------------------
 
 @dataclasses.dataclass
@@ -812,7 +811,7 @@ def build_backend_capabilities(
 # ---------------------------------------------------------------------------
 
 @dataclasses.dataclass
-class UnifiedProxyConfig:
+class DunnoProxyConfig:
     bind: str = "127.0.0.1"
     port: Optional[int] = None
     profile: str = "5090"  # "5090", "6000", or "mac-metal"
@@ -951,8 +950,6 @@ class UnifiedProxyConfig:
         if not self.backend_name:
             if self.model_profile == "qwen4_moe":
                 self.backend_name = "Qwen4-35B-A3B"
-            elif self.profile == "6000" and self.secondary_backend:
-                self.backend_name = "Zero-Cool-Mini"
             else:
                 self.backend_name = "Inkling-2-Mini-Derisked"
         if not self.secondary_backend_name:
@@ -1028,9 +1025,9 @@ class UnifiedProxyConfig:
         return self.nontool_fast_rtok_6000 if self.profile == "6000" else self.nontool_fast_rtok_5090
 
     @classmethod
-    def from_env(cls, overrides: Optional[Dict[str, Any]] = None) -> "UnifiedProxyConfig":
+    def from_env(cls, overrides: Optional[Dict[str, Any]] = None) -> "DunnoProxyConfig":
         e = os.environ.get
-        profile_raw = str((overrides or {}).get("profile") or e("PROXY_PROFILE", "5090")).strip().lower()
+        profile_raw = str((overrides or {}).get("profile") or e("DUNNO_PROXY_PROFILE") or e("PROXY_PROFILE", "5090")).strip().lower()
         if profile_raw in ("metal", "mac_metal", "mac-metal"):
             profile_raw = "mac-metal"
         is_metal = profile_raw == "mac-metal"
@@ -1080,7 +1077,7 @@ class UnifiedProxyConfig:
             supports_answer_max=_env_opt_bool("SUPPORTS_ANSWER_MAX"),
             chars_per_token=_env_opt_float("CHARS_PER_TOKEN"),
             default_effort_override=(e("DEFAULT_EFFORT_OVERRIDE") or "").strip(),
-            api_key=(e("TENSORFOLD_API_KEY") or e("UNIFIED_PROXY_API_KEY") or "").strip(),
+            api_key=(e("DUNNO_API_KEY") or e("DUNNO_PROXY_API_KEY") or e("TENSORFOLD_API_KEY") or e("UNIFIED_PROXY_API_KEY") or "").strip(),
             upstream_api_key=(e("UPSTREAM_API_KEY") or "").strip(),
             default_auto_effort=_env_bool("DEFAULT_AUTO_EFFORT", True),
             tier0_budget=int(e("TIER0_BUDGET", "1024")),
@@ -1149,7 +1146,11 @@ class UnifiedProxyConfig:
             nontool_low_conf_thr=float(e("NONTOOL_LOW_CONF_THR", "-0.55")),
             nontool_consensus_n=nontool_n,
             nontool_parallel_escalate=nontool_par,
-            proxy_minimal_mode=_env_bool("PROXY_MINIMAL_MODE", True),
+            proxy_minimal_mode=(
+                _env_bool("DUNNO_PROXY_MINIMAL_MODE", True)
+                if e("DUNNO_PROXY_MINIMAL_MODE") is not None
+                else _env_bool("PROXY_MINIMAL_MODE", True)
+            ),
             loop_guard=_env_bool("LOOP_GUARD", True),
             context_compact=_env_bool("CONTEXT_COMPACT", True),
             context_compact_ratio=float(e("CONTEXT_COMPACT_RATIO", "0.92")),
@@ -1159,7 +1160,11 @@ class UnifiedProxyConfig:
             upstream_retry_once=_env_bool("UPSTREAM_RETRY_ONCE", True),
             sse_early_headers_sec=sse_early,
             upstream_timeout_s=up_timeout,
-            verbose=_env_bool("UNIFIED_PROXY_VERBOSE", True),
+            verbose=(
+                _env_bool("DUNNO_PROXY_VERBOSE", True)
+                if e("DUNNO_PROXY_VERBOSE") is not None
+                else _env_bool("UNIFIED_PROXY_VERBOSE", True)
+            ),
         )
         if overrides:
             for k, v in overrides.items():
@@ -1168,7 +1173,7 @@ class UnifiedProxyConfig:
         return cls(**kwargs)
 
 
-class UnifiedMetrics:
+class DunnoMetrics:
     """Thread-safe JSON metrics exposed on GET /metrics."""
 
     def __init__(self) -> None:
@@ -1416,9 +1421,9 @@ class BoundedTokenCalibrationTracker:
 class RuntimeState:
     """Holds config, backend capabilities, metrics, intercept tracker, compaction watermarks, and token calibration."""
 
-    def __init__(self, cfg: UnifiedProxyConfig) -> None:
+    def __init__(self, cfg: DunnoProxyConfig) -> None:
         self.cfg = cfg
-        self.metrics = UnifiedMetrics()
+        self.metrics = DunnoMetrics()
         self.intercepts = BoundedInterceptTracker(maxsize=cfg.presubmit_cache_max)
         self.spec_intercepts = BoundedInterceptTracker(maxsize=cfg.presubmit_cache_max)
         self.compaction_watermarks = BoundedWatermarkTracker(maxsize=cfg.presubmit_cache_max)
@@ -1462,7 +1467,7 @@ class RuntimeState:
 
     def log(self, *args: Any) -> None:
         if self.cfg.verbose:
-            print(time.strftime("%H:%M:%S"), f"[unified-{PROXY_SHORT_VERSION}:{self.cfg.profile}]", *args, flush=True)
+            print(time.strftime("%H:%M:%S"), f"[dunno-proxy:{self.cfg.profile}]", *args, flush=True)
 
     def _rebuild_caps_locked(self, model_profile: str, has_0079: bool) -> None:
         prev_efforts = self.caps.supported_efforts
@@ -1619,7 +1624,7 @@ class RuntimeState:
             with urllib.request.urlopen(req, timeout=1.5) as resp:
                 obj = json.loads(resp.read())
                 if isinstance(obj, dict):
-                    for k in ("has_0079", "adaptive_effort", "v6p_adaptive_effort"):
+                    for k in ("has_0079", "adaptive_effort", "dunno_adaptive_effort"):
                         if k in obj:
                             has_0079 = bool(obj[k])
                             break
@@ -2729,7 +2734,7 @@ def upstream_stream_collect(
                     _split_inline_think_message((parsed["choices"][0] or {}).get("message"))
                 hollow, hreason = _is_hollow_completion(parsed)
                 if hollow:
-                    return 502, {"error": {"message": f"unified proxy: {hreason}", "type": "hollow_stream"}}
+                    return 502, {"error": {"message": f"dunno proxy: {hreason}", "type": "hollow_stream"}}
                 if isinstance(parsed, dict):
                     state.record_prompt_tokens(req_body, parsed.get("usage"))
                 return 200, parsed
@@ -2947,7 +2952,7 @@ def upstream_stream_collect(
             if not has_payload:
                 return 502, {
                     "error": {
-                        "message": f"unified proxy: upstream SSE closed with 0 tokens (hollow stream, finish_reason={finish_reason})",
+                        "message": f"dunno proxy: upstream SSE closed with 0 tokens (hollow stream, finish_reason={finish_reason})",
                         "type": "hollow_stream",
                     }
                 }
@@ -2982,7 +2987,7 @@ def upstream_stream_collect(
     except Exception as e:
         if cancel_group is not None and cancel_group.is_set():
             return 499, {"cancelled": True}
-        return 502, {"error": {"message": f"unified proxy: upstream {base_url} failed: {e}", "type": "upstream_exception"}}
+        return 502, {"error": {"message": f"dunno proxy: upstream {base_url} failed: {e}", "type": "upstream_exception"}}
     finally:
         if cancel_group is not None:
             cancel_group.unregister(conn)
@@ -3072,7 +3077,7 @@ def upstream_stream_collect(
             _effort_retried=_effort_retried,
         )
 
-    return 502, {"error": {"message": "unified proxy: empty upstream stream", "type": "hollow_stream"}}
+    return 502, {"error": {"message": "dunno proxy: empty upstream stream", "type": "hollow_stream"}}
 
 
 def upstream_simple_get(base_url: str, path: str, auth: str, state: RuntimeState, timeout: float = 30.0) -> Tuple[int, Any]:
@@ -3091,7 +3096,7 @@ def upstream_simple_get(base_url: str, path: str, auth: str, state: RuntimeState
         except Exception:
             return e.code, {"error": {"message": raw[:500].decode("utf-8", "replace")}}
     except Exception as e:
-        return 502, {"error": {"message": f"unified proxy: upstream GET failed: {e}"}}
+        return 502, {"error": {"message": f"dunno proxy: upstream GET failed: {e}"}}
 
 
 # ---------------------------------------------------------------------------
@@ -4563,7 +4568,7 @@ class TurnSignals:
     last_norm_cmd: str = ""
 
 
-def classify_agent_turn(messages: List[Dict[str, Any]], cfg: UnifiedProxyConfig) -> TurnSignals:
+def classify_agent_turn(messages: List[Dict[str, Any]], cfg: DunnoProxyConfig) -> TurnSignals:
     """Classify an agentic conversation turn into Tier 0, Tier 1, or Tier 2 using 100% general signals."""
     assistant_turns = 0
     has_edit_in_history = False
@@ -4807,7 +4812,7 @@ def classify_agent_turn(messages: List[Dict[str, Any]], cfg: UnifiedProxyConfig)
 def compute_adaptive_floor(
     signals: Optional[TurnSignals],
     tier: int,
-    cfg: UnifiedProxyConfig,
+    cfg: DunnoProxyConfig,
 ) -> Tuple[int, str, bool]:
     """Compute universal dynamic 0079 `adaptive_min_budget` floor from domain-agnostic turn signals.
 
@@ -4836,14 +4841,14 @@ def compute_adaptive_floor(
     return cfg.adaptive_floor_edit, "tier_override", False
 
 
-def _is_deep_effort_turn(floor_reason: str, cfg: UnifiedProxyConfig) -> bool:
+def _is_deep_effort_turn(floor_reason: str, cfg: DunnoProxyConfig) -> bool:
     """Return True if this turn's floor reason qualifies for KV-safe deep-effort actuation."""
     if not cfg.deep_turn_max_effort:
         return False
     return (floor_reason or "").strip().lower() in cfg.deep_effort_tiers
 
 
-def _apply_thinking_min_p(req: Dict[str, Any], cfg: UnifiedProxyConfig) -> None:
+def _apply_thinking_min_p(req: Dict[str, Any], cfg: DunnoProxyConfig) -> None:
     """Forward caller's `min_p` cleanly, or inject `THINKING_MIN_P` when configured (> 0.0)."""
     if cfg.thinking_min_p > 0.0:
         if req.get("min_p") is None:
@@ -4870,7 +4875,7 @@ def apply_kv_safe_effort(
         `caps.resolve_effort("agent_deep")` to bypass `"auto"` early-exit gates on hard/critical turns.
       * On routine Tier-0 `explore` reads (or when `DEEP_TURN_MAX_EFFORT=0` / `floor_override` is set),
         sends `caps.resolve_effort("agent")` (`"auto"`) with dynamic `adaptive_min_budget`.
-    - With 0079 disabled (stock TensorFold / Qwen4 MoE / generic): ALWAYS sends a constant
+    - With 0079 disabled (backends without native 0079 / Qwen4 MoE / generic): ALWAYS sends a constant
       model-resolved `reasoning_effort` (`max` on Inkling2, `xhigh` on Qwen4 MoE, or stripped on
       non-reasoning models) across all tiers, varying `thinking_budget` only when supported.
     """
@@ -5141,7 +5146,7 @@ def _is_duplicate_micro_read(
 def _forward_progress_boost(
     c: Dict[str, Any],
     signals: TurnSignals,
-    cfg: UnifiedProxyConfig,
+    cfg: DunnoProxyConfig,
 ) -> Tuple[float, str]:
     """Domain-agnostic forward-progress multiplier for valid, non-penalized candidates."""
     kind = c.get("action_kind") or "other"
@@ -5310,7 +5315,7 @@ def _is_stuck_repeat_candidate(c: Dict[str, Any], signals: TurnSignals) -> bool:
 def _is_quorum_eligible(
     c: Dict[str, Any],
     signals: TurnSignals,
-    cfg: Optional[UnifiedProxyConfig] = None,
+    cfg: Optional[DunnoProxyConfig] = None,
 ) -> bool:
     if not (c.get("valid_action") and c.get("natural") and (not c.get("panic")) and c.get("key") is not None):
         return False
@@ -5423,7 +5428,7 @@ def _select_agent_winner(
 ) -> Tuple[Dict[str, Any], str]:
     """Select best agent candidate using penalized DeepConf weights, Quorum-2, and optional Arbiter.
 
-    In v6.3, `allow_arbiter` defaults to `state.cfg.allow_arbiter` (`False` by default) so 3-way
+    `allow_arbiter` defaults to `state.cfg.allow_arbiter` (`False` by default) so 3-way
     splits resolve in 0.00s via deterministic composite scoring without an extra LLM call.
     """
     _apply_agent_penalties_and_weights(cands, signals, state, output_format)
@@ -7239,7 +7244,7 @@ def handle_agent_request(
                 state=state,
             )
             if not cands or preselected_winner is None:
-                return 502, {"error": {"message": "unified proxy: stuck anti-repeat escape candidate failed"}}
+                return 502, {"error": {"message": "dunno proxy: stuck anti-repeat escape candidate failed"}}
         elif cfg.has_dual_checkpoint:
             preselected_winner = None
             preselected_vote_tag = ""
@@ -7270,7 +7275,7 @@ def handle_agent_request(
             route_tag = f"tier2:{signals.reason}:{'q2' if qcancel else 'n3'}"
 
     if not cands:
-        return 502, {"error": {"message": "unified proxy: all agent consensus candidates failed"}}
+        return 502, {"error": {"message": "dunno proxy: all agent consensus candidates failed"}}
 
     if signals.tier == 2 and cfg.disable_stuck_quorum and signals.reason in _NO_QUORUM_TIER2_REASONS:
         winner = preselected_winner
@@ -7379,7 +7384,7 @@ def handle_agent_request(
         "prompt_tokens_details": {"cached_tokens": sum_cached},
         "completion_tokens_details": {"reasoning_tokens": sum_rtok},
     }
-    out["unified_meta"] = {
+    out["dunno_meta"] = {
         "version": PROXY_SHORT_VERSION,
         "profile": cfg.profile,
         "model_profile": state.caps.model_profile,
@@ -7987,7 +7992,7 @@ def handle_nontool_request(
         "prompt_tokens_details": {"cached_tokens": sum_cached},
         "completion_tokens_details": {"reasoning_tokens": sum_rtok},
     }
-    out["unified_meta"] = {
+    out["dunno_meta"] = {
         "version": PROXY_SHORT_VERSION,
         "profile": cfg.profile,
         "model_profile": state.caps.model_profile,
@@ -8076,7 +8081,7 @@ def handle_minimal_request(
 
     hollow, hreason = _is_hollow_completion(j)
     if hollow:
-        return 502, {"error": {"message": f"unified proxy: minimal passthrough {hreason}", "type": "hollow_stream"}}
+        return 502, {"error": {"message": f"dunno proxy: minimal passthrough {hreason}", "type": "hollow_stream"}}
 
     out = json.loads(json.dumps(j))
     out["model"] = body.get("model", base_model)
@@ -8093,7 +8098,7 @@ def handle_minimal_request(
         state.metrics.inc("zero_reasoning_turns", 1)
     state.metrics.inc_map("winner_sources", winner_src, 1)
 
-    out["unified_meta"] = {
+    out["dunno_meta"] = {
         "version": PROXY_SHORT_VERSION,
         "profile": cfg.profile,
         "model_profile": caps.model_profile,
@@ -8148,7 +8153,7 @@ def single_stream_direct_fallback(
     if code == 200:
         hollow, hreason = _is_hollow_completion(j)
         if hollow:
-            return 502, {"error": {"message": f"unified proxy: direct fallback {hreason}", "type": "hollow_stream"}}
+            return 502, {"error": {"message": f"dunno proxy: direct fallback {hreason}", "type": "hollow_stream"}}
         j = dict(j)
         j["model"] = body.get("model", base_model)
     return code, j
@@ -8182,7 +8187,7 @@ def run_chat_resilient(
                 code, j = handle_minimal_request(body, base_model, auth, state)
         except Exception as e:
             state.log(f"internal minimal proxy exception ({type(e).__name__}: {e})")
-            code, j = 500, {"error": {"message": f"unified proxy: {type(e).__name__}: {e}", "type": "proxy_exception"}}
+            code, j = 500, {"error": {"message": f"dunno proxy: {type(e).__name__}: {e}", "type": "proxy_exception"}}
         return code, j
 
     agent_flag, out_fmt = is_agent_mode(body)
@@ -8194,13 +8199,13 @@ def run_chat_resilient(
             code, j = handle_nontool_request(body, base_model, auth, state)
     except Exception as e:
         state.log(f"internal proxy exception ({type(e).__name__}: {e}) -> direct fallback")
-        code, j = 500, {"error": {"message": f"unified proxy: {type(e).__name__}: {e}", "type": "proxy_exception"}}
+        code, j = 500, {"error": {"message": f"dunno proxy: {type(e).__name__}: {e}", "type": "proxy_exception"}}
 
     if code == 200:
         hollow, hreason = _is_hollow_completion(j)
         if hollow:
             code = 502
-            j = {"error": {"message": f"unified proxy: {hreason}", "type": "hollow_stream"}}
+            j = {"error": {"message": f"dunno proxy: {hreason}", "type": "hollow_stream"}}
 
     if code != 200 and state.cfg.upstream_retry_once and _is_transient_failure(code, j):
         state.metrics.inc("hollow_retries", 1)
@@ -8220,7 +8225,7 @@ def run_chat_resilient(
 # ---------------------------------------------------------------------------
 
 def make_handler_class(state: RuntimeState):
-    class UnifiedProxyHandler(http.server.BaseHTTPRequestHandler):
+    class DunnoProxyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -8259,6 +8264,10 @@ def make_handler_class(state: RuntimeState):
                     200,
                     {
                         "status": "ok",
+                        "service": "dunno-proxy",
+                        "brand": "DUNNO",
+                        "full_name": "Deep Unified Neural Network Optimizer",
+                        "based_on": "tensorfold",
                         "release": RELEASE_VERSION,
                         "git_sha": GIT_SHA,
                         "version": PROXY_VERSION,
@@ -8388,7 +8397,7 @@ def make_handler_class(state: RuntimeState):
                             return
                         try:
                             _ensure_headers_locked()
-                            self.wfile.write(f": {PROXY_VERSION}\n\n".encode("ascii"))
+                            self.wfile.write(b": dunno-proxy\n\n")
                             self.wfile.flush()
                         except Exception:
                             alive[0] = False
@@ -8438,18 +8447,18 @@ def make_handler_class(state: RuntimeState):
             emit({}, finish=fin)
             if (body.get("stream_options") or {}).get("include_usage"):
                 extra_u: Dict[str, Any] = {"choices": [], "usage": j.get("usage")}
-                if j.get("unified_meta") is not None:
-                    extra_u["unified_meta"] = j["unified_meta"]
+                if j.get("dunno_meta") is not None:
+                    extra_u["dunno_meta"] = j["dunno_meta"]
                 emit(extra=extra_u)
             emit(raw=b"data: [DONE]\n\n")
             with lock:
                 alive[0] = False
             self.close_connection = True
 
-    return UnifiedProxyHandler
+    return DunnoProxyHandler
 
 
-def create_server(cfg: UnifiedProxyConfig) -> Tuple[http.server.ThreadingHTTPServer, RuntimeState]:
+def create_server(cfg: DunnoProxyConfig) -> Tuple[http.server.ThreadingHTTPServer, RuntimeState]:
     state = RuntimeState(cfg)
     handler_cls = make_handler_class(state)
     server = http.server.ThreadingHTTPServer((cfg.bind, cfg.port), handler_cls)
@@ -8458,7 +8467,7 @@ def create_server(cfg: UnifiedProxyConfig) -> Tuple[http.server.ThreadingHTTPSer
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description=f"Unified Proxy {PROXY_SHORT_VERSION} — Multi-Model Adaptive Effort & 4-Tier Consensus Proxy (RTX 5090, RTX PRO 6000 & Apple Silicon Metal)"
+        description=f"DUNNO Proxy ({PROXY_VERSION}) — Deep Unified Neural Network Optimizer Multi-Model Adaptive Effort & Consensus Proxy (RTX 5090, RTX PRO 6000 & Apple Silicon Metal)"
     )
     p.add_argument("--bind", default=None, help="Bind address (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=None, help="Listen port (default: 8897 for 5090, 8888 for 6000, 8891 for mac-metal)")
@@ -8499,7 +8508,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         overrides["proxy_minimal_mode"] = False
     if args.quiet:
         overrides["verbose"] = False
-    cfg = UnifiedProxyConfig.from_env(overrides)
+    cfg = DunnoProxyConfig.from_env(overrides)
     server, state = create_server(cfg)
     state.log(
         f"listening on {cfg.bind}:{cfg.port} | version={PROXY_VERSION} | profile={cfg.profile} | "

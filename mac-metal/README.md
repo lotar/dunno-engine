@@ -1,10 +1,10 @@
 # Apple Silicon Metal Serving Stack (`mac-metal/`)
 
-Native macOS Metal 4 launcher for **`tensorfold-native` (`v6p.1-r2`)** + **`unified_proxy_v6.4.1` (`--profile mac-metal`)**.
+Native macOS Metal 4 launcher for **DUNNO Engine `1.0.0`** (`dunno`) + **DUNNO Proxy** (`proxy/dunno_proxy.py --profile mac-metal`).
 
-> **Default Configuration (`4-fixed Minimal max`, `0 B` SSD writes):** `REASONING_EFFORT="max"`, `ENGINE_HAS_0079="1"`, `PROXY_MINIMAL_MODE="1"`, `CONTEXT_COMPACT_TOKEN_LIMIT="210000"`, `0069` `TF_INKLING2_ANSWER_TEMP` UNSET (uniform `T=1.0`), and `--prompt-cache-disk` OFF by default (`0 B` inference SSD writes). Set `PROXY_MINIMAL_MODE=0` to opt in to serial consensus mode.
+> **Default Configuration (DUNNO Minimal `max`, `210K`, `0 B` SSD writes):** `REASONING_EFFORT="max"`, `ENGINE_HAS_0079="1"`, `PROXY_MINIMAL_MODE="1"`, `CONTEXT_COMPACT_TOKEN_LIMIT="210000"`, `0069` `DUNNO_INKLING2_ANSWER_TEMP` UNSET (uniform `T=1.0`), and `--prompt-cache-disk` OFF by default (`0 B` inference SSD writes). Set `PROXY_MINIMAL_MODE=0` to opt in to serial consensus mode.
 
-> **Why native macOS (no Docker GPU):** Docker Desktop on macOS runs a Linux VM with zero Apple Silicon Metal pass-through. Running `tensorfold-native` and `unified_proxy_v6.py` natively on macOS gives full Metal 4 NAX GPU acceleration and unified-memory zero-copy mmap while keeping `rtx5090/` and `rtx6000/` Docker recipes 100% untouched.
+> **Why native macOS (no Docker GPU):** Docker Desktop on macOS runs a Linux VM with zero Apple Silicon Metal pass-through. Running `dunno` and `dunno_proxy.py` natively on macOS gives full Metal 4 NAX GPU acceleration and unified-memory zero-copy mmap while keeping `rtx5090/` and `rtx6000/` Docker recipes 100% untouched.
 
 ---
 
@@ -12,10 +12,10 @@ Native macOS Metal 4 launcher for **`tensorfold-native` (`v6p.1-r2`)** + **`unif
 
 | Port | Role | Notes |
 |---|---|---|
-| `127.0.0.1:8890` | Native `tensorfold-native` Metal engine | Direct OpenAI endpoint |
-| `127.0.0.1:8891` | `unified_proxy_v6.4.1 --profile mac-metal` | Use `<MODEL>` (proxy) or `<MODEL>-direct` (bypass) |
+| `127.0.0.1:8890` | Native `dunno` Metal engine | Direct OpenAI endpoint |
+| `127.0.0.1:8891` | `dunno_proxy.py --profile mac-metal` | Use `<MODEL>` (proxy) or `<MODEL>-direct` (bypass) |
 
-`preflight_mac_mem.py` automatically enforces **HOST_RAM_RULES** before launch:
+`preflight_mac_mem.py` automatically enforces **macOS Memory Preflight** checks before launch:
 - macOS VM pressure level `== 1` (normal)
 - Swap usage `< 20 GiB`
 - Reclaimable unified RAM (`vm_stat`) `>= max(MIN_AVAIL_GIB, WEIGHTS_GIB + KV_BUDGET_GIB + 12 GiB)`
@@ -25,19 +25,19 @@ Native macOS Metal 4 launcher for **`tensorfold-native` (`v6p.1-r2`)** + **`unif
 
 ## 2. Declarative Model Profiles (`mac-metal/profiles/`)
 
-| Profile | Served Name | Model Profile | Default Weights (`$MODEL_ROOT`) | Default Context / Effort / Draft |
+| Profile | Served Name | Model Profile | Default Weights (`$MODEL_ROOT`, defaults to `$HOME/models`) | Default Context / Effort / Draft |
 |---|---|---|---|---|
-| `inkling2-mini-derisked` | `Inkling-2-Mini-Derisked` | `inkling2` | `Inkling-2-Mini-Derisked` + `Inkling-2-Mini-DFlash2` | `262K` / `max` (`v6p.1-r2` + `Minimal 210K`, `0069` OFF) / `--drafter` |
+| `inkling2-mini-derisked` | `Inkling-2-Mini-Derisked` | `inkling2` | `Inkling-2-Mini-Derisked` + `Inkling-2-Mini-DFlash2` | `262K` / `max` (Minimal `210K`, `0069` OFF) / `--drafter` |
 | `cyber-frost-35b` | `Cyber-Frost-35B-NVFP4` | `qwen4_moe` | `Cyber-Frost-35B-NVFP4` (+ optional `Cyber-Frost-35B-DFlash2`, `WEIGHTS_GIB=30`) | `131K` (`120K` compact) / constant `xhigh` / `--mtp-drafts 1` *(or `--draft-mode drafter`)* |
-| `qwen4-35b-a3b-base` | `Qwen4-35B-A3B-NVFP4` | `qwen4_moe` | `Qwen4-35B-A3B-NVFP4` (ModelOpt 0.48.0 official quant, `WEIGHTS_GIB=30`) | `131K` (`120K` compact) / constant `xhigh` / `--mtp-drafts 1` |
+| `qwen4-35b-a3b-base` | `Qwen4-35B-A3B-NVFP4` | `qwen4_moe` | `Qwen4-35B-A3B-NVFP4` (RadixArk ModelOpt 0.48.0 official quant, `WEIGHTS_GIB=30`) | `131K` (`120K` compact) / constant `xhigh` / `--mtp-drafts 1` |
 
-*All profile variables use `${VAR:-default}` — override `MODEL_ROOT`, `PROXY_MINIMAL_MODE=0`, `REASONING_EFFORT`, or ports cleanly via environment variables. Optional macOS LaunchAgent template: `mac-metal/launchd/com.tensorfold.metal.plist.template`.*
+*All profile variables use `${VAR:-default}` — override `MODEL_ROOT` (for example `MODEL_ROOT=/Volumes/LLM/models-fast`), `PROXY_MINIMAL_MODE=0`, `REASONING_EFFORT`, or ports cleanly via environment variables or `mac-metal/.env`. Optional macOS LaunchAgent template: `mac-metal/launchd/com.dunno-engine.metal.plist.template`.*
 
-### Verified M5 Max Metal 3-Way Gate M1 Results (Serial Consensus `PROXY_MINIMAL_MODE=0`, `0 B` SSD Writes)
-- **`Inkling-2-Mini-Derisked`** (Metal `v6p` `019f12efd` + `--drafter` DFlash2 + `v6.4` `auto`, `PROXY_MINIMAL_MODE=0`): **`70/72 (97.22%)`** General-72 (`46/48` + **`24/24 = 100%`** unseen-24); Mia `CORE6` `4/6` (`31/38 = 81.6%` total; **`4/5 = 31/32 = 96.9%`** agentic-5, `0/6` single-shot `ss_be_cron_parser`).
-- **`Qwen4-35B-A3B-NVFP4` (Base)** (Metal `v6p` `019f12efd` + native `--mtp-drafts 1` + `v6.4.1` `xhigh`, `PROXY_MINIMAL_MODE=0`): **`71/72 (98.61%)`** General-72 (`48/48` + `23/24`); Mia `CORE6` `2/6` (`33/38 = 86.8%` total; `2/5 = 29/32 = 90.6%` agentic-5).
-- **`Cyber-Frost-35B-NVFP4`** (Metal `05a87be94` + `--drafter` **`DFlash2`** + `v6.4` `xhigh`, `PROXY_MINIMAL_MODE=0`): **`68/72 (94.44%)`** General-72 (`45/48` + `23/24`); Mia `CORE6` `2/6` (`29/38 = 76.3%` total; `2/5 = 29/32 = 90.6%` agentic-5).
-- *Release `1.0.0` Metal `v6p.1` (`0dd1753d4`):* live M5 Max smoke-verified (`60.7 tok/s`, `99.28%` post-wrap KV hit, `0 B` SSD writes); full Gate M1 re-run pending.
+### Verified M5 Max Metal 3-Way Results (Serial Consensus `PROXY_MINIMAL_MODE=0`, `0 B` SSD Writes)
+- **`Inkling-2-Mini-Derisked`** (`--drafter` DFlash2 + `auto`, `PROXY_MINIMAL_MODE=0`): **`70/72 (97.22%)`** General-72 (`46/48` + **`24/24 = 100%`** unseen-24); Mia `CORE6` `4/6` (`31/38 = 81.6%` total; **`4/5 = 31/32 = 96.9%`** agentic-5).
+- **`Qwen4-35B-A3B-NVFP4` (Base)** (native `--mtp-drafts 1` + `xhigh`, `PROXY_MINIMAL_MODE=0`): **`71/72 (98.61%)`** General-72 (`48/48` + `23/24`); Mia `CORE6` `2/6` (`33/38 = 86.8%` total; `2/5 = 29/32 = 90.6%` agentic-5).
+- **`Cyber-Frost-35B-NVFP4`** (`--drafter` **`DFlash2`** + `xhigh`, `PROXY_MINIMAL_MODE=0`): **`68/72 (94.44%)`** General-72 (`45/48` + `23/24`); Mia `CORE6` `2/6` (`29/38 = 76.3%` total; `2/5 = 29/32 = 90.6%` agentic-5).
+- *Release `1.0.0` Metal smoke verification:* live M5 Max smoke-verified (`60.7 tok/s`, `99.28%` post-wrap KV hit, `0 B` SSD writes); full 3-way re-run pending on final rebrand commit.
 
 ### Optional Serial Consensus Mode (`PROXY_MINIMAL_MODE=0`)
 Empirical M5 Max Metal telemetry shows `32K` `c=4` multi-stream decode collapses aggregate throughput by **`3.6×`** vs `c=1`. `--profile mac-metal` defaults to:
@@ -51,10 +51,10 @@ Empirical M5 Max Metal telemetry shows `32K` `c=4` multi-stream decode collapses
 ## 3. Quick Start
 
 ```bash
-# Optional: create mac-metal/.env with TENSORFOLD_API_KEY and TF_BIN (gitignored)
+# Optional: create mac-metal/.env with DUNNO_API_KEY, DUNNO_BIN, and MODEL_ROOT (gitignored)
 
 # 1. Start Inkling-2-Mini-Derisked (or cyber-frost-35b / qwen4-35b-a3b-base)
-./mac-metal/serve_metal.sh start inkling2-mini-derisked --tf-bin /path/to/tensorfold-native
+MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked --dunno-bin /path/to/dunno
 
 # 2. Check health & status
 ./mac-metal/serve_metal.sh status
@@ -62,10 +62,10 @@ Empirical M5 Max Metal telemetry shows `32K` `c=4` multi-stream decode collapses
 
 # 3. Switch models cleanly (always stop first — 1 model resident at a time!)
 ./mac-metal/serve_metal.sh stop
-./mac-metal/serve_metal.sh start cyber-frost-35b --tf-bin /path/to/tensorfold-native
+MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start cyber-frost-35b --dunno-bin /path/to/dunno
 ```
 
 ### Benchmark Parity Modes
 - **No-draft parity baseline:** pass `--draft-mode none`
-- **Qwen4 DFlash2 vs MTP:** pass `--draft-mode drafter` vs `--draft-mode mtp` *(mutually exclusive in TensorFold)*
+- **Qwen4 DFlash2 vs MTP:** pass `--draft-mode drafter` vs `--draft-mode mtp` *(mutually exclusive in the Metal engine)*
 - **Direct vs Proxy:** query `"model": "<SERVED_NAME>-direct"` vs `"model": "<SERVED_NAME>"` on `http://127.0.0.1:8891/v1`!

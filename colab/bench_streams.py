@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Apples-to-apples v3.5 decode & prefill benchmark against MiaAI-Lab published RTX PRO 6000 600W numbers.
+"""Apples-to-apples DUNNO decode & prefill stream benchmark vs MiaAI-Lab published RTX PRO 6000 600W baseline.
 
-Uses the same prompt styles, fresh uncached prose generator, and server-reported tensorfold timings
+Uses the same prompt styles, fresh uncached prose generator, and server-reported engine timings
 as MiaAI-Lab's tools/bench_streams.py + tools/client.py.
 """
 import argparse
@@ -9,7 +9,6 @@ import json
 import os
 import random
 import statistics
-import sys
 import threading
 import time
 import urllib.request
@@ -17,7 +16,7 @@ import urllib.request
 PROSE_PROMPT = "Explain why the sky is blue in a few paragraphs."
 CODE_PROMPT = "Write a Python quicksort with docstring and tests."
 
-# Published MiaAI-Lab RTX PRO 6000 600W v3.5 prefill table (README.md)
+# Published MiaAI-Lab RTX PRO 6000 600W baseline prefill reference table
 PUBLISHED_PREFILL_600W = {
     4096: (37411.3, 0.172),
     8192: (32217.6, 0.317),
@@ -106,7 +105,7 @@ def run_stream_chat(base_url: str, api_key: str | None, model: str, prompt: str,
     t0 = time.perf_counter()
     ttft = None
     usage = {}
-    tf = {}
+    eng = {}
     spec = {}
     with urllib.request.urlopen(req, timeout=600) as resp:
         for raw in resp:
@@ -119,8 +118,9 @@ def run_stream_chat(base_url: str, api_key: str | None, model: str, prompt: str,
             chunk = json.loads(payload)
             if isinstance(chunk.get("usage"), dict):
                 usage = chunk["usage"]
-            if isinstance(chunk.get("tensorfold"), dict):
-                tf = chunk["tensorfold"]
+            meta = chunk.get("dunno") or chunk.get("tensorfold")
+            if isinstance(meta, dict):
+                eng = meta
             if isinstance(chunk.get("speculative"), dict):
                 spec = chunk["speculative"]
             for ch in chunk.get("choices") or []:
@@ -131,8 +131,8 @@ def run_stream_chat(base_url: str, api_key: str | None, model: str, prompt: str,
     prompt_toks = usage.get("prompt_tokens", 0)
     comp_toks = usage.get("completion_tokens", 0)
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
-    prefill_s = tf.get("prefill_seconds") or tf.get("prefill_s") or 0.0
-    decode_tps = tf.get("tokens_per_second") or 0.0
+    prefill_s = eng.get("prefill_seconds") or eng.get("prefill_s") or 0.0
+    decode_tps = eng.get("tokens_per_second") or 0.0
     if not decode_tps and comp_toks and ttft is not None and wall > ttft:
         decode_tps = comp_toks / (wall - ttft)
     return {
@@ -144,7 +144,7 @@ def run_stream_chat(base_url: str, api_key: str | None, model: str, prompt: str,
         "ttft": ttft if ttft is not None else wall,
         "wall": wall,
         "spec": spec,
-        "tf": tf,
+        "engine": eng,
     }
 
 
@@ -177,7 +177,10 @@ def bench_decode(base_url, api_key, model, prompt, streams, max_tokens, temperat
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.environ.get("API_URL", "http://127.0.0.1:8888"))
-    ap.add_argument("--api-key", default=os.environ.get("TENSORFOLD_API_KEY") or os.environ.get("API_KEY"))
+    ap.add_argument(
+        "--api-key",
+        default=os.environ.get("DUNNO_API_KEY") or os.environ.get("TENSORFOLD_API_KEY") or os.environ.get("API_KEY"),
+    )
     ap.add_argument("--streams", default="1,2,4,8")
     ap.add_argument("--decode-tokens", type=int, default=256)
     ap.add_argument("--reps", type=int, default=2)
@@ -189,11 +192,11 @@ def main():
 
     base_url = args.url.rstrip("/")
     model = get_model(base_url, args.api_key)
-    print(f"Benchmarking model={model} at {base_url}", flush=True)
+    print(f"Benchmarking DUNNO model={model} at {base_url}", flush=True)
 
     if not args.skip_decode:
         effort_opt = args.decode_effort or None
-        print(f"\n=== DECODE BENCHMARK (DFlash2, 8x256k server, decode_effort={effort_opt or 'server-default(max)'}) ===", flush=True)
+        print(f"\n=== DECODE BENCHMARK (DUNNO + DFlash2, 8x256k server, decode_effort={effort_opt or 'server-default(max)'}) ===", flush=True)
         # Warm up CUDA graphs
         run_stream_chat(base_url, args.api_key, model, PROSE_PROMPT, 32, 0.0, None, "none")
 
@@ -214,7 +217,7 @@ def main():
                 print(f"  x{s:<2d} | agg: {agg:7.1f} tok/s | per-stream: {per:6.1f} tok/s | TTFT: {ttft:6.0f} ms | tokens: {toks}", flush=True)
 
     if not args.skip_prefill:
-        print("\n=== PREFILL BENCHMARK (Fresh uncached prose vs MiaAI-Lab 600W v3.5) ===", flush=True)
+        print("\n=== PREFILL BENCHMARK (Fresh uncached prose vs MiaAI-Lab 600W baseline) ===", flush=True)
         seed = int(time.time())
         for w in [int(x) for x in args.prefill_words.split(",")]:
             prompt = make_prose(w, seed + w * 131) + "\n\nSummarize the text above in one sentence."

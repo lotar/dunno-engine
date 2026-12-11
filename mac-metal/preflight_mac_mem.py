@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Native macOS Unified Memory, Swap, Pressure, Disk & Port Preflight Guard for Metal Serving.
+"""Native macOS Unified Memory, Swap, Pressure, Disk & Port Preflight Guard for DUNNO Metal Serving.
 
-Enforces HOST_RAM_RULES before launching `tensorfold-native` + `unified_proxy_v6.py` on Apple Silicon:
+Enforces macOS Memory Preflight checks before launching `dunno` + `dunno_proxy.py` on Apple Silicon:
   1. macOS memory pressure level must be normal (`kern.memorystatus_vm_pressure_level == 1`).
   2. Swap usage must stay below `--max-swap-gib` (default 20 GiB).
   3. Reclaimable unified memory (`vm_stat`) must satisfy `max(--min-avail-gib, weights + kv + headroom)`.
@@ -21,7 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 RESERVED_MAC_PORTS = frozenset({8888, 8896, 8120, 8081, 8083, 7077, 11434, 47800})
 
@@ -147,7 +147,7 @@ def evaluate_preflight(
         )
     if swap_gib > max_swap_gib:
         errors.append(
-            f"Swap used {swap_gib:.2f} GiB exceeds HOST_RAM_RULES limit {max_swap_gib:.1f} GiB."
+            f"Swap used {swap_gib:.2f} GiB exceeds memory preflight limit {max_swap_gib:.1f} GiB."
         )
     if reclaimable_gib < required_gib:
         errors.append(
@@ -188,12 +188,12 @@ def evaluate_preflight(
         else:
             errors.append(f"Disk path does not exist: {disk_path}")
 
-    # Recommend safe TENSORFOLD_MEMORY_LIMIT_GB capped to ~70% of physical RAM (or 88 GiB on 128 GiB M5 Max)
+    # Recommend safe DUNNO_MEMORY_LIMIT_GB capped to ~70% of physical RAM (or 88 GiB on 128 GiB Apple Silicon)
     default_cap = min(88, max(16, int(physical_gib * 0.70))) if physical_gib > 0 else 64
     rec_limit = int(requested_mem_limit_gb) if (requested_mem_limit_gb and requested_mem_limit_gb > 0) else default_cap
     if physical_gib > 0 and rec_limit > int(physical_gib * 0.80):
         warnings.append(
-            f"Requested TENSORFOLD_MEMORY_LIMIT_GB={rec_limit} exceeds 80% of {physical_gib:.0f} GiB unified RAM."
+            f"Requested DUNNO_MEMORY_LIMIT_GB={rec_limit} exceeds 80% of {physical_gib:.0f} GiB unified RAM."
         )
 
     return {
@@ -219,7 +219,7 @@ def evaluate_preflight(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="macOS Apple Silicon Metal Preflight Guard (HOST_RAM_RULES + Reserved Port Protection)"
+        description="macOS Apple Silicon Metal Preflight Guard (Memory Preflight + Reserved Port Protection)"
     )
     p.add_argument("--bind", default="127.0.0.1", help="Bind address to check (default: 127.0.0.1)")
     p.add_argument("--ports", default="8890,8891", help="Comma-separated engine/proxy ports (default: 8890,8891)")
@@ -228,7 +228,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kv-gib", type=float, default=8.0, help="Expected KV + prompt cache footprint in GiB")
     p.add_argument("--headroom-gib", type=float, default=12.0, help="macOS + Metal safety headroom in GiB")
     p.add_argument("--max-swap-gib", type=float, default=20.0, help="Maximum allowed swap used in GiB (default: 20)")
-    p.add_argument("--memory-limit-gb", type=int, default=None, help="Requested TENSORFOLD_MEMORY_LIMIT_GB")
+    p.add_argument("--memory-limit-gb", type=int, default=None, help="Requested DUNNO_MEMORY_LIMIT_GB")
     p.add_argument("--disk-path", default="", help="Optional path to verify free disk space")
     p.add_argument("--min-disk-gib", type=float, default=0.0, help="Minimum free disk GiB at --disk-path")
     p.add_argument("--allow-reserved", action="store_true", help="Override reserved Mac port guard (not recommended)")

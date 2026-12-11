@@ -7,8 +7,8 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().with_name("run_inkling_swebench.sh")
-CONFIG = SCRIPT.with_name("mini_inkling_local.yaml")
+SCRIPT = Path(__file__).resolve().with_name("run_swebench.sh")
+CONFIG = SCRIPT.with_name("mini_local.yaml")
 
 
 class PilotRunnerTests(unittest.TestCase):
@@ -90,7 +90,7 @@ class PilotRunnerTests(unittest.TestCase):
         script = Path(shutil.copy2(SCRIPT, self.parent))
         result = self.launch(script)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Expected mini_inkling_local.yaml", result.stderr)
+        self.assertIn("Expected mini_local.yaml", result.stderr)
 
 
 if __name__ == "__main__":

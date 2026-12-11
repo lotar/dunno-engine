@@ -1,5 +1,5 @@
 From 30bf762af2aaf97be12895e7d68962226a960d08 Mon Sep 17 00:00:00 2001
-From: TensorFold SM120 <sm120@tensorfold.local>
+From: DUNNO Engine Builder <dunno@local>
 Date: Mon, 7 Dec 2026 23:07:45 +0000
 Subject: [PATCH] v6p: engine-native in-stream elastic reasoning effort via
  zero-overhead speculative acceptance & backtracking cues (0079 v2)

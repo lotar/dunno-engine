@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-End-to-End Verification Suite for TensorFold v6p.1 + Unified Proxy v6.4.1 (Release 1.0.0; compatible with v5.5/v6.x).
+End-to-End Verification Suite for DUNNO 1.0.0 (Deep Unified Neural Network Optimizer) + DUNNO Proxy.
 
 Reads configuration strictly from environment variables (no hardcoded keys or IPs):
-  BASE_URL            Proxy base URL (default: http://127.0.0.1:8888)
-  DIRECT_URL          Optional direct engine URL (default: unset -> uses BASE_URL with <MODEL>-direct)
-  MODEL               Base model ID (default: Inkling-2-Mini-Derisked)
-  TENSORFOLD_API_KEY  Bearer API key (falls back to OPENAI_API_KEY if unset)
+  BASE_URL       Proxy base URL (default: http://127.0.0.1:8888)
+  DIRECT_URL     Optional direct engine URL (default: unset -> uses BASE_URL with <MODEL>-direct)
+  MODEL          Base model ID (default: Inkling-2-Mini-Derisked)
+  DUNNO_API_KEY  Bearer API key (falls back to TENSORFOLD_API_KEY or OPENAI_API_KEY if unset)
 
 Verifies all 6 release gates:
-  1. Health & /v1/models (base, -consensus, -direct aliases)
+  1. Health & /v1/models (brand/service metadata + base, -consensus, -direct aliases)
   2. P1 Decode-End KV Retention + P0 Paged 2048-tok Host/VRAM KV (4-turn tool session, >=98% reuse)
   3. Bit-Exact temp=0 Determinism (decode-end cached continuation vs cold uncached prefill)
   4. Transparent Context-Clamp (max_tokens=300000 > 262K window -> clamped & HTTP 200) + -direct bypass
-  5. Clean SSE Streaming (real reasoning_content intact, progress in SSE comments, cached_tokens usage)
+  5. Clean SSE Streaming (real reasoning_content intact, zero banner pollution, cached_tokens usage)
   6. Request Canonicalization (reordered tools & schema keys -> cache hit, accounting for n_samples)
 """
 import json
@@ -27,7 +27,12 @@ import uuid
 BASE_URL = os.environ.get("BASE_URL", "http://127.0.0.1:8888").rstrip("/")
 DIRECT_URL = os.environ.get("DIRECT_URL", "").rstrip("/")
 MODEL = os.environ.get("MODEL", "Inkling-2-Mini-Derisked")
-API_KEY = os.environ.get("TENSORFOLD_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+API_KEY = (
+    os.environ.get("DUNNO_API_KEY")
+    or os.environ.get("TENSORFOLD_API_KEY")
+    or os.environ.get("OPENAI_API_KEY")
+    or ""
+)
 
 
 def _headers(extra=None):
@@ -82,17 +87,23 @@ def main():
     nonce = uuid.uuid4().hex[:8]
     direct_base = DIRECT_URL or BASE_URL
     direct_model = MODEL if DIRECT_URL else f"{MODEL}-direct"
-    print(f"=== Inkling-2-Mini E2E Verification Suite (nonce={nonce}) ===")
+    print(f"=== DUNNO E2E Verification Suite (nonce={nonce}) ===")
     print(f"BASE_URL={BASE_URL}  DIRECT_TARGET={direct_base} ({direct_model})  MODEL={MODEL}")
 
     # Gate 1: Health & /v1/models
     st, health = get_json(BASE_URL, "/health")
     assert st == 200, f"Health check failed: HTTP {st}"
+    if health.get("service"):
+        assert health.get("service") == "dunno-proxy", f"Unexpected proxy service: {health}"
+        assert health.get("brand") == "DUNNO", f"Unexpected proxy brand: {health}"
+    elif health.get("engine"):
+        assert health.get("engine") == "dunno", f"Unexpected engine brand: {health}"
     st, m = get_json(BASE_URL, "/v1/models")
     assert st == 200, f"/v1/models failed: HTTP {st}"
     mids = [x["id"] for x in m.get("data", []) if isinstance(x, dict) and "id" in x]
     print(
-        f"[1/6] Health OK (release={health.get('release')}, version={health.get('version')}, "
+        f"[1/6] Health OK (brand={health.get('brand') or health.get('engine')}, "
+        f"release={health.get('release')}, version={health.get('version')}, "
         f"minimal_mode={health.get('proxy_minimal_mode')}); Proxy models: {mids}"
     )
     for want in (MODEL, f"{MODEL}-consensus", f"{MODEL}-direct"):
@@ -247,11 +258,11 @@ def main():
     ct_full = "".join((c["choices"][0]["delta"].get("content") or "") for c in chunks if c.get("choices"))
     usage_chunks = [c["usage"] for c in chunks if c.get("usage")]
     assert "42" in ct_full, f"Bad SSE content: {ct_full!r}"
-    assert "[consensus" not in rc_full and "[verify" not in rc_full and "[unified" not in rc_full, (
+    assert "[consensus" not in rc_full and "[verify" not in rc_full and "[dunno" not in rc_full, (
         f"Proxy banner leaked into reasoning_content: {rc_full!r}"
     )
-    # Note: unified_proxy_v6 emits SSE keepalive comments only on slow requests (>SSE_EARLY_HEADERS_SEC),
-    # so fast requests cleanly emit 0 comments while legacy v5.5 emits [consensus ...] comments.
+    # Note: dunno_proxy emits SSE keepalive comments only on slow requests (>SSE_EARLY_HEADERS_SEC),
+    # so fast requests cleanly emit 0 comments.
     assert usage_chunks, "Missing include_usage chunk in SSE stream"
     u_sse = usage_chunks[-1]
     assert "prompt_tokens_details" in u_sse and "cached_tokens" in u_sse["prompt_tokens_details"], (
@@ -285,7 +296,7 @@ def main():
         "temperature": 0.0,
         "reasoning_effort": "none",
     })
-    meta_b = rt_b.get("unified_meta") or rt_b.get("consensus_meta") or {}
+    meta_b = rt_b.get("dunno_meta") or rt_b.get("unified_meta") or {}
     n_samples = max(1, int(meta_b.get("n_samples") or 1))
     cb = (rt_b["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     pb = rt_b["usage"]["prompt_tokens"]

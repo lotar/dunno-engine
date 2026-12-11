@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
 Reproducible ~268K prompt overflow resilience test (> 262,144 hard context cliff)
-for Inkling-2-Mini TensorFold v6h proxies (RTX 5090 verify_proxy & RTX PRO 6000 consensus_v5_proxy).
+for DUNNO 1.0.0 Proxy (RTX 5090 & RTX PRO 6000 profiles).
 
 Verifies that a 12-turn agentic session exceeding the 262,144-token context window
 is transparently compacted (preserving system prompt, tools, and recent turns) and
 returns HTTP 200 with exact recall of a canary alert from the most recent turn.
 
 Usage:
-  export TENSORFOLD_API_KEY="your-key"
+  export DUNNO_API_KEY="your-key"
   python3 benchmarks/test_overflow_265k.py --base-url http://127.0.0.1:8897 --tag rtx5090 --out overflow_5090.json
   python3 benchmarks/test_overflow_265k.py --base-url http://127.0.0.1:8888 --tag rtx6000 --out overflow_6000.json
 
@@ -218,7 +218,7 @@ def run_test(base_url: str, direct_url: str, model: str, direct_model: str, api_
         "content_preview": content[:240] if content else None,
         "error_message": r.get("error"),
         "proxy_headers": r.get("headers"),
-        "consensus_meta": d.get("consensus_meta") or d.get("verify_meta"),
+        "dunno_meta": d.get("dunno_meta") or d.get("unified_meta"),
     }
     print(
         f"[overflow-265k] HTTP {status} ok={succeeded} latency={rec['latency_s']}s "
@@ -229,11 +229,11 @@ def run_test(base_url: str, direct_url: str, model: str, direct_model: str, api_
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="268K prompt overflow resilience test for Inkling-2-Mini proxies.")
+    ap = argparse.ArgumentParser(description="268K prompt overflow resilience test for DUNNO Proxy.")
     ap.add_argument("--base-url", default=os.environ.get("BASE_URL", "http://127.0.0.1:8888"), help="Proxy base URL (e.g., http://127.0.0.1:8888 or http://127.0.0.1:8897)")
     ap.add_argument("--direct-url", default=os.environ.get("DIRECT_URL", ""), help="Optional direct engine URL for token calibration")
     ap.add_argument("--model", default=os.environ.get("MODEL", "Inkling-2-Mini-Derisked"), help="Served model ID")
-    ap.add_argument("--api-key", default=os.environ.get("TENSORFOLD_API_KEY") or os.environ.get("OPENAI_API_KEY") or "", help="Bearer API key (default: $TENSORFOLD_API_KEY)")
+    ap.add_argument("--api-key", default=os.environ.get("DUNNO_API_KEY") or os.environ.get("TENSORFOLD_API_KEY") or os.environ.get("OPENAI_API_KEY") or "", help="Bearer API key (default: $DUNNO_API_KEY)")
     ap.add_argument("--target-tokens", type=int, default=268000, help="Target prompt size in tokens (> 262,144)")
     ap.add_argument("--tag", default="run", help="Label recorded in the output JSON")
     ap.add_argument("--out", default="", help="Optional output JSON file path")

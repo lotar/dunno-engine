@@ -1,28 +1,36 @@
-inkling-2-mini-rtx
-Copyright 2026 inkling-2-mini-rtx contributors
+DUNNO — Deep Unified Neural Network Optimizer
+Copyright 2026 DUNNO contributors (Mladen Lotar and contributors)
 
-This repository's own patches (0054-0061), OpenAI-compatible proxies, Docker/Compose
-configurations, build/verification scripts, benchmark harnesses, and documentation are
-licensed under the Apache License, Version 2.0 (see LICENSE).
+DUNNO's original CUDA SM120 engine patches (0054-0082, excluding 0064), Apple Silicon
+Metal extensions, OpenAI-compatible DUNNO Proxy, Docker/Compose & Metal launch recipes,
+Colab scripts, benchmark harnesses, and documentation are licensed under the Apache
+License, Version 2.0 (see LICENSE).
 
-This project builds on and orchestrates third-party open-source software and model weights
-that retain their own licenses and terms:
+DUNNO is a derivative work forked from TensorFold and built atop MiaAI-Lab's
+Inkling-2-Mini recipe. All upstream projects, libraries, and third-party components
+retain their original copyright notices and licenses:
 
-1. TensorFold — Original author: Ash (Ash Hart, https://github.com/ashhart, https://x.com/ashxhart)
-   https://github.com/ashhart/TensorFold
-   (including Jürgen Schmied's Inkling 2 Mini CUDA engine, PR #4441, commit
-   dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568, fetched from https://github.com/jschmied/TensorFold)
+1. TensorFold (Direct Upstream Engine Fork)
+   Original author: Ash Hart (https://github.com/ashhart, https://x.com/ashxhart)
+   Upstream repository: https://github.com/ashhart/TensorFold
+   - CUDA SM120 base: Jürgen Schmied's Inkling-2-Mini CUDA engine (PR #4441 "C4"),
+     commit dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568 from
+     https://github.com/jschmied/TensorFold (TensorFold v1.3.2).
+   - Apple Silicon Metal base: https://github.com/ashhart/TensorFold,
+     commit ee3be612b94dc719e30a7c5faacfc18cd97d3955 (TensorFold v1.4.1+).
    Copyright 2026 TensorFold contributors.
    Licensed under the Apache License, Version 2.0 from 0.6.0; code written before 0.6.0
    retains its MIT notice (reproduced below). TensorFold's NOTICE reads:
    "TensorFold / Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
 
-   The patch files in patches/ (0054-0061) modify TensorFold's source and are applied at
-   image build time on top of MiaAI-Lab's upstream v3.5 patch series (0001-0050). The
-   modifications in patches/0054-0061 are licensed under the Apache License 2.0; the
+   The patch files in patches/ (0054-0082, excluding 0064) modify TensorFold's source and
+   are applied at image build time on top of MiaAI-Lab's upstream patch series (0001-0050).
+   The modifications in patches/0054-0082 are licensed under the Apache License 2.0; the
    TensorFold code they modify and quote as diff context stays under TensorFold's licenses
-   (Apache-2.0, and MIT for pre-0.6.0 code). Retain TensorFold's NOTICE and the following
-   MIT notice with any copy of a patched tree:
+   (Apache-2.0, and MIT for pre-0.6.0 code). Upstream TensorFold LICENSES/, NOTICE,
+   THIRD_PARTY_NOTICES.md, and docs/credits.md are preserved inside built containers and
+   tarballs under /opt/dunno/share/doc/dunno/upstream-tensorfold/. Retain TensorFold's
+   NOTICE and the following MIT notice with any copy of a patched tree:
 
      Copyright (c) 2026 TensorFold contributors
 
@@ -47,46 +55,73 @@ that retain their own licenses and terms:
 2. Mia (MiaAI-Lab / Mia's AI Lab) TensorFold Recipes (Upstream Patches 0001-0050)
    Original author: Mia (https://github.com/MiaAI-Lab, https://x.com/MiaAI_lab)
    https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold
-   https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold
+   https://github.com/MiaAI-Lab/Inkling-2-Mini-RTX-PRO-6000-TensorFold (pinned ref 43aa991)
    Copyright 2026 MiaAI-Lab. Apache License, Version 2.0.
-   Provides the v3.5 sm_120 TensorFold foundation (patches 0001-0050), including
-   professorpalmer's patch 0050 (stray-call rescue, kintsugi-method).
+   Provides the sm_120 TensorFold foundation (patches 0001-0050) and carries upstream
+   attributions for:
+   - ajensenwaud (TensorFold PR #4124, patch 0004)
+   - SvangenStudios (PR #28 grammar leak fix adapted in patch 0017)
+   - tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark (Apache-2.0, patch 0018)
+   - plotarmordev (PR #6/#7 loop/prompt fusions, patches 0028-0029)
+   - knapcio/Inkling-2-Mini-1x-DGX-Spark (MIT, hot-vocabulary bitmap & speed levers, patches 0031-0042)
+   - Andy Shu (@blaesus), dsgb10 / pico-dgx-ds4 (MIT, 12-bit bf16x LM head, patch 0042)
+   - professorpalmer/kintsugi-method (stray tool-call rescue, patch 0050)
 
-3. Thinking Machines Lab — Inkling-2-Mini (Model Weights — NOT included in this repo)
-   https://huggingface.co/thinkingmachines/Inkling-2-Mini
-   Apache License, Version 2.0, subject to Thinking Machines' Model Acceptable Use Policy
-   (https://thinkingmachines.ai/model-acceptable-use-policy/).
-   Model checkpoints are downloaded separately by the user and mounted read-only at runtime;
-   nothing of the model weights is copied, modified, or redistributed by this repository.
+3. Structured Output & Vision Codec Libraries Built/Shipped in Container & Tarball
+   - xgrammar v0.2.8 (https://github.com/mlc-ai/xgrammar, commit 97787376faee5ed8466cfad57c99855e4ce2f6aa):
+     Compiled from source into libtfgrammar.so. Apache License, Version 2.0.
+     Upstream NOTICE: "XGrammar Copyright (c) 2024 by XGrammar Contributors".
+     License and NOTICE shipped under /opt/dunno/share/doc/dunno/LICENSES-grammar/.
+   - dlpack (https://github.com/dmlc/dlpack, bundled via xgrammar submodule):
+     Apache License, Version 2.0 (license shipped in LICENSES-grammar/dlpack-Apache-2.0.txt).
+   - picojson (https://github.com/kazuho/picojson, bundled in xgrammar headers):
+     BSD 2-Clause License, Copyright 2009-2010 Cybozu Labs, Inc. and
+     Copyright 2011-2014 Kazuho Oku (license bundled with xgrammar in LICENSES-grammar/).
+   - libjpeg-turbo 3.1.4.1 (https://github.com/libjpeg-turbo/libjpeg-turbo):
+     Shipped as libturbojpeg.so.0* under IJG License, Modified (3-clause) BSD License,
+     and zlib License (full text shipped in LICENSES-codecs/libjpeg-turbo-LICENSE.md).
+   - libwebp 1.6.0 (https://storage.googleapis.com/downloads.webmproject.org/releases/webp/):
+     Shipped as libwebpdecoder.so.3* under BSD 3-Clause License, Copyright (c) 2010,
+     Google Inc. (full text shipped in LICENSES-codecs/libwebp-BSD-3-Clause.txt).
 
-4. Blackfrost-AI / Blackfrost-Research — Derivative Checkpoints (NOT included in this repo)
-   - https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked
-   - https://huggingface.co/Blackfrost-Research/Zero-Cool-Mini
-   Behaviorally modified / specialized derivatives of thinkingmachines/Inkling-2-Mini.
-   Released subject to upstream Thinking Machines Lab terms and notices; their MTP module
-   (mtp.safetensors) is byte-identical to upstream. Mounted read-only at runtime; not
-   included or redistributed by this repository.
-
-5. Inco AI — Inkling-2-Mini-DFlash2 Drafter (NOT included in this repo)
-   https://huggingface.co/incoai/Inkling-2-Mini-DFlash2
-   Apache License, Version 2.0.
-   DFlash2 block-diffusion speculative draft model mounted read-only at runtime; not
-   included or redistributed by this repository. Follows the DFlash method by z-lab
-   (https://github.com/z-lab/dflash, MIT License).
-
-6. Build & Runtime Dependencies in Container Images
-   - Zig (https://ziglang.org): Copyright (c) Zig contributors, MIT License (build-stage
-     compiler only; not shipped in the runtime image).
-   - xgrammar (https://github.com/mlc-ai/xgrammar) & dlpack (https://github.com/dmlc/dlpack):
-     Apache License, Version 2.0 (prebuilt libtfgrammar.so from TensorFold release archive).
-   - NVIDIA Container Base Images (nvcr.io/nvidia/pytorch / nvidia/cuda): Governed by the
-     NVIDIA Software License Agreement
-     (https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/)
+4. Build Toolchain & Container Base Images
+   - Zig 0.17.0 (https://ziglang.org): Copyright (c) Zig contributors, MIT License
+     (build-stage compiler only; not shipped in runtime containers).
+   - NVIDIA CUDA Base Images (nvidia/cuda:13.3.1-devel-ubuntu24.04 &
+     nvidia/cuda:13.3.1-runtime-ubuntu24.04): Governed by the NVIDIA Software License
+     Agreement (https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/)
      and Product-Specific Terms for NVIDIA AI Products
      (https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/).
-   - Upstream patch attributions carried through MiaAI-Lab v3.5:
-     * tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark (Apache-2.0) — DFlash2 fp4Of & landing calibration
-     * knapcio/Inkling-2-Mini-1x-DGX-Spark (MIT) — hot-vocabulary bitmap & speed levers
-     * Andy Shu (@blaesus), dsgb10 / pico-dgx-ds4 (MIT) — tiled 12-bit bf16x LM head coding
+   - Python 3.12-slim Official Image (proxy container base): Python Software Foundation
+     License + Debian OS packages.
 
-See CREDITS.md for the full list of upstream contributors and research works this recipe builds on.
+5. Evaluation Harness Patches & External Benchmark Suites
+   - swebench/host_mini_swe_try_finally.patch modifies v2/tooling/host_mini_swe.py from
+     Scale AI's SWE-bench_Pro-os (https://github.com/scaleapi/SWE-bench_Pro-os, v2.0.0),
+     Copyright (c) 2026 Scale AI, Inc., MIT License.
+   - Harbor (https://github.com/laude-institute/harbor, Laude Institute): Apache License 2.0.
+   - mini-swe-agent (https://github.com/SWE-agent/mini-swe-agent, Princeton / SWE-agent): MIT License.
+
+6. External Model Weights & Speculative Drafters (NOT Included or Redistributed)
+   Model checkpoints and drafters are obtained separately by the user and mounted read-only
+   at runtime. DUNNO's Apache-2.0 license applies solely to DUNNO's software and does not
+   modify upstream model licenses or acceptable use policies:
+   - thinkingmachines/Inkling-2-Mini (Thinking Machines Lab): Apache License, Version 2.0,
+     subject to Thinking Machines' Model Acceptable Use Policy
+     (https://thinkingmachines.ai/model-acceptable-use-policy/).
+   - Blackfrost-AI/Inkling-2-Mini-Derisked & Blackfrost-Research/Zero-Cool-Mini (Blackfrost AI):
+     Derivatives of thinkingmachines/Inkling-2-Mini released subject to upstream Thinking
+     Machines Lab terms and notices (mtp.safetensors byte-identical to upstream).
+   - incoai/Inkling-2-Mini-DFlash2 (Inco AI): Apache License, Version 2.0
+     (follows DFlash by z-lab, https://github.com/z-lab/dflash, MIT License).
+   - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud): Apache License, Version 2.0.
+   - RadixArk/Qwen4-35B-A3B-NVFP4 (RadixArk): Apache License, Version 2.0.
+   - Blackfrost-AI/Cyber-Frost-35B / -FP8 / -NVFP4 (Blackfrost AI): Apache License, Version 2.0.
+   - Blackfrost-AI/Cyber-Frost-35B-DFlash2 (Blackfrost AI): retains upstream Hugging Face terms.
+
+7. Research & Experimental Lab Attributions
+   - Weight-Space Programming (Concept Country, 2026):
+     https://github.com/conceptcountry/weight-space-programming,
+     Copyright 2026 Concept Country, Apache License 2.0.
+
+See CREDITS.md for the complete contributor roll, upstream library inspirations, and research citations.

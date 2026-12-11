@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Comprehensive, reproducible 7-test benchmark & verification suite for Inkling-2-Mini on TensorFold v6h:
+Comprehensive, reproducible 7-test benchmark & verification suite for DUNNO 1.0.0:
   1. Multi-turn KV reuse (cache hit rate across 8-turn agentic coding sessions)
   2. Cold prefill throughput (4K .. 128K tok/s)
   3. Concurrent decode throughput (1 .. --max-streams)
@@ -10,7 +10,7 @@ Comprehensive, reproducible 7-test benchmark & verification suite for Inkling-2-
   7. 12-item coding / math / SQL / tool-use micro-suite (8 deterministic + 4 stochastic)
 
 Usage:
-  export TENSORFOLD_API_KEY="your-key"
+  export DUNNO_API_KEY="your-key"
   python3 benchmarks/bench_suite.py --base-url http://127.0.0.1:8897 --max-streams 2 --tag rtx5090 --out rtx5090.json
   python3 benchmarks/bench_suite.py --base-url http://127.0.0.1:8888 --max-streams 4 --tag rtx6000 --out rtx6000.json
 
@@ -126,7 +126,7 @@ def post_sse(base_url: str, path: str, api_key: str, payload: dict, timeout: int
     ttft_s = None
     first_chunk_s = None
     usage = {}
-    tensorfold_meta = {}
+    engine_meta = {}
     speculative_meta = {}
     finish_reason = None
     content_parts = []
@@ -175,8 +175,9 @@ def post_sse(base_url: str, path: str, api_key: str, payload: dict, timeout: int
             chunk_count += 1
             if "usage" in chunk and chunk["usage"]:
                 usage = chunk["usage"]
-            if "tensorfold" in chunk and chunk["tensorfold"]:
-                tensorfold_meta = chunk["tensorfold"]
+            meta = chunk.get("dunno") or chunk.get("tensorfold")
+            if isinstance(meta, dict) and meta:
+                engine_meta = meta
             if "speculative" in chunk and chunk["speculative"]:
                 speculative_meta = chunk["speculative"]
 
@@ -246,9 +247,9 @@ def post_sse(base_url: str, path: str, api_key: str, payload: dict, timeout: int
             "reasoning_content": "".join(reasoning_parts),
             "tool_calls": tool_calls,
             "chunk_count": chunk_count,
-            "engine_ttft_s": round(tensorfold_meta["time_to_first_token"], 4) if "time_to_first_token" in tensorfold_meta else None,
-            "engine_prefill_s": round(tensorfold_meta["prefill_seconds"], 4) if "prefill_seconds" in tensorfold_meta else None,
-            "engine_tps": round(tensorfold_meta["tokens_per_second"], 2) if "tokens_per_second" in tensorfold_meta else None,
+            "engine_ttft_s": round(engine_meta["time_to_first_token"], 4) if "time_to_first_token" in engine_meta else None,
+            "engine_prefill_s": round(engine_meta["prefill_seconds"], 4) if "prefill_seconds" in engine_meta else None,
+            "engine_tps": round(engine_meta["tokens_per_second"], 2) if "tokens_per_second" in engine_meta else None,
             "speculative": speculative_meta or None,
             "error": None,
         }
@@ -1450,11 +1451,11 @@ assert is_match("a" * 24, "a*" * 12 + "b") is False
 
 def main() -> None:
     global MODEL_DEFAULT, MODEL_DIRECT
-    ap = argparse.ArgumentParser(description="7-test benchmark & verification suite for Inkling-2-Mini on TensorFold v6h.")
+    ap = argparse.ArgumentParser(description="7-test benchmark & verification suite for DUNNO 1.0.0.")
     ap.add_argument("--base-url", default=os.environ.get("BASE_URL", "http://127.0.0.1:8888"), help="Proxy base URL (default: http://127.0.0.1:8888)")
     ap.add_argument("--direct-url", default=os.environ.get("DIRECT_URL", ""), help="Optional direct engine URL (default: use --base-url with <model>-direct)")
     ap.add_argument("--model", default=os.environ.get("MODEL", "Inkling-2-Mini-Derisked"), help="Served model ID (default: Inkling-2-Mini-Derisked)")
-    ap.add_argument("--api-key", default=os.environ.get("TENSORFOLD_API_KEY") or os.environ.get("OPENAI_API_KEY") or "", help="Bearer API key (default: $TENSORFOLD_API_KEY)")
+    ap.add_argument("--api-key", default=os.environ.get("DUNNO_API_KEY") or os.environ.get("TENSORFOLD_API_KEY") or os.environ.get("OPENAI_API_KEY") or "", help="Bearer API key (default: $DUNNO_API_KEY)")
     ap.add_argument("--max-streams", type=int, default=2, help="Max concurrent decode streams for Test 3 (e.g., 2 for RTX 5090, 4 for RTX PRO 6000)")
     ap.add_argument("--tag", default="run", help="Label recorded in the output JSON (e.g., before, after, rtx5090, rtx6000)")
     ap.add_argument("--out", default="bench_results.json", help="Output JSON path (default: bench_results.json)")

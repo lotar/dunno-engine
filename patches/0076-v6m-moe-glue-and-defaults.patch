@@ -1,5 +1,5 @@
 From ef1ad5d1240a94b07d5ecc24d0fe9221a883ab32 Mon Sep 17 00:00:00 2001
-From: Antigravity W3-B <w3b@local>
+From: DUNNO Engine Builder <dunno@local>
 Date: Mon, 7 Dec 2026 04:43:25 +0000
 Subject: [PATCH] v6m: decouple TF_INKLING2_MOE_GLUE_V2 (default ON on SM120),
  default MOE_V2/LOOP_V2 OFF, and add opt-in RingWS cp.async SM120 experts

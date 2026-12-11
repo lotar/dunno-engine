@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# On-demand Colab G4 controller for Inkling-2-Mini-Derisked (Release 1.0.0: TensorFold v6p.1 + Unified Proxy v6.4.1 Minimal 210K, 8 x 256k, max effort).
-# Private access only: localhost:8888 SSH tunnel via official google-colab-cli + TENSORFOLD_API_KEY.
+# On-demand Colab G4 controller for DUNNO 1.0.0 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K).
+# Private access only: localhost:8888 SSH tunnel via official google-colab-cli + DUNNO_API_KEY.
 #
 # Usage:
-#   ./inkling2-colab start     # spin up G4, restore v6p.1 tarball, load weights, launch proxy+engine, open localhost:8888 tunnel
-#   ./inkling2-colab stop      # close tunnel, tear down G4 VM, verify 0.00/hr CU burn
-#   ./inkling2-colab tunnel    # (re)open local SSH port-forward 127.0.0.1:8888 -> G4:8888
-#   ./inkling2-colab status    # show CU balance/rate, active sessions, tunnel & server health
-#   ./inkling2-colab bench     # run decode (1/2/4/8 streams) + prefill (4k-128k) benchmark
-#   ./inkling2-colab key       # print your private API key & curl example
+#   ./dunno-colab start     # spin up G4, restore DUNNO tarball, load weights, launch proxy+engine, open localhost:8888 tunnel
+#   ./dunno-colab stop      # close tunnel, tear down G4 VM, verify 0.00/hr CU burn
+#   ./dunno-colab tunnel    # (re)open local SSH port-forward 127.0.0.1:8888 -> G4:8888
+#   ./dunno-colab status    # show CU balance/rate, active sessions, tunnel & server health
+#   ./dunno-colab bench     # run decode (1/2/4/8 streams) + prefill (4k-128k) benchmark
+#   ./dunno-colab key       # print your private API key & curl example
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -20,17 +20,18 @@ if [[ -z "${RELEASE_VERSION:-}" ]]; then
   fi
 fi
 COLAB_BIN="${COLAB_BIN:-$HOME/.local/bin/colab}"
-SESSION="${SESSION:-inkling2}"
+SESSION="${SESSION:-dunno-engine}"
 LOCAL_PORT="${LOCAL_PORT:-8888}"
 REMOTE_PORT="${REMOTE_PORT:-8888}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
 SECRET_FILE="$BASE_DIR/secret.env"
 CACHE_DIR="$BASE_DIR/cache"
-LOCAL_PREBUILT="${LOCAL_PREBUILT:-$CACHE_DIR/tensorfold-sm120-${RELEASE_VERSION}.tar.gz}"
+LOCAL_PREBUILT="${LOCAL_PREBUILT:-$CACHE_DIR/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz}"
 TUNNEL_PID_FILE="$BASE_DIR/tunnel.pid"
-REMOTE_SCRIPT="$BASE_DIR/inkling2_mini_colab_g4.sh"
-PROXY_SCRIPT="$BASE_DIR/../proxy/unified_proxy_v6.py"
-BENCH_SCRIPT="$BASE_DIR/bench_v35.py"
+REMOTE_SCRIPT="$BASE_DIR/dunno_colab_g4.sh"
+PROXY_SCRIPT="$BASE_DIR/../proxy/dunno_proxy.py"
+VERSION_FILE="$BASE_DIR/../VERSION"
+BENCH_SCRIPT="$BASE_DIR/bench_streams.py"
 
 CONTEXT="${CONTEXT:-262144}"
 PARALLEL="${PARALLEL:-8}"
@@ -40,21 +41,24 @@ START_PROXY="${START_PROXY:-1}"
 PROXY_MINIMAL_MODE="${PROXY_MINIMAL_MODE:-1}"
 CONTEXT_COMPACT_TOKEN_LIMIT="${CONTEXT_COMPACT_TOKEN_LIMIT:-210000}"
 
-log() { printf '\033[1;36m[inkling2-colab]\033[0m %s\n' "$*"; }
-die() { printf '\033[1;31m[inkling2-colab] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+log() { printf '\033[1;36m[dunno-colab]\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31m[dunno-colab] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 ensure_secret() {
   mkdir -p "$CACHE_DIR"
   if [[ ! -f "$SECRET_FILE" ]]; then
     local key
-    key="tf_$(openssl rand -hex 24)"
+    key="dnk_$(openssl rand -hex 24)"
     umask 077
-    printf 'export TENSORFOLD_API_KEY="%s"\n' "$key" > "$SECRET_FILE"
+    printf 'export DUNNO_API_KEY="%s"\n' "$key" > "$SECRET_FILE"
     chmod 600 "$SECRET_FILE"
     log "Generated private API key in $SECRET_FILE (chmod 600)"
   fi
   # shellcheck disable=SC1090
   source "$SECRET_FILE"
+  if [[ -z "${DUNNO_API_KEY:-}" && -n "${TENSORFOLD_API_KEY:-}" ]]; then
+    export DUNNO_API_KEY="$TENSORFOLD_API_KEY"
+  fi
 }
 
 remote_ssh() {
@@ -99,8 +103,8 @@ start_tunnel() {
 
     local exited=0
     for _ in $(seq 1 20); do
-      if curl -sf --max-time 3 -H "Authorization: Bearer ${TENSORFOLD_API_KEY}" "http://127.0.0.1:${LOCAL_PORT}/v1/models" >/dev/null 2>&1; then
-        log "Private endpoint live at http://127.0.0.1:${LOCAL_PORT}/v1 (authenticated with TENSORFOLD_API_KEY)"
+      if curl -sf --max-time 3 -H "Authorization: Bearer ${DUNNO_API_KEY}" "http://127.0.0.1:${LOCAL_PORT}/v1/models" >/dev/null 2>&1; then
+        log "Private endpoint live at http://127.0.0.1:${LOCAL_PORT}/v1 (authenticated with DUNNO_API_KEY)"
         return 0
       fi
       if ! kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; then
@@ -141,24 +145,27 @@ cmd_start() {
   fi
 
   if [[ ! -s "$LOCAL_PREBUILT" ]]; then
-    die "Missing portable v6p.1 tarball: $LOCAL_PREBUILT
+    die "Missing portable DUNNO tarball: $LOCAL_PREBUILT
 Build it once first with:
-  ./scripts/build_v6p1.sh --cpu x86_64_v3 --export-tarball colab/cache/tensorfold-sm120-${RELEASE_VERSION}.tar.gz
-(Or set LOCAL_PREBUILT=/path/to/tensorfold-sm120-v6p1.tar.gz to reuse an existing v6p.1 tarball.)"
+  ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz
+(Or set LOCAL_PREBUILT=/path/to/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz to reuse an existing tarball.)"
   fi
 
-  log "Uploading setup script, secret.env, and v6p.1 (${RELEASE_VERSION}) binary bundle ($(du -h "$LOCAL_PREBUILT" | awk '{print $1}')) to G4..."
-  remote_ssh "mkdir -p /content/inkling2 && chmod 700 /content/inkling2"
-  "$COLAB_BIN" upload -s "$SESSION" "$REMOTE_SCRIPT" /content/inkling2/inkling2_mini_colab_g4.sh
-  "$COLAB_BIN" upload -s "$SESSION" "$SECRET_FILE" /content/inkling2/secret.env
+  log "Uploading setup script, secret.env, and DUNNO ${RELEASE_VERSION} binary bundle ($(du -h "$LOCAL_PREBUILT" | awk '{print $1}')) to G4..."
+  remote_ssh "mkdir -p /content/dunno && chmod 700 /content/dunno"
+  "$COLAB_BIN" upload -s "$SESSION" "$REMOTE_SCRIPT" /content/dunno/dunno_colab_g4.sh
+  "$COLAB_BIN" upload -s "$SESSION" "$SECRET_FILE" /content/dunno/secret.env
+  if [[ -f "$VERSION_FILE" ]]; then
+    "$COLAB_BIN" upload -s "$SESSION" "$VERSION_FILE" /content/dunno/VERSION
+  fi
   if [[ "$START_PROXY" == 1 && -f "$PROXY_SCRIPT" ]]; then
-    "$COLAB_BIN" upload -s "$SESSION" "$PROXY_SCRIPT" /content/inkling2/unified_proxy_v6.py
+    "$COLAB_BIN" upload -s "$SESSION" "$PROXY_SCRIPT" /content/dunno/dunno_proxy.py
   fi
-  "$COLAB_BIN" upload -s "$SESSION" "$LOCAL_PREBUILT" "/content/inkling2/tensorfold-sm120-${RELEASE_VERSION}.tar.gz"
-  remote_ssh "chmod 700 /content/inkling2/inkling2_mini_colab_g4.sh && chmod 600 /content/inkling2/secret.env"
+  "$COLAB_BIN" upload -s "$SESSION" "$LOCAL_PREBUILT" "/content/dunno/dunno-engine-sm120-${RELEASE_VERSION}.tar.gz"
+  remote_ssh "chmod 700 /content/dunno/dunno_colab_g4.sh && chmod 600 /content/dunno/secret.env"
 
-  log "Running remote setup + start (release ${RELEASE_VERSION} / 4-fixed Minimal max, DERISKED=1, ${PARALLEL}x${CONTEXT}, MAX_TOKENS=${MAX_TOKENS}, REASONING_EFFORT=${REASONING_EFFORT}, START_PROXY=${START_PROXY})..."
-  remote_ssh "RELEASE_VERSION=${RELEASE_VERSION} DERISKED=1 PARALLEL=${PARALLEL} CONTEXT=${CONTEXT} MAX_TOKENS=${MAX_TOKENS} REASONING_EFFORT=${REASONING_EFFORT} START_PROXY=${START_PROXY} PROXY_MINIMAL_MODE=${PROXY_MINIMAL_MODE} CONTEXT_COMPACT_TOKEN_LIMIT=${CONTEXT_COMPACT_TOKEN_LIMIT} PORT=${REMOTE_PORT} bash /content/inkling2/inkling2_mini_colab_g4.sh all"
+  log "Running remote setup + start (DUNNO ${RELEASE_VERSION} Minimal max, DERISKED=1, ${PARALLEL}x${CONTEXT}, MAX_TOKENS=${MAX_TOKENS}, REASONING_EFFORT=${REASONING_EFFORT}, START_PROXY=${START_PROXY})..."
+  remote_ssh "RELEASE_VERSION=${RELEASE_VERSION} DERISKED=1 PARALLEL=${PARALLEL} CONTEXT=${CONTEXT} MAX_TOKENS=${MAX_TOKENS} REASONING_EFFORT=${REASONING_EFFORT} START_PROXY=${START_PROXY} PROXY_MINIMAL_MODE=${PROXY_MINIMAL_MODE} CONTEXT_COMPACT_TOKEN_LIMIT=${CONTEXT_COMPACT_TOKEN_LIMIT} PORT=${REMOTE_PORT} bash /content/dunno/dunno_colab_g4.sh all"
 
   start_tunnel
   log "Done! Check CU rate anytime with: $0 status | Stop & release GPU with: $0 stop"
@@ -182,7 +189,7 @@ cmd_status() {
   "$COLAB_BIN" sessions || true
   if [[ -f "$TUNNEL_PID_FILE" ]] && kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; then
     log "Local tunnel: RUNNING (PID $(cat "$TUNNEL_PID_FILE"), http://127.0.0.1:${LOCAL_PORT})"
-    curl -sf --max-time 5 -H "Authorization: Bearer ${TENSORFOLD_API_KEY}" "http://127.0.0.1:${LOCAL_PORT}/v1/models" && echo || log "Server not answering on local port"
+    curl -sf --max-time 5 -H "Authorization: Bearer ${DUNNO_API_KEY}" "http://127.0.0.1:${LOCAL_PORT}/v1/models" && echo || log "Server not answering on local port"
   else
     log "Local tunnel: STOPPED"
   fi
@@ -190,7 +197,7 @@ cmd_status() {
 
 cmd_bench() {
   ensure_secret
-  python3 "$BENCH_SCRIPT" --url "http://127.0.0.1:${LOCAL_PORT}" --api-key "$TENSORFOLD_API_KEY" "$@"
+  python3 "$BENCH_SCRIPT" --url "http://127.0.0.1:${LOCAL_PORT}" --api-key "$DUNNO_API_KEY" "$@"
 }
 
 cmd_key() {
@@ -198,11 +205,11 @@ cmd_key() {
   cat <<EOF
 Endpoint: http://127.0.0.1:${LOCAL_PORT}/v1
 Model:    Inkling-2-Mini-Derisked
-API Key:  ${TENSORFOLD_API_KEY}
+API Key:  ${DUNNO_API_KEY}
 
 Example curl (uses server default max_tokens=${MAX_TOKENS}, reasoning_effort=${REASONING_EFFORT}):
   curl -s http://127.0.0.1:${LOCAL_PORT}/v1/chat/completions \\
-    -H "Authorization: Bearer ${TENSORFOLD_API_KEY}" \\
+    -H "Authorization: Bearer ${DUNNO_API_KEY}" \\
     -H "Content-Type: application/json" \\
     -d '{"model":"Inkling-2-Mini-Derisked","messages":[{"role":"user","content":"Hello!"}]}'
 EOF

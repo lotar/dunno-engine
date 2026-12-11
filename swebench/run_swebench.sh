@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run SWE-bench Pro V2 (HostMiniSweAgent + local Docker or Modal) against any OpenAI-compatible Inkling endpoint.
+# Run SWE-bench Pro V2 (HostMiniSweAgent + local Docker or Modal) against any OpenAI-compatible DUNNO endpoint.
 #
 # Apple Silicon note:
 #   SWE-bench Pro V2 task images are linux/amd64 while Harbor's egress sidecar builds natively (linux/arm64).
@@ -7,7 +7,7 @@
 #   `docker pull --platform linux/amd64` and then runs Harbor without DOCKER_DEFAULT_PLATFORM so both
 #   containers start cleanly.
 #
-# From the Inkling checkout, set SWEBENCH_ROOT to your SWE-bench Pro checkout.
+# From the DUNNO checkout, set SWEBENCH_ROOT to your SWE-bench Pro checkout.
 # If installed under its local_configs/ directory, the wrapper infers that root.
 # Command timeout (passed to HostMiniSweAgent as --ak command_timeout=<sec>):
 #   COMMAND_TIMEOUT=300 (default): Disclosed Track-2 default (prevents 60s compile/test kills on heavy builds;
@@ -17,15 +17,15 @@
 # Examples (after setting SWEBENCH_ROOT):
 #   # 1) Disclosed Track-2 default (COMMAND_TIMEOUT=300):
 #   OPENAI_API_BASE=http://127.0.0.1:8888/v1 OPENAI_API_KEY=... \
-#     ./swebench/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked sbp-v6p1-max datasets/hard51 2 docker
+#     ./swebench/run_swebench.sh openai/Inkling-2-Mini-Derisked sbp-dunno-max datasets/hard51 2 docker
 #
 #   # 2) Strict Track-1 stock parity (COMMAND_TIMEOUT=60):
 #   COMMAND_TIMEOUT=60 OPENAI_API_BASE=http://127.0.0.1:8888/v1 OPENAI_API_KEY=... \
-#     ./swebench/run_inkling_swebench.sh openai/Inkling-2-Mini-Derisked sbp-v6p1-stock60 datasets/hard51 2 docker
+#     ./swebench/run_swebench.sh openai/Inkling-2-Mini-Derisked sbp-dunno-stock60 datasets/hard51 2 docker
 #
 #   # 3) Authoritative fresh-sandbox re-grade (from the SWE-bench Pro checkout):
 #   PYTHONPATH=v2/tooling .venv/bin/harbor run -p datasets/hard51 -e docker -n 2 \
-#     -a patch_replay:PatchReplayAgent -m replay --ak source_job=jobs/sbp-v6p1-max --job-name sbp-v6p1-max-regrade
+#     -a patch_replay:PatchReplayAgent -m replay --ak source_job=jobs/sbp-dunno-max --job-name sbp-dunno-max-regrade
 set -euo pipefail
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)"
 ROOT="${SWEBENCH_ROOT:-$SCRIPT_DIR/..}"
@@ -43,11 +43,11 @@ fi
 CDPATH= cd -- "$ROOT"
 ROOT="$(pwd -P)"
 if [[ ! -x "$ROOT/.venv/bin/harbor" ]]; then
-  echo "Install Harbor in $ROOT/.venv before launching the pilot (see the Inkling README)." >&2
+  echo "Install Harbor in $ROOT/.venv before launching the pilot (see the DUNNO README)." >&2
   exit 1
 fi
-if [[ ! -f "$SCRIPT_DIR/mini_inkling_local.yaml" ]]; then
-  echo "Expected mini_inkling_local.yaml beside the wrapper in $SCRIPT_DIR." >&2
+if [[ ! -f "$SCRIPT_DIR/mini_local.yaml" ]]; then
+  echo "Expected mini_local.yaml beside the wrapper in $SCRIPT_DIR." >&2
   exit 1
 fi
 
@@ -88,7 +88,7 @@ exec "$ROOT/.venv/bin/harbor" run \
   -n "$CONC" \
   -a host_mini_swe:HostMiniSweAgent \
   -m "$MODEL" \
-  --ak "config_file=$SCRIPT_DIR/mini_inkling_local.yaml" \
+  --ak "config_file=$SCRIPT_DIR/mini_local.yaml" \
   --ak "command_timeout=$COMMAND_TIMEOUT" \
   --job-name "$JOB_NAME" \
   "$@"

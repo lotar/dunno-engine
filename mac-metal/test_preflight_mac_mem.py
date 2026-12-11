@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,7 @@ class TestPreflightMacMem(unittest.TestCase):
             ],
             env={
                 "PATH": os.environ["PATH"],
+                "HOME": "/tmp/fakehome",
                 "PROXY_MINIMAL_MODE": "0",
                 "REASONING_EFFORT": "auto",
                 "MODEL_ROOT": "/custom/models",
@@ -126,18 +128,25 @@ class TestPreflightMacMem(unittest.TestCase):
             "0|auto|/custom/models/Inkling-2-Mini-Derisked|/custom/models/Inkling-2-Mini-DFlash2|210000",
         )
 
-        # Verify 131K Qwen4 profiles default CONTEXT_COMPACT_TOKEN_LIMIT=120000, WEIGHTS_GIB=30, and carry no internal hostnames
+        # Verify 131K Qwen4 profiles default CONTEXT_COMPACT_TOKEN_LIMIT=120000, WEIGHTS_GIB=30,
+        # carry no hardcoded LAN IPs or machine-specific volume paths, and use DUNNO_* env vars.
         for prof in ("cyber-frost-35b.env", "qwen4-35b-a3b-base.env"):
             pfile = os.path.join(_THIS_DIR, "profiles", prof)
-            raw = open(pfile, "r", encoding="utf-8").read()
-            self.assertNotIn("mighty", raw.lower())
+            with open(pfile, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            self.assertIsNone(
+                re.search(r"\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b", raw),
+                f"Unexpected private LAN IP in {prof}",
+            )
+            self.assertNotIn("/Volumes/", raw, f"Unexpected machine-specific mount path in {prof}")
+            self.assertIn("DUNNO_MEMORY_LIMIT_GB", raw)
             qout = subprocess.check_output(
                 [
                     "bash",
                     "-c",
                     f'set -a; source "{pfile}"; printf "%s|%s|%s" "$PROXY_MINIMAL_MODE" "$CONTEXT_COMPACT_TOKEN_LIMIT" "$WEIGHTS_GIB"',
                 ],
-                env={"PATH": os.environ["PATH"]},
+                env={"PATH": os.environ["PATH"], "HOME": "/tmp/fakehome"},
                 text=True,
             )
             self.assertEqual(qout, "1|120000|30", f"Unexpected defaults in {prof}: {qout}")

@@ -1,6 +1,6 @@
 # Verifying a pilot10 result
 
-Run this from the Inkling stack checkout, passing the source job and its
+Run this from the DUNNO checkout, passing the source job and its
 fresh-container regrade. The default manifest is `swebench/pilot10_ids.txt`.
 
 ```bash

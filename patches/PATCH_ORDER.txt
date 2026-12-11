@@ -1,6 +1,6 @@
-# Inkling-2-Mini v6p.1 Ordered Engine Patch Stack (19 Patches)
+# DUNNO Engine CUDA SM120 Ordered Patch Stack (applied on upstream TensorFold)
 # Apply sequentially (`git apply` / `patch -p1`) in exact order on top of the
-# TensorFold v3.5 + shared-kv-v6h (0054-0061) base tree (rejected 0064 omitted).
+# pinned TensorFold dc2ca8a1 + MiaAI-Lab (0001-0050) + foundation (0054-0061) base tree (omitted 0064).
 
 01  0062-v6i-suffix-lookup-spec.patch        Suffix-lookup + DFlash2 hybrid speculative decoding (bit-exact; +27-36% codebase-edit decode)
 02  0063-v6i-nvme-kv-cache.patch             Content-addressed persistent NVMe KV cache across restarts (opt-in via TF_INKLING2_KV_DISK_DIR)

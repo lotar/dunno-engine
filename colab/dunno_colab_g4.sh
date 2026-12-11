@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
-# Bare-metal Inkling-2-Mini-Derisked (Release 1.0.0: TensorFold v6p.1 + Unified Proxy v6.4.1 Minimal 210K) for Google Colab G4 (RTX PRO 6000 Blackwell, sm_120).
-# Defaults: 4-fixed Minimal max (Blackfrost-AI/Inkling-2-Mini-Derisked, 8 concurrent streams x 256k context,
-# --reasoning-effort max, 0069 ANSWER_TEMP OFF / uniform T=1.0, fp8 KV + BF16 full-attn KV, DFlash2 + Suffix spec,
-# START_PROXY=1, PROXY_MINIMAL_MODE=1, CONTEXT_COMPACT_TOKEN_LIMIT=210000, 0 B disk cache writes).
+# Bare-metal DUNNO 1.0.0 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
+# for Google Colab G4 (RTX PRO 6000 Blackwell, sm_120).
+# Defaults: DUNNO Minimal (max, 210K) — Blackfrost-AI/Inkling-2-Mini-Derisked, 8 concurrent streams x 256k context,
+# --reasoning-effort max, uniform T=1.0, fp8 KV + BF16 full-attn KV, DFlash2 + Suffix spec,
+# START_PROXY=1, PROXY_MINIMAL_MODE=1, CONTEXT_COMPACT_TOKEN_LIMIT=210000, 0 B disk cache writes.
 #
 # Prerequisites:
-#   Build the portable x86_64_v3 v6p.1 tarball once using scripts/build_v6p1.sh:
-#     ./scripts/build_v6p1.sh --cpu x86_64_v3 --export-tarball colab/cache/tensorfold-sm120-1.0.0.tar.gz
+#   Build the portable x86_64_v3 DUNNO tarball once using scripts/build_cuda.sh:
+#     ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.0.tar.gz
 #
 # Usage:
-#   bash inkling2_mini_colab_g4.sh setup    # restore v6p.1 binary tarball, fetch + SHA-256 verify weights
-#   bash inkling2_mini_colab_g4.sh start    # launch tensorfold-native + unified_proxy_v6.4.1 + smoke/readiness gate
-#   bash inkling2_mini_colab_g4.sh stop     # stop proxy + engine and free VRAM
-#   bash inkling2_mini_colab_g4.sh all      # setup + start
+#   bash dunno_colab_g4.sh setup    # restore DUNNO binary tarball, fetch + SHA-256 verify weights
+#   bash dunno_colab_g4.sh start    # launch dunno + dunno-proxy + smoke/readiness gate
+#   bash dunno_colab_g4.sh stop     # stop proxy + engine and free VRAM
+#   bash dunno_colab_g4.sh all      # setup + start
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${RELEASE_VERSION:-}" ]]; then
   RELEASE_VERSION="1.0.0"
-  if [[ -f "$SCRIPT_DIR/../VERSION" ]]; then
+  if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
+    _v="$(tr -d '[:space:]' < "$SCRIPT_DIR/VERSION")"
+    [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
+  elif [[ -f "$SCRIPT_DIR/../VERSION" ]]; then
     _v="$(tr -d '[:space:]' < "$SCRIPT_DIR/../VERSION")"
     [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
   fi
@@ -26,7 +30,7 @@ fi
 
 # --- Checkpoint selection (defaults to Blackfrost-AI/Inkling-2-Mini-Derisked) ---
 DERISKED="${DERISKED:-${RERISKED:-1}}"
-WORK_ROOT="${WORK_ROOT:-/content/inkling2}"
+WORK_ROOT="${WORK_ROOT:-/content/dunno}"
 if [[ "$DERISKED" == 1 ]]; then
   HF_REPO="${HF_REPO:-Blackfrost-AI/Inkling-2-Mini-Derisked}"
   HF_REV="${HF_REV:-main}"
@@ -52,19 +56,19 @@ DRAFTER_DIR="${DRAFTER_DIR:-$WORK_ROOT/models/Inkling-2-Mini-DFlash2}"
 CACHE_DIR="${CACHE_DIR:-$WORK_ROOT/cache}"
 LOG_FILE="$WORK_ROOT/server.log"
 PID_FILE="$WORK_ROOT/server.pid"
-PREFIX="/opt/tensorfold"
-PREBUILT_TAR="${PREBUILT_TAR:-$WORK_ROOT/tensorfold-sm${SM}-${RELEASE_VERSION}.tar.gz}"
+PREFIX="/opt/dunno"
+PREBUILT_TAR="${PREBUILT_TAR:-$WORK_ROOT/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz}"
 DRIVE_CACHE_DIR="${DRIVE_CACHE_DIR:-}"
 
-# --- Serving config (4-fixed Minimal max: v6p.1, 8 x 256k, max effort, 0 B disk cache writes) ---
+# --- Serving config (DUNNO Minimal max: 8 x 256k, max effort, 0 B disk cache writes) ---
 INSTALL_CUDA_13_3="${INSTALL_CUDA_13_3:-1}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8888}"
 ENGINE_PORT="${ENGINE_PORT:-8889}"
 START_PROXY="${START_PROXY:-1}"
-PROXY_PY="${PROXY_PY:-$WORK_ROOT/unified_proxy_v6.py}"
-if [[ ! -f "$PROXY_PY" && -f "$SCRIPT_DIR/../proxy/unified_proxy_v6.py" ]]; then
-  PROXY_PY="$SCRIPT_DIR/../proxy/unified_proxy_v6.py"
+PROXY_PY="${PROXY_PY:-$WORK_ROOT/dunno_proxy.py}"
+if [[ ! -f "$PROXY_PY" && -f "$SCRIPT_DIR/../proxy/dunno_proxy.py" ]]; then
+  PROXY_PY="$SCRIPT_DIR/../proxy/dunno_proxy.py"
 fi
 PROXY_PID_FILE="$WORK_ROOT/proxy.pid"
 PROXY_LOG_FILE="$WORK_ROOT/proxy.log"
@@ -90,14 +94,17 @@ TOP_P="${TOP_P:-1.0}"
 TOP_K="${TOP_K:-0}"
 
 # Optional secret file (chmod 600) uploaded by controller
-if [[ -z "${TENSORFOLD_API_KEY:-}" && -f "$WORK_ROOT/secret.env" ]]; then
+if [[ -z "${DUNNO_API_KEY:-}" && -f "$WORK_ROOT/secret.env" ]]; then
   # shellcheck disable=SC1091
   source "$WORK_ROOT/secret.env"
 fi
+if [[ -z "${DUNNO_API_KEY:-}" && -n "${TENSORFOLD_API_KEY:-}" ]]; then
+  export DUNNO_API_KEY="$TENSORFOLD_API_KEY"
+fi
 
-log()  { printf '\033[1;36m[colab-tf]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[colab-tf] WARN:\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[1;31m[colab-tf] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+log()  { printf '\033[1;36m[dunno-colab-g4]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[dunno-colab-g4] WARN:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[dunno-colab-g4] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 ensure_cuda_runtime_libs() {
   # Needed if prebuilt binary was compiled with CUDA 13.3 and restored onto a fresh Colab VM
@@ -126,27 +133,27 @@ check_gpu() {
   log "GPU: $info"
 }
 
-verify_v6p1_binary() {
-  local bin="$PREFIX/native/bin/tensorfold-native"
+verify_dunno_binary() {
+  local bin="$PREFIX/native/bin/dunno"
   [[ -x "$bin" ]] || die "Missing executable $bin"
   [[ -s "$PREFIX/native/lib/libtfgrammar.so" ]] || die "Missing $PREFIX/native/lib/libtfgrammar.so"
   if ! grep -a -qF "or the next tool call" "$bin"; then
-    die "$bin does not appear to be a v6p.1 (0081) build (missing 0081 symbol). Rebuild with: ./scripts/build_v6p1.sh --cpu x86_64_v3 --export-tarball colab/cache/tensorfold-sm${SM}-${RELEASE_VERSION}.tar.gz"
+    die "$bin does not appear to be a current DUNNO build (missing 0081 symbol). Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
   fi
 }
 
 build_or_restore_engine() {
   mkdir -p "$WORK_ROOT" "$CACHE_DIR/nv"
 
-  if [[ -x "$PREFIX/native/bin/tensorfold-native" && -s "$PREFIX/native/lib/libtfgrammar.so" ]]; then
-    verify_v6p1_binary
-    log "TensorFold v6p.1 already installed at $PREFIX"
+  if [[ -x "$PREFIX/native/bin/dunno" && -s "$PREFIX/native/lib/libtfgrammar.so" ]]; then
+    verify_dunno_binary
+    log "DUNNO ${RELEASE_VERSION} already installed at $PREFIX"
     return 0
   fi
 
   local cache_tar=""
   if [[ -n "$DRIVE_CACHE_DIR" && -d "$DRIVE_CACHE_DIR" ]]; then
-    cache_tar="$DRIVE_CACHE_DIR/tensorfold-sm${SM}-${RELEASE_VERSION}.tar.gz"
+    cache_tar="$DRIVE_CACHE_DIR/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
   fi
 
   local restore_from=""
@@ -157,21 +164,22 @@ build_or_restore_engine() {
   fi
 
   if [[ -z "$restore_from" ]]; then
-    die "No prebuilt v6p.1 tarball found at PREBUILT_TAR=$PREBUILT_TAR${cache_tar:+ or $cache_tar}. Refusing to fall back to unpatched v3.5! Build a portable v6p.1 bundle first with:
-  ./scripts/build_v6p1.sh --cpu x86_64_v3 --export-tarball colab/cache/tensorfold-sm${SM}-${RELEASE_VERSION}.tar.gz
-Then upload it (or pass PREBUILT_TAR=/path/to/tensorfold-sm${SM}-v6p1.tar.gz if reusing an existing v6p.1 tarball)."
+    die "No prebuilt DUNNO tarball found at PREBUILT_TAR=$PREBUILT_TAR${cache_tar:+ or $cache_tar}. Build a portable DUNNO bundle first with:
+  ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz
+Then upload it (or pass PREBUILT_TAR=/path/to/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz)."
   fi
 
-  log "Restoring prebuilt TensorFold v6p.1 binary from: $restore_from"
+  log "Restoring prebuilt DUNNO ${RELEASE_VERSION} binary from: $restore_from"
   ensure_cuda_runtime_libs
   mkdir -p "$PREFIX"
   tar -xzf "$restore_from" -C /
-  verify_v6p1_binary
-  ln -sf "$PREFIX/native/bin/tensorfold-native" /usr/local/bin/tensorfold-native
+  verify_dunno_binary
+  ln -sf "$PREFIX/native/bin/dunno" /usr/local/bin/dunno
+  ln -sf /usr/local/bin/dunno /usr/local/bin/tensorfold-native
   if [[ -d /usr/local/cuda-13.3/lib64 ]]; then
     export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
   fi
-  log "Restored v6p.1 (release $RELEASE_VERSION): $(tensorfold-native --version)"
+  log "Restored DUNNO (release $RELEASE_VERSION): $(dunno --version)"
 }
 
 fetch_and_verify_weights() {
@@ -215,7 +223,8 @@ PY
   python3 - "$MODEL_DIR" <<'PY'
 import json, os, sys
 d = sys.argv[1]
-cfg = json.load(open(os.path.join(d, "config.json")))
+with open(os.path.join(d, "config.json"), encoding="utf-8") as fh:
+    cfg = json.load(fh)
 assert cfg.get("model_type") == "inkling2_loop", f"unexpected model_type: {cfg.get('model_type')}"
 q = cfg.get("quantization_config") or {}
 assert str(q.get("quant_method", "")).lower() == "modelopt", f"unexpected quant_method: {q.get('quant_method')}"
@@ -250,7 +259,7 @@ stop_server() {
     local ppid
     ppid=$(cat "$PROXY_PID_FILE")
     if kill -0 "$ppid" 2>/dev/null; then
-      log "Stopping unified_proxy_v6.4.1 (PID $ppid)..."
+      log "Stopping dunno-proxy (PID $ppid)..."
       kill "$ppid" || true
       sleep 1
       kill -9 "$ppid" 2>/dev/null || true
@@ -261,13 +270,14 @@ stop_server() {
     local pid
     pid=$(cat "$PID_FILE")
     if kill -0 "$pid" 2>/dev/null; then
-      log "Stopping tensorfold-native (PID $pid)..."
+      log "Stopping dunno engine (PID $pid)..."
       kill "$pid" || true
       sleep 2
       kill -9 "$pid" 2>/dev/null || true
     fi
     rm -f "$PID_FILE"
   fi
+  pkill -f "dunno serve" 2>/dev/null || true
   pkill -f "tensorfold-native serve" 2>/dev/null || true
   log "Server stopped."
 }
@@ -275,47 +285,47 @@ stop_server() {
 start_server() {
   stop_server
   mkdir -p "$CACHE_DIR/nv"
-  verify_v6p1_binary
+  verify_dunno_binary
 
   if [[ "$START_PROXY" == 1 && ! -f "$PROXY_PY" ]]; then
-    die "START_PROXY=1 requires unified_proxy_v6.py (checked PROXY_PY=$PROXY_PY). Upload proxy/unified_proxy_v6.py or pass START_PROXY=0 for direct engine mode."
+    die "START_PROXY=1 requires dunno_proxy.py (checked PROXY_PY=$PROXY_PY). Upload proxy/dunno_proxy.py or pass START_PROXY=0 for direct engine mode."
   fi
 
   if [[ -d /usr/local/cuda-13.3/lib64 ]]; then
     export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
   fi
 
-  # Verified v6p.1 RTX PRO 6000 (sm_120) tuning — 4-fixed Minimal max (0069 ANSWER_TEMP unset, 0 B disk cache writes)
+  # Verified DUNNO RTX PRO 6000 (sm_120) tuning — DUNNO Minimal max (0069 ANSWER_TEMP unset, 0 B disk cache writes)
   export CUDA_CACHE_PATH="$CACHE_DIR/nv"
-  export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-4}"
-  export TF_INKLING2_SHARED_KV="${TF_INKLING2_SHARED_KV:-1}"
-  export TF_INKLING2_KV_HOST_GIB="${TF_INKLING2_KV_HOST_GIB:-0}"
-  export TF_INKLING2_FULL_KV_BF16="${TF_INKLING2_FULL_KV_BF16:-1}"
-  export TF_INKLING2_ATTN_FP8="${TF_INKLING2_ATTN_FP8:-1}"
-  export TF_INKLING2_ATTN_FP8_TC="${TF_INKLING2_ATTN_FP8_TC:-1}"
-  export TF_INKLING2_PREFILL_TC="${TF_INKLING2_PREFILL_TC:-1}"
-  export TF_INKLING2_SLIDING_V2="${TF_INKLING2_SLIDING_V2:-1}"
-  export TF_INKLING2_CONV_V2="${TF_INKLING2_CONV_V2:-1}"
-  export TF_INKLING2_QKV_V2="${TF_INKLING2_QKV_V2:-1}"
-  export TF_INKLING2_COMBINE_V2="${TF_INKLING2_COMBINE_V2:-1}"
-  export TF_INKLING2_PDL="${TF_INKLING2_PDL:-1}"
-  export TF_INKLING2_PROMPT_ROWS="${TF_INKLING2_PROMPT_ROWS:-8192}"
-  export TF_INKLING2_WIDE_GRAPH_CAP="${TF_INKLING2_WIDE_GRAPH_CAP:-48}"
-  export TF_INKLING2_SUFFIX_SPEC="${TF_INKLING2_SUFFIX_SPEC:-1}"
-  export TF_INKLING2_SUFFIX_MAX_DRAFT="${TF_INKLING2_SUFFIX_MAX_DRAFT:-15}"
-  export TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT="${TF_INKLING2_ADAPTIVE_TEMPLATE_EFFORT:-max}"
-  export TF_INKLING2_AUTO_THINK_LANDING="${TF_INKLING2_AUTO_THINK_LANDING:-1}"
-  export TF_INKLING2_AUTO_ANSWER_RESERVE="${TF_INKLING2_AUTO_ANSWER_RESERVE:-4096}"
-  export TF_INKLING2_THINK_WARN_MAX="${TF_INKLING2_THINK_WARN_MAX:-32768}"
+  export DUNNO_MEMORY_RESERVE_GIB="${DUNNO_MEMORY_RESERVE_GIB:-4}"
+  export DUNNO_INKLING2_SHARED_KV="${DUNNO_INKLING2_SHARED_KV:-1}"
+  export DUNNO_INKLING2_KV_HOST_GIB="${DUNNO_INKLING2_KV_HOST_GIB:-0}"
+  export DUNNO_INKLING2_FULL_KV_BF16="${DUNNO_INKLING2_FULL_KV_BF16:-1}"
+  export DUNNO_INKLING2_ATTN_FP8="${DUNNO_INKLING2_ATTN_FP8:-1}"
+  export DUNNO_INKLING2_ATTN_FP8_TC="${DUNNO_INKLING2_ATTN_FP8_TC:-1}"
+  export DUNNO_INKLING2_PREFILL_TC="${DUNNO_INKLING2_PREFILL_TC:-1}"
+  export DUNNO_INKLING2_SLIDING_V2="${DUNNO_INKLING2_SLIDING_V2:-1}"
+  export DUNNO_INKLING2_CONV_V2="${DUNNO_INKLING2_CONV_V2:-1}"
+  export DUNNO_INKLING2_QKV_V2="${DUNNO_INKLING2_QKV_V2:-1}"
+  export DUNNO_INKLING2_COMBINE_V2="${DUNNO_INKLING2_COMBINE_V2:-1}"
+  export DUNNO_INKLING2_PDL="${DUNNO_INKLING2_PDL:-1}"
+  export DUNNO_INKLING2_PROMPT_ROWS="${DUNNO_INKLING2_PROMPT_ROWS:-8192}"
+  export DUNNO_INKLING2_WIDE_GRAPH_CAP="${DUNNO_INKLING2_WIDE_GRAPH_CAP:-48}"
+  export DUNNO_INKLING2_SUFFIX_SPEC="${DUNNO_INKLING2_SUFFIX_SPEC:-1}"
+  export DUNNO_INKLING2_SUFFIX_MAX_DRAFT="${DUNNO_INKLING2_SUFFIX_MAX_DRAFT:-15}"
+  export DUNNO_INKLING2_ADAPTIVE_TEMPLATE_EFFORT="${DUNNO_INKLING2_ADAPTIVE_TEMPLATE_EFFORT:-max}"
+  export DUNNO_INKLING2_AUTO_THINK_LANDING="${DUNNO_INKLING2_AUTO_THINK_LANDING:-1}"
+  export DUNNO_INKLING2_AUTO_ANSWER_RESERVE="${DUNNO_INKLING2_AUTO_ANSWER_RESERVE:-4096}"
+  export DUNNO_INKLING2_THINK_WARN_MAX="${DUNNO_INKLING2_THINK_WARN_MAX:-32768}"
   # Keep 0069 ANSWER_TEMP unset (uniform T=1.0) and NVMe/prompt-cache disk OFF (0 B disk cache writes)
-  unset TF_INKLING2_ANSWER_TEMP || true
-  unset TF_INKLING2_KV_DISK_DIR || true
+  unset DUNNO_INKLING2_ANSWER_TEMP TF_INKLING2_ANSWER_TEMP || true
+  unset DUNNO_INKLING2_KV_DISK_DIR TF_INKLING2_KV_DISK_DIR || true
 
   if [[ "$DERISKED" == 1 ]]; then
-    export TF_REASONING_FIELD="${TF_REASONING_FIELD:-both}"
+    export DUNNO_REASONING_FIELD="${DUNNO_REASONING_FIELD:-both}"
   fi
-  if [[ -n "${TENSORFOLD_API_KEY:-}" ]]; then
-    export TENSORFOLD_API_KEY
+  if [[ -n "${DUNNO_API_KEY:-}" ]]; then
+    export DUNNO_API_KEY
   fi
 
   local bind_engine_port="$PORT"
@@ -349,21 +359,21 @@ start_server() {
   fi
   [[ "$KV_DTYPE" != bf16 ]] && args+=(--kv-cache "$KV_DTYPE")
 
-  log "Launching: tensorfold-native ${args[*]} (API key: $( [[ -n "${TENSORFOLD_API_KEY:-}" ]] && echo enabled || echo off ))"
-  nohup "$PREFIX/native/bin/tensorfold-native" "${args[@]}" > "$LOG_FILE" 2>&1 &
+  log "Launching: dunno ${args[*]} (API key: $( [[ -n "${DUNNO_API_KEY:-}" ]] && echo enabled || echo off ))"
+  nohup "$PREFIX/native/bin/dunno" "${args[@]}" > "$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
 
   local eng_url="http://127.0.0.1:${bind_engine_port}"
   local url="http://127.0.0.1:${PORT}"
   local auth_hdr=()
-  [[ -n "${TENSORFOLD_API_KEY:-}" ]] && auth_hdr=(-H "Authorization: Bearer ${TENSORFOLD_API_KEY}")
+  [[ -n "${DUNNO_API_KEY:-}" ]] && auth_hdr=(-H "Authorization: Bearer ${DUNNO_API_KEY}")
 
   local start_s=$SECONDS
   log "Waiting for $eng_url/health ..."
   until curl -sf --max-time 5 ${auth_hdr[@]+"${auth_hdr[@]}"} "$eng_url/health" >/dev/null 2>&1; do
     if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
       tail -n 60 "$LOG_FILE"
-      die "tensorfold-native exited unexpectedly"
+      die "dunno exited unexpectedly"
     fi
     (( SECONDS - start_s < 600 )) || { tail -n 60 "$LOG_FILE"; die "Timed out waiting for server"; }
     sleep 3
@@ -371,7 +381,7 @@ start_server() {
   log "Engine ready in $((SECONDS - start_s))s at $eng_url/v1 (model: $SERVED_NAME, ${PARALLEL}x${CONTEXT}, reasoning_effort=${REASONING_EFFORT})"
 
   if [[ "$START_PROXY" == 1 ]]; then
-    log "Launching unified_proxy_v6.4.1 on $url (PROXY_MINIMAL_MODE=$PROXY_MINIMAL_MODE, CONTEXT_COMPACT_TOKEN_LIMIT=$CONTEXT_COMPACT_TOKEN_LIMIT)..."
+    log "Launching dunno-proxy/${RELEASE_VERSION} on $url (PROXY_MINIMAL_MODE=$PROXY_MINIMAL_MODE, CONTEXT_COMPACT_TOKEN_LIMIT=$CONTEXT_COMPACT_TOKEN_LIMIT)..."
     PROXY_MINIMAL_MODE="$PROXY_MINIMAL_MODE" \
     CONTEXT_COMPACT=1 \
     CONTEXT_COMPACT_TOKEN_LIMIT="$CONTEXT_COMPACT_TOKEN_LIMIT" \
@@ -391,7 +401,7 @@ start_server() {
     until curl -sf --max-time 5 "$url/health" >/dev/null 2>&1; do
       if ! kill -0 "$(cat "$PROXY_PID_FILE")" 2>/dev/null; then
         tail -n 40 "$PROXY_LOG_FILE"
-        die "unified_proxy_v6.4.1 exited unexpectedly"
+        die "dunno-proxy exited unexpectedly"
       fi
       sleep 1
     done
