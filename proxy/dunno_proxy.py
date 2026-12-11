@@ -912,6 +912,7 @@ class DunnoProxyConfig:
     context_compact_ratio: float = 0.92
     context_compact_trigger_tokens: int = 0  # 0 = auto (210000 in minimal mode, else ratio * context_window)
     context_compact_step: int = 8
+    context_compact_min_yield_chars: int = 24000
     context_window: int = 262144
     upstream_retry_once: bool = True
     sse_early_headers_sec: Optional[float] = None
@@ -992,6 +993,7 @@ class DunnoProxyConfig:
         else:
             self.presubmit_audit_enable = bool(self.presubmit_audit_enable)
         self.context_compact_trigger_tokens = max(0, int(self.context_compact_trigger_tokens))
+        self.context_compact_min_yield_chars = max(1, int(self.context_compact_min_yield_chars))
 
     @property
     def has_dual_checkpoint(self) -> bool:
@@ -1015,6 +1017,14 @@ class DunnoProxyConfig:
         if self.proxy_minimal_mode:
             return min(ratio_lim, 210000)
         return ratio_lim
+
+    @property
+    def effective_compact_hard_overflow_tokens(self) -> int:
+        """Hard-overflow safety ceiling (~250K on 262,144 window) above which min-yield pinning yields to safety."""
+        tok_lim = self.effective_compact_token_limit
+        safety_margin = min(12144, max(256, self.context_window // 20))
+        hard_cap = min(int(self.context_window * 0.954), max(tok_lim + 1, self.context_window - safety_margin))
+        return max(tok_lim + 1, min(self.context_window, hard_cap))
 
     @property
     def context_compact_char_limit(self) -> int:
@@ -1060,6 +1070,9 @@ class DunnoProxyConfig:
         compact_limit_raw = e("CONTEXT_COMPACT_TOKEN_LIMIT")
         if compact_limit_raw is None or not str(compact_limit_raw).strip():
             compact_limit_raw = e("CONTEXT_COMPACT_TRIGGER_TOKENS", "0")
+        compact_min_yield_raw = e("DUNNO_COMPACT_MIN_YIELD_CHARS")
+        if compact_min_yield_raw is None or not str(compact_min_yield_raw).strip():
+            compact_min_yield_raw = e("CONTEXT_COMPACT_MIN_YIELD_CHARS", "24000")
 
         kwargs: Dict[str, Any] = dict(
             bind=e("BIND", "127.0.0.1"),
@@ -1156,6 +1169,7 @@ class DunnoProxyConfig:
             context_compact_ratio=float(e("CONTEXT_COMPACT_RATIO", "0.92")),
             context_compact_trigger_tokens=max(0, int(compact_limit_raw)),
             context_compact_step=max(2, int(e("CONTEXT_COMPACT_STEP", "8"))),
+            context_compact_min_yield_chars=max(1, int(compact_min_yield_raw)),
             context_window=int(e("CONTEXT_WINDOW", "262144")),
             upstream_retry_once=_env_bool("UPSTREAM_RETRY_ONCE", True),
             sse_early_headers_sec=sse_early,
@@ -1216,6 +1230,7 @@ class DunnoMetrics:
         self.content_loop_guard_aborts = 0
         self.context_compactions = 0
         self.context_compaction_reuses = 0
+        self.context_compaction_pins = 0
         self.hollow_retries = 0
         self.direct_fallbacks = 0
         self.backend_failovers = 0
@@ -1294,6 +1309,7 @@ class DunnoMetrics:
                 "content_loop_guard_aborts": self.content_loop_guard_aborts,
                 "context_compactions": self.context_compactions,
                 "context_compaction_reuses": self.context_compaction_reuses,
+                "context_compaction_pins": self.context_compaction_pins,
                 "hollow_retries": self.hollow_retries,
                 "direct_fallbacks": self.direct_fallbacks,
                 "backend_failovers": self.backend_failovers,
@@ -1341,33 +1357,62 @@ class BoundedInterceptTracker:
 
 
 class BoundedWatermarkTracker:
-    """Thread-safe LRU-bounded per-conversation monotonic compaction watermark tracker.
+    """Thread-safe LRU-bounded per-conversation monotonic nested compaction watermark tracker.
 
-    Pins compaction boundaries to quantized multiples (e.g. 8 messages) so consecutive turns
-    send the bit-exact same compacted prefix until another full block accrues.
+    Stores nested per-level watermarks `(wm1, wm2, wm3)` satisfying `wm1 >= wm2 >= wm3 >= 0`,
+    each pinned to quantized multiples (e.g. 8 messages) so consecutive turns send the bit-exact
+    same compacted prefix until another block yielding >= `context_compact_min_yield_chars` accrues.
     """
 
     def __init__(self, maxsize: int = 2048) -> None:
         self._lock = threading.Lock()
         self._maxsize = max(32, int(maxsize))
-        self._state: "OrderedDict[str, Tuple[int, int]]" = OrderedDict()
+        self._state: "OrderedDict[str, Tuple[int, int, int]]" = OrderedDict()
 
-    def get(self, key: str) -> Tuple[int, int]:
+    @staticmethod
+    def _active_pass(wm1: int, wm2: int, wm3: int) -> int:
+        if wm3 > 0:
+            return 3
+        if wm2 > 0:
+            return 2
+        if wm1 > 0:
+            return 1
+        return 0
+
+    def get_levels(self, key: str) -> Tuple[int, int, int]:
         with self._lock:
-            val = self._state.get(key, (0, 0))
+            val = self._state.get(key, (0, 0, 0))
             if key in self._state:
                 self._state.move_to_end(key)
             return val
 
-    def update(self, key: str, watermark: int, pass_level: int) -> Tuple[int, int]:
+    def update_levels(self, key: str, wm1: int, wm2: int = 0, wm3: int = 0) -> Tuple[int, int, int]:
         with self._lock:
-            old_wm, old_pl = self._state.get(key, (0, 0))
-            new_val = (max(old_wm, int(watermark)), max(old_pl, int(pass_level)))
+            o1, o2, o3 = self._state.get(key, (0, 0, 0))
+            n3 = max(o3, max(0, int(wm3)))
+            n2 = max(o2, max(0, int(wm2)), n3)
+            n1 = max(o1, max(0, int(wm1)), n2)
+            new_val = (n1, n2, n3)
             self._state[key] = new_val
             self._state.move_to_end(key)
             while len(self._state) > self._maxsize:
                 self._state.popitem(last=False)
             return new_val
+
+    def get(self, key: str) -> Tuple[int, int]:
+        wm1, wm2, wm3 = self.get_levels(key)
+        return wm1, self._active_pass(wm1, wm2, wm3)
+
+    def update(self, key: str, watermark: int, pass_level: int) -> Tuple[int, int]:
+        wm = max(0, int(watermark))
+        pl = int(pass_level)
+        wm1, wm2, wm3 = self.update_levels(
+            key,
+            wm1=wm if pl >= 1 else 0,
+            wm2=wm if pl >= 2 else 0,
+            wm3=wm if pl >= 3 else 0,
+        )
+        return wm1, self._active_pass(wm1, wm2, wm3)
 
 
 class BoundedTokenCalibrationTracker:
@@ -1945,32 +1990,94 @@ def estimate_prompt_chars(body: Dict[str, Any]) -> int:
     return total
 
 
+_COMPACT_LEVEL_SPECS: Dict[int, Tuple[int, int, int, int]] = {
+    1: (3000, 1000, 800, 256),  # level 1: bulky tool/user outputs + stale assistant reasoning (>256 chars)
+    2: (1200, 400, 300, 0),     # level 2: tighter tool/user outputs + all assistant reasoning
+    3: (300, 200, 0, 0),        # level 3: tool calls intact + first 200 chars of tool/user output + all reasoning
+}
+
+
 def _compact_str(s: str, min_len: int = 3000, head: int = 1000, tail: int = 800) -> Tuple[str, int]:
     if len(s) <= min_len:
         return s, 0
+    head = max(0, int(head))
+    tail = max(0, int(tail))
     removed = len(s) - (head + tail)
     if removed <= 100:
         return s, 0
     marker = f"\n...[compacted {removed} chars to stay within context window]...\n"
-    new_s = s[:head] + marker + s[-tail:]
+    new_s = (s[:head] + marker + s[-tail:]) if tail > 0 else (s[:head] + marker)
     return new_s, max(0, len(s) - len(new_s))
 
 
-def _apply_compaction_range(
-    msgs: List[Dict[str, Any]],
-    watermark: int,
-    pass_level: int = 1,
-) -> Tuple[List[Dict[str, Any]], int, int]:
-    """Deterministically compact bulky tool/user messages AND stale assistant reasoning in msgs[1:watermark].
+def _compact_single_message(m: Dict[str, Any], level: int) -> Tuple[Dict[str, Any], int]:
+    """Deterministically compact a single message at level 1, 2, or 3 without mutating `m`."""
+    if not isinstance(m, dict) or level <= 0:
+        return m, 0
+    min_len, head, tail, reas_min_len = _COMPACT_LEVEL_SPECS.get(min(3, max(1, int(level))), _COMPACT_LEVEL_SPECS[1])
+    role = m.get("role")
+    if role == "assistant":
+        has_reas = any(
+            isinstance(m.get(rk), str) and len(m[rk]) > reas_min_len
+            for rk in ("reasoning_content", "reasoning")
+        )
+        if not has_reas:
+            return m, 0
+        before_len = _msg_content_len(m)
+        nm = dict(m)
+        has_other_payload = bool(nm.get("tool_calls")) or bool(
+            (nm.get("content").strip() if isinstance(nm.get("content"), str) else nm.get("content"))
+        )
+        changed_r = False
+        for rk in ("reasoning_content", "reasoning"):
+            rv = nm.get(rk)
+            if isinstance(rv, str) and len(rv) > reas_min_len:
+                if has_other_payload:
+                    nm.pop(rk, None)
+                    changed_r = True
+                else:
+                    nc_r, rf = _compact_str(rv, min_len=max(256, reas_min_len), head=100, tail=80)
+                    if rf > 0:
+                        nm[rk] = nc_r
+                        changed_r = True
+        if changed_r:
+            freed = max(0, before_len - _msg_content_len(nm))
+            return nm, freed
+        return m, 0
+    if role not in ("tool", "user"):
+        return m, 0
+    c = m.get("content")
+    if isinstance(c, str) and len(c) > min_len:
+        nc, freed = _compact_str(c, min_len=min_len, head=head, tail=tail)
+        if freed > 0:
+            nm = dict(m)
+            nm["content"] = nc
+            return nm, freed
+        return m, 0
+    if isinstance(c, list):
+        new_parts = None
+        msg_freed = 0
+        for j, part in enumerate(c):
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                txt = part["text"]
+                if len(txt) > min_len:
+                    ntxt, freed = _compact_str(txt, min_len=min_len, head=head, tail=tail)
+                    if freed > 0:
+                        if new_parts is None:
+                            new_parts = list(c)
+                        np = dict(part)
+                        np["text"] = ntxt
+                        new_parts[j] = np
+                        msg_freed += freed
+        if new_parts is not None:
+            nm = dict(m)
+            nm["content"] = new_parts
+            return nm, msg_freed
+    return m, 0
 
-    Because every message in [1, watermark) is processed with fixed thresholds independent of
-    len(msgs) or target_free, msgs[:watermark] stays 100% bit-exact across consecutive turns
-    until the quantized watermark advances. Recent tail messages (last 8), msgs[0], and the
-    initial user task prompt (first_user_idx) are preserved 100% verbatim so the task spec and
-    conversation_fingerprint never drift across compaction passes.
-    """
-    end_idx = min(max(1, int(watermark)), max(1, len(msgs) - 8))
-    first_user_idx = next(
+
+def _first_user_msg_idx(msgs: List[Dict[str, Any]]) -> int:
+    return next(
         (
             idx
             for idx, m in enumerate(msgs)
@@ -1978,89 +2085,71 @@ def _apply_compaction_range(
         ),
         -1,
     )
+
+
+def _apply_compaction_levels(
+    msgs: List[Dict[str, Any]],
+    wm1: int,
+    wm2: int = 0,
+    wm3: int = 0,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Deterministically apply nested monotone compaction watermarks `wm1 >= wm2 >= wm3 >= 0`.
+
+    - msgs[1:e3] use level 3 (tool calls preserved; tool/user outputs compacted to first 200 chars; all reasoning dropped)
+    - msgs[e3:e2] use level 2 (1200/400/300 tool/user; all reasoning dropped)
+    - msgs[e2:e1] use level 1 (3000/1000/800 tool/user; reasoning > 256 dropped)
+    - msgs[0], first_user_idx, and the most recent 8 messages stay 100% verbatim.
+    """
+    max_eligible = max(1, len(msgs) - 8)
+    e1 = min(max(0, int(wm1)), max_eligible)
+    e2 = min(max(0, int(wm2)), e1)
+    e3 = min(max(0, int(wm3)), e2)
+    if e1 <= 1:
+        return list(msgs), 0, 0
+    first_user_idx = _first_user_msg_idx(msgs)
     cur_msgs = list(msgs)
     freed_total = 0
-    compacted_indices: Set[int] = set()
-    passes = [(3000, 1000, 800, 256)]
-    if pass_level >= 2:
-        passes.append((1200, 400, 300, 0))
-
-    for min_len, head, tail, reas_min_len in passes:
-        for i in range(1, end_idx):
-            if i == first_user_idx:
-                continue
-            m = cur_msgs[i]
-            if not isinstance(m, dict):
-                continue
-            role = m.get("role")
-            if role == "assistant":
-                has_reas = any(
-                    isinstance(m.get(rk), str) and len(m[rk]) > reas_min_len
-                    for rk in ("reasoning_content", "reasoning")
-                )
-                if not has_reas:
-                    continue
-                before_len = _msg_content_len(m)
-                nm = dict(m)
-                has_other_payload = bool(nm.get("tool_calls")) or bool(
-                    (nm.get("content").strip() if isinstance(nm.get("content"), str) else nm.get("content"))
-                )
-                changed_r = False
-                for rk in ("reasoning_content", "reasoning"):
-                    rv = nm.get(rk)
-                    if isinstance(rv, str) and len(rv) > reas_min_len:
-                        if has_other_payload:
-                            nm.pop(rk, None)
-                            changed_r = True
-                        else:
-                            nc_r, rf = _compact_str(rv, min_len=max(256, reas_min_len), head=100, tail=80)
-                            if rf > 0:
-                                nm[rk] = nc_r
-                                changed_r = True
-                if changed_r:
-                    freed = max(0, before_len - _msg_content_len(nm))
-                    cur_msgs[i] = nm
-                    freed_total += freed
-                    if freed > 0:
-                        compacted_indices.add(i)
-                continue
-            if role not in ("tool", "user"):
-                continue
-            c = m.get("content")
-            if isinstance(c, str) and len(c) > min_len:
-                nc, freed = _compact_str(c, min_len=min_len, head=head, tail=tail)
-                if freed > 0:
-                    nm = dict(m)
-                    nm["content"] = nc
-                    cur_msgs[i] = nm
-                    freed_total += freed
-                    compacted_indices.add(i)
-            elif isinstance(c, list):
-                new_parts = None
-                msg_freed = 0
-                for j, part in enumerate(c):
-                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                        txt = part["text"]
-                        if len(txt) > min_len:
-                            ntxt, freed = _compact_str(txt, min_len=min_len, head=head, tail=tail)
-                            if freed > 0:
-                                if new_parts is None:
-                                    new_parts = list(c)
-                                np = dict(part)
-                                np["text"] = ntxt
-                                new_parts[j] = np
-                                msg_freed += freed
-                if new_parts is not None:
-                    nm = dict(m)
-                    nm["content"] = new_parts
-                    cur_msgs[i] = nm
-                    freed_total += msg_freed
-                    compacted_indices.add(i)
-    return cur_msgs, freed_total, len(compacted_indices)
+    compacted_count = 0
+    for i in range(1, e1):
+        if i == first_user_idx:
+            continue
+        lvl = 3 if i < e3 else (2 if i < e2 else 1)
+        nm, freed = _compact_single_message(cur_msgs[i], lvl)
+        if freed > 0:
+            cur_msgs[i] = nm
+            freed_total += freed
+            compacted_count += 1
+    return cur_msgs, freed_total, compacted_count
 
 
-def _quantized_watermarks(min_wm: int, max_eligible: int, step: int = 8) -> List[int]:
-    """Return sorted candidate compaction watermarks snapped to multiples of `step` up to max_eligible."""
+def _apply_compaction_range(
+    msgs: List[Dict[str, Any]],
+    watermark: int,
+    pass_level: int = 1,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Backward-compatible single-watermark wrapper over `_apply_compaction_levels`."""
+    wm = max(0, int(watermark))
+    pl = max(1, int(pass_level))
+    return _apply_compaction_levels(
+        msgs,
+        wm1=wm,
+        wm2=wm if pl >= 2 else 0,
+        wm3=wm if pl >= 3 else 0,
+    )
+
+
+def _quantized_watermarks(
+    min_wm: int,
+    max_eligible: int,
+    step: int = 8,
+    include_tail: bool = False,
+) -> List[int]:
+    """Return sorted candidate compaction watermarks snapped to multiples of `step` up to max_eligible.
+
+    By default (`include_tail=False`), avoids appending unquantized `max_eligible` so normal proactive
+    compaction never thrashes by 2 messages at the tail; falls back to `[max_eligible]` only when
+    `include_tail=True` (hard overflow / 400 recovery) or when `min_wm == 0` and `max_eligible < step`.
+    """
     if max_eligible <= 1:
         return []
     step = max(2, int(step))
@@ -2070,7 +2159,10 @@ def _quantized_watermarks(min_wm: int, max_eligible: int, step: int = 8) -> List
     while w <= max_eligible:
         cands.append(w)
         w += step
-    if not cands or cands[-1] < max_eligible:
+    if include_tail:
+        if (not cands or cands[-1] < max_eligible) and max_eligible >= min_wm:
+            cands.append(max_eligible)
+    elif not cands and min_wm <= 0 and max_eligible > 1:
         cands.append(max_eligible)
     return cands
 
@@ -2079,13 +2171,16 @@ def compact_context(
     body: Dict[str, Any],
     state: RuntimeState,
     target_free: int = 48000,
-    allow_second_pass: bool = False,
+    allow_second_pass: bool = True,
+    min_yield_chars: Optional[int] = None,
+    min_clear_chars: int = 0,
+    include_tail: bool = False,
 ) -> Tuple[Dict[str, Any], int, int]:
-    """Watermark-quantized, KV-prefix-preserving compaction of old bulky tool/user messages.
+    """Nested monotone watermark-quantized, min-yield-gated KV-prefix-preserving compaction.
 
-    Preserves messages[0], tools schema, and the most recent 8 messages 100% verbatim.
-    Pins the compaction cutpoint per conversation fingerprint to monotonic multiples of
-    `context_compact_step` (default 8) so subsequent turns reuse the bit-exact compacted prefix.
+    Preserves messages[0], first_user_idx, tools schema, and the most recent 8 messages 100% verbatim.
+    Advances at most one quantized level frontier (`wm1 >= wm2 >= wm3`) per call, and ONLY when the
+    incremental yield beyond the currently pinned view is >= `min_yield_chars` (default 24,000 chars).
     """
     if not state.cfg.context_compact or not isinstance(body, dict):
         return body, 0, 0
@@ -2096,46 +2191,103 @@ def compact_context(
     max_eligible = len(msgs) - 8
     step = max(2, int(state.cfg.context_compact_step))
     fp = conversation_fingerprint(msgs)
-    prev_wm, prev_pl = state.compaction_watermarks.get(fp)
-    base_pl = max(1, prev_pl)
+    prev_wm1, prev_wm2, prev_wm3 = state.compaction_watermarks.get_levels(fp)
+    base_msgs, base_freed, _ = _apply_compaction_levels(msgs, prev_wm1, prev_wm2, prev_wm3)
+    base_lens = [_msg_content_len(m) for m in base_msgs]
+    first_user_idx = _first_user_msg_idx(msgs)
 
-    chosen_msgs: Optional[List[Dict[str, Any]]] = None
-    chosen_freed = 0
-    chosen_count = 0
-    chosen_wm = prev_wm
-    chosen_pl = base_pl
+    eff_min_yield = max(
+        1,
+        int(state.cfg.context_compact_min_yield_chars if min_yield_chars is None else min_yield_chars),
+    )
+    eff_target_inc = max(eff_min_yield, int(target_free))
+    eff_clear_inc = max(eff_min_yield, int(min_clear_chars))
 
-    # Advance monotonically across quantized watermarks (multiples of `step`)
-    start_min = (prev_wm + 1) if prev_wm > 0 else 0
-    wm_cands = _quantized_watermarks(start_min, max_eligible, step=step)
-    if not wm_cands and prev_wm > 0:
-        wm_cands = [min(prev_wm, max_eligible)]
+    cur_e1 = min(prev_wm1, max_eligible)
+    cur_e2 = min(prev_wm2, cur_e1)
+    cur_e3 = min(prev_wm3, cur_e2)
 
-    pass_levels = [base_pl]
-    if allow_second_pass and base_pl < 2:
-        pass_levels.append(2)
+    levels_to_try = [1, 2, 3] if allow_second_pass else [1]
+    chosen_wms: Optional[Tuple[int, int, int]] = None
+    chosen_inc = 0
+    fallback_wms: Optional[Tuple[int, int, int]] = None
+    fallback_inc = 0
 
-    for pl in pass_levels:
-        cand_list = wm_cands if pl == base_pl else _quantized_watermarks(max(0, prev_wm), max_eligible, step=step)
-        for wm in cand_list:
-            c_msgs, freed, cnt = _apply_compaction_range(msgs, wm, pass_level=pl)
-            if freed > chosen_freed or (chosen_msgs is None and freed > 0):
-                chosen_msgs, chosen_freed, chosen_count, chosen_wm, chosen_pl = c_msgs, freed, cnt, wm, pl
-            if freed >= target_free:
+    for lvl in levels_to_try:
+        prev_l = prev_wm1 if lvl == 1 else (prev_wm2 if lvl == 2 else prev_wm3)
+        cur_el = cur_e1 if lvl == 1 else (cur_e2 if lvl == 2 else cur_e3)
+        start_min = (prev_l + 1) if prev_l > 0 else 0
+        cands = _quantized_watermarks(start_min, max_eligible, step=step, include_tail=include_tail)
+        if not cands:
+            continue
+
+        # Incremental O(len(msgs)) evaluation of advancing only level `lvl` from `cur_el` to each quantized candidate
+        scan_start = max(1, cur_el)
+        max_cand = cands[-1]
+        running_inc = 0
+        best_cand = 0
+        best_inc = 0
+        cand_idx = 0
+        for i in range(scan_start, max_cand):
+            if i != first_user_idx:
+                nm, _ = _compact_single_message(msgs[i], lvl)
+                delta = max(0, base_lens[i] - _msg_content_len(nm))
+                running_inc += delta
+            next_pos = i + 1
+            while cand_idx < len(cands) and cands[cand_idx] <= next_pos:
+                if running_inc > best_inc:
+                    best_inc = running_inc
+                    best_cand = cands[cand_idx]
+                cand_idx += 1
+                if best_inc >= eff_target_inc:
+                    break
+            if best_inc >= eff_target_inc:
                 break
-        if chosen_freed >= target_free:
-            break
+        # Handle any trailing candidate equal to scan_start (unlikely, guarded)
+        while cand_idx < len(cands) and best_inc < eff_target_inc:
+            if running_inc > best_inc:
+                best_inc = running_inc
+                best_cand = cands[cand_idx]
+            cand_idx += 1
 
-    if chosen_msgs is None or chosen_freed <= 0:
+        if best_cand <= 0 or best_inc < eff_min_yield:
+            continue
+
+        if lvl == 1:
+            cand_wms = (max(prev_wm1, best_cand), prev_wm2, prev_wm3)
+        elif lvl == 2:
+            cand_wms = (max(prev_wm1, best_cand), max(prev_wm2, best_cand), prev_wm3)
+        else:
+            n2 = max(prev_wm2, best_cand)
+            cand_wms = (max(prev_wm1, n2), n2, max(prev_wm3, best_cand))
+
+        if best_inc >= eff_clear_inc:
+            chosen_wms = cand_wms
+            chosen_inc = best_inc
+            break
+        if best_inc > fallback_inc:
+            fallback_wms = cand_wms
+            fallback_inc = best_inc
+
+    if chosen_wms is None:
+        chosen_wms = fallback_wms
+        chosen_inc = fallback_inc
+
+    if chosen_wms is None or chosen_inc < eff_min_yield:
         return body, 0, 0
 
-    state.compaction_watermarks.update(fp, chosen_wm, chosen_pl)
+    new_wm1, new_wm2, new_wm3 = chosen_wms
+    chosen_msgs, chosen_freed, chosen_count = _apply_compaction_levels(msgs, new_wm1, new_wm2, new_wm3)
+    if chosen_freed <= base_freed:
+        return body, 0, 0
+
+    state.compaction_watermarks.update_levels(fp, new_wm1, new_wm2, new_wm3)
     out = dict(body)
     out["messages"] = chosen_msgs
     state.metrics.inc("context_compactions", 1)
     state.log(
-        f"context-compact: freed {chosen_freed} chars across {chosen_count} old messages "
-        f"(watermark={chosen_wm}, pass={chosen_pl})"
+        f"context-compact: freed {chosen_freed} chars (+{chosen_freed - base_freed} inc) across {chosen_count} old messages "
+        f"(watermarks=({new_wm1},{new_wm2},{new_wm3}))"
     )
     return out, chosen_freed, chosen_count
 
@@ -2154,7 +2306,8 @@ def _first_match_int(pattern: re.Pattern, text: str) -> Optional[int]:
 
 
 def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[Dict[str, Any], bool]:
-    """Proactively compact above `effective_compact_token_limit` (210K in minimal mode or 92% of context_window) using live calibration & KV watermark pinning."""
+    """Proactively compact above `effective_compact_token_limit` (210K in minimal mode or 92% of context_window)
+    using live calibration, nested monotone KV watermarks (`wm1 >= wm2 >= wm3`), and min-yield pinning."""
     if not state.cfg.context_compact or not isinstance(body, dict):
         return body, False
     msgs = body.get("messages")
@@ -2162,36 +2315,41 @@ def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[
         return body, False
 
     tok_limit = state.cfg.effective_compact_token_limit
+    hard_limit = state.cfg.effective_compact_hard_overflow_tokens
     est_chars = estimate_prompt_chars(body)
     fp = conversation_fingerprint(msgs)
-    est_toks, eff_cpt = state.token_calibration.estimate_tokens(fp, est_chars)
-    char_limit = int(tok_limit * eff_cpt)
-    prev_wm, prev_pl = state.compaction_watermarks.get(fp)
+    prev_wm1, prev_wm2, prev_wm3 = state.compaction_watermarks.get_levels(fp)
 
     # Fast path: never compacted and still below effective_compact_token_limit
-    if prev_wm == 0 and est_toks <= tok_limit:
+    if prev_wm1 == 0:
+        est_toks, eff_cpt = state.token_calibration.estimate_tokens(fp, est_chars)
+        if est_toks <= tok_limit:
+            return body, False
+        char_limit = int(tok_limit * eff_cpt)
+        over_chars = max(0, max(est_chars - char_limit, int((est_toks - tok_limit) * eff_cpt)))
+        near_hard = est_toks >= hard_limit
+        min_yield = 1 if near_hard else state.cfg.context_compact_min_yield_chars
+        target = max(48000, over_chars + 48000)
+        compacted, freed, _ = compact_context(
+            body,
+            state,
+            target_free=target,
+            allow_second_pass=True,
+            min_yield_chars=min_yield,
+            min_clear_chars=over_chars,
+            include_tail=near_hard,
+        )
+        if freed > 0:
+            return compacted, True
+        state.metrics.inc("context_compaction_pins", 1)
         return body, False
 
-    # If a watermark is already pinned for this conversation, re-apply it deterministically first
-    # so turns t+1, t+2, ... send the BIT-EXACT SAME compacted prefix until another block accrues!
-    if prev_wm > 0:
-        eff_wm = min(prev_wm, len(msgs) - 8)
-        eff_pl = max(1, prev_pl)
-        reused_msgs, freed, _ = _apply_compaction_range(msgs, eff_wm, pass_level=eff_pl)
-        est_toks_after = max(0, est_toks - int(freed / eff_cpt))
-        if est_toks_after <= tok_limit:
-            if freed > 0:
-                out = dict(body)
-                out["messages"] = reused_msgs
-                state.metrics.inc("context_compaction_reuses", 1)
-                return out, True
-            return body, False
-        # Still above effective_compact_token_limit even with pinned watermark -> advance monotonically to next quantized block
-        over_chars = max(0, int((est_toks - tok_limit) * eff_cpt))
-        target = max(48000, over_chars + 48000)
-        compacted, adv_freed, _ = compact_context(body, state, target_free=target)
-        if adv_freed > 0:
-            return compacted, True
+    # Watermarks are already pinned for this conversation: re-apply them deterministically first
+    # so turns t+1, t+2, ... send the BIT-EXACT SAME compacted prefix until another >=min_yield block accrues!
+    reused_msgs, freed, _ = _apply_compaction_levels(msgs, prev_wm1, prev_wm2, prev_wm3)
+    reused_chars = max(0, est_chars - freed)
+    est_toks_after, eff_cpt = state.token_calibration.estimate_tokens(fp, reused_chars)
+    if est_toks_after <= tok_limit:
         if freed > 0:
             out = dict(body)
             out["messages"] = reused_msgs
@@ -2199,11 +2357,31 @@ def maybe_compact_proactive(body: Dict[str, Any], state: RuntimeState) -> Tuple[
             return out, True
         return body, False
 
-    # First time crossing effective_compact_token_limit
-    over_chars = max(0, max(est_chars - char_limit, int((est_toks - tok_limit) * eff_cpt)))
+    # Still above effective_compact_token_limit even with pinned watermarks -> try advancing a single
+    # nested monotone watermark level if it yields >= min_yield_chars (or >= 1 char near hard overflow).
+    over_chars = max(0, int((est_toks_after - tok_limit) * eff_cpt))
+    near_hard = est_toks_after >= hard_limit
+    min_yield = 1 if near_hard else state.cfg.context_compact_min_yield_chars
     target = max(48000, over_chars + 48000)
-    compacted, freed, _ = compact_context(body, state, target_free=target)
-    return compacted, freed > 0
+    compacted, adv_freed, _ = compact_context(
+        body,
+        state,
+        target_free=target,
+        allow_second_pass=True,
+        min_yield_chars=min_yield,
+        min_clear_chars=over_chars,
+        include_tail=near_hard,
+    )
+    if adv_freed > 0:
+        return compacted, True
+    # Below hard overflow and incremental yield < min_yield_chars: pin existing watermarks unchanged!
+    state.metrics.inc("context_compaction_pins", 1)
+    if freed > 0:
+        out = dict(body)
+        out["messages"] = reused_msgs
+        state.metrics.inc("context_compaction_reuses", 1)
+        return out, True
+    return body, False
 
 
 def clamp_reply_tokens_from_400(body: Dict[str, Any], raw_text: str, state: RuntimeState) -> Optional[Dict[str, Any]]:
@@ -2262,7 +2440,14 @@ def recover_from_400(
         ctx_win = max_len if max_len else state.cfg.context_window
         eff_ptok = ptok if ptok else ((ctx_win - avail) if avail is not None else 0)
         target_free = max(64000, max(16384, eff_ptok - (ctx_win - 16384)) * 4) if eff_ptok > 0 else 64000
-        compacted, freed, _ = compact_context(body, state, target_free=target_free, allow_second_pass=True)
+        compacted, freed, _ = compact_context(
+            body,
+            state,
+            target_free=target_free,
+            allow_second_pass=True,
+            min_yield_chars=1,
+            include_tail=True,
+        )
         if freed > 0:
             return compacted, True
     return None, False
@@ -8297,6 +8482,7 @@ def make_handler_class(state: RuntimeState):
                         "presubmit_audit_enable": state.cfg.presubmit_audit_enable,
                         "presubmit_spec_critique": state.cfg.presubmit_spec_critique,
                         "context_compact_token_limit": state.cfg.effective_compact_token_limit,
+                        "context_compact_min_yield_chars": state.cfg.context_compact_min_yield_chars,
                         "thinking_min_p": state.cfg.thinking_min_p,
                         "adaptive_floors": {
                             "explore": state.cfg.adaptive_floor_explore,

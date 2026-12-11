@@ -4895,6 +4895,180 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
         self.assertEqual(c_msgs[2]["content"], real_task)
         self.assertEqual(dp.conversation_fingerprint(c_msgs), fp_before)
 
+    def test_129_fix3_min_yield_pin_nested_watermarks_and_hard_overflow_safety(self):
+        # 1. Config env parsing for DUNNO_COMPACT_MIN_YIELD_CHARS and default 24000
+        orig = os.environ.get("DUNNO_COMPACT_MIN_YIELD_CHARS")
+        try:
+            os.environ["DUNNO_COMPACT_MIN_YIELD_CHARS"] = "32000"
+            cfg_env = dp.DunnoProxyConfig.from_env()
+            self.assertEqual(cfg_env.context_compact_min_yield_chars, 32000)
+            self.assertEqual(cfg_env.effective_compact_hard_overflow_tokens, 250000)
+        finally:
+            if orig is None:
+                os.environ.pop("DUNNO_COMPACT_MIN_YIELD_CHARS", None)
+            else:
+                os.environ["DUNNO_COMPACT_MIN_YIELD_CHARS"] = orig
+
+        # 2. BoundedWatermarkTracker enforces wm1 >= wm2 >= wm3 >= 0 monotonicity + backward-compatible get()
+        trk = dp.BoundedWatermarkTracker(maxsize=64)
+        self.assertEqual(trk.get_levels("k"), (0, 0, 0))
+        self.assertEqual(trk.get("k"), (0, 0))
+        self.assertEqual(trk.update_levels("k", 32, 0, 0), (32, 0, 0))
+        self.assertEqual(trk.get("k"), (32, 1))
+        self.assertEqual(trk.update_levels("k", 24, 16, 0), (32, 16, 0))  # monotonic wm1, nested wm2
+        self.assertEqual(trk.get("k"), (32, 2))
+        self.assertEqual(trk.update_levels("k", 16, 8, 40), (40, 40, 40))  # wm3 lifts wm2 & wm1 to preserve wm1>=wm2>=wm3
+        self.assertEqual(trk.get("k"), (40, 3))
+
+        # 3. Min-yield pin: above 210K trigger but below 250K hard overflow with < min_yield_chars available ->
+        #    MUST pin existing watermarks unchanged and preserve 100% bit-exact prefix (NO thrash rebuild!).
+        cfg = dp.DunnoProxyConfig(
+            profile="6000",
+            proxy_minimal_mode=True,
+            context_window=262144,
+            context_compact=True,
+            context_compact_min_yield_chars=24000,
+            verbose=False,
+        )
+        state = dp.RuntimeState(cfg)
+        task_spec = "TASK_INVARIANT_SPEC_HEAD " + ("spec detail " * 300) + " TASK_INVARIANT_SPEC_TAIL"
+        msgs = [
+            {"role": "system", "content": "SYS_FIX3"},
+            {"role": "user", "content": task_spec},
+        ]
+        # Build 32 short non-compactable messages (each <= 250 chars so none of level 1/2/3 can shed >= 24K)
+        # plus 1 bulky message at index 2 (40K chars) for the initial compaction at wm1=8.
+        msgs.append({"role": "tool", "tool_call_id": "bulk0", "content": "B" * 40000})
+        for i in range(31):
+            msgs.append({"role": "assistant", "content": "", "tool_calls": bash_tc(f"echo {i}", call_id=f"c{i}")})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": '{"returncode": 0, "output": "short"}'})
+
+        fp = dp.conversation_fingerprint(msgs)
+        body1 = {"messages": msgs, "tools": [BASH_TOOL]}
+        # Seed live calibration so prompt looks like 215,000 tokens (> 210K trigger, < 250K hard overflow)
+        state.token_calibration.record(fp, dp.estimate_prompt_chars(body1), 215000)
+        out1, did1 = dp.maybe_compact_proactive(body1, state)
+        self.assertTrue(did1)
+        self.assertEqual(state.compaction_watermarks.get_levels(fp), (8, 0, 0))
+        self.assertEqual(state.metrics.context_compactions, 1)
+        self.assertEqual(out1["messages"][1]["content"], task_spec)
+
+        # Next turn: add one small 4,000-char tool msg (yields ~2,100 chars < 24,000 min_yield) and keep
+        # calibrated tokens at 220,000 (> 210K trigger, < 250K hard overflow). Must PIN (8, 0, 0) unchanged!
+        msgs2 = list(msgs) + [
+            {"role": "assistant", "content": "", "tool_calls": bash_tc("ls -la", call_id="c_small")},
+            {"role": "tool", "tool_call_id": "c_small", "content": "S" * 4000},
+        ] + [
+            {"role": "assistant", "content": "", "tool_calls": bash_tc(f"true {j}", call_id=f"pad{j}")}
+            for j in range(10)
+        ]
+        body2 = {"messages": msgs2, "tools": [BASH_TOOL]}
+        _, base_freed2, _ = dp._apply_compaction_levels(msgs2, 8, 0, 0)
+        state.token_calibration.record(fp, dp.estimate_prompt_chars(body2) - base_freed2, 220000)
+        out2, did2 = dp.maybe_compact_proactive(body2, state)
+        self.assertTrue(did2)
+        self.assertEqual(state.compaction_watermarks.get_levels(fp), (8, 0, 0))  # PINNED!
+        self.assertEqual(state.metrics.context_compactions, 1)  # NO useless advance!
+        self.assertEqual(state.metrics.context_compaction_pins, 1)
+        self.assertEqual(out2["messages"][: len(msgs)], out1["messages"])  # 100% bit-exact prefix!
+
+        # 4. Hard-overflow safety fallback: once calibrated tokens hit >= 250K, min-yield pin yields to safety!
+        state.token_calibration.record(fp, dp.estimate_prompt_chars(body2) - base_freed2, 252000)
+        out3, did3 = dp.maybe_compact_proactive(body2, state)
+        self.assertTrue(did3)
+        self.assertGreater(state.compaction_watermarks.get_levels(fp)[0], 8)
+        self.assertEqual(state.metrics.context_compactions, 2)
+        self.assertEqual(out3["messages"][1]["content"], task_spec)
+
+        # 5. Nested escalation L1 -> L2 -> L3 squeezes ONLY the oldest quantized block while keeping recent history rich!
+        state_n = dp.RuntimeState(cfg)
+        nmsgs = [
+            {"role": "system", "content": "SYS_NEST"},
+            {"role": "user", "content": task_spec},
+        ]
+        # 40 turns = 80 messages: every tool output is 2,500 chars (NOT compactable at L1 min_len=3000,
+        # compactable at L2 min_len=1200->~760 chars freeing ~1740 chars/msg, and at L3 min_len=300->~260 chars!).
+        # Plus 1st 8 messages have stale reasoning (5000 chars each) so L1 fires first at wm1=8..16.
+        for i in range(40):
+            nmsgs.append({
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": ("R" * 7000) if i < 4 else "",
+                "tool_calls": bash_tc(f"cat f{i}.py", call_id=f"nc{i}"),
+            })
+            nmsgs.append({
+                "role": "tool",
+                "tool_call_id": f"nc{i}",
+                "content": f"OUT_{i:02d}_" + ("D" * 2480) + "_END",
+            })
+        nbody = {"messages": nmsgs, "tools": [BASH_TOOL]}
+        nfp = dp.conversation_fingerprint(nmsgs)
+
+        # Step A: Trigger L1 on stale reasoning -> advances wm1 only (wm2=0, wm3=0)
+        state_n.token_calibration.record(nfp, dp.estimate_prompt_chars(nbody), 218000)
+        nout1, ndid1 = dp.maybe_compact_proactive(nbody, state_n)
+        self.assertTrue(ndid1)
+        w1a, w2a, w3a = state_n.compaction_watermarks.get_levels(nfp)
+        self.assertGreater(w1a, 0)
+        self.assertEqual((w1a % 8, w2a, w3a), (0, 0, 0))
+        self.assertEqual(nout1["messages"][1]["content"], task_spec)
+
+        # Step B: L1 material is now exhausted! Push calibrated tokens > 210K -> MUST escalate to L2 over oldest block ONLY!
+        _, bf_a, _ = dp._apply_compaction_levels(nmsgs, w1a, w2a, w3a)
+        state_n.token_calibration.record(nfp, dp.estimate_prompt_chars(nbody) - bf_a, 218000)
+        nout2, ndid2 = dp.maybe_compact_proactive(nbody, state_n)
+        self.assertTrue(ndid2)
+        w1b, w2b, w3b = state_n.compaction_watermarks.get_levels(nfp)
+        self.assertGreaterEqual(w1b, w2b)
+        self.assertGreater(w2b, 0)
+        self.assertEqual(w2b % 8, 0)
+        self.assertEqual(w3b, 0)
+        self.assertLess(w2b, len(nmsgs) - 8)  # Did NOT re-elide the entire history!
+        self.assertEqual(nout2["messages"][1]["content"], task_spec)
+        # Verify an old tool msg inside [1, w2b) was compacted to L2, while a newer eligible msg >= w2b stayed verbatim!
+        self.assertIn("compacted", nout2["messages"][3]["content"])
+        self.assertNotIn("compacted", nout2["messages"][w2b + 1]["content"])
+
+        # Step C: Steady-state turn right after L2 advance -> 100% bit-exact prefix reuse!
+        nmsgs_next = list(nmsgs) + [
+            {"role": "assistant", "content": "", "tool_calls": bash_tc("git status", call_id="nc_next")},
+            {"role": "tool", "tool_call_id": "nc_next", "content": '{"returncode": 0, "output": "ok"}'},
+        ]
+        _, bf_b, _ = dp._apply_compaction_levels(nmsgs, w1b, w2b, w3b)
+        state_n.token_calibration.record(nfp, dp.estimate_prompt_chars(nbody) - bf_b, 195000)
+        nout2_reuse, ndid2_reuse = dp.maybe_compact_proactive({"messages": nmsgs_next, "tools": [BASH_TOOL]}, state_n)
+        self.assertTrue(ndid2_reuse)
+        self.assertEqual(state_n.compaction_watermarks.get_levels(nfp), (w1b, w2b, w3b))
+        self.assertEqual(nout2_reuse["messages"][: len(nmsgs)], nout2["messages"])
+
+        # Step D: Exhaust L2 across all eligible messages, then trigger again -> MUST escalate to L3 (tool call intact + first 200 chars)!
+        max_q = ((len(nmsgs) - 8) // 8) * 8
+        state_n.compaction_watermarks.update_levels(nfp, max_q, max_q, 0)
+        _, bf_l2full, _ = dp._apply_compaction_levels(nmsgs, max_q, max_q, 0)
+        state_n.token_calibration.record(nfp, dp.estimate_prompt_chars(nbody) - bf_l2full, 222000)
+        # Use 12K min_yield so L3 over ~30 msgs (~15K incremental chars) triggers cleanly
+        cfg_l3 = dp.DunnoProxyConfig(
+            profile="6000",
+            proxy_minimal_mode=True,
+            context_window=262144,
+            context_compact=True,
+            context_compact_min_yield_chars=12000,
+            verbose=False,
+        )
+        state_n.cfg = cfg_l3
+        nout3, ndid3 = dp.maybe_compact_proactive(nbody, state_n)
+        self.assertTrue(ndid3)
+        w1c, w2c, w3c = state_n.compaction_watermarks.get_levels(nfp)
+        self.assertGreaterEqual(w1c, w2c)
+        self.assertGreaterEqual(w2c, w3c)
+        self.assertGreater(w3c, 0)
+        self.assertEqual(w3c % 8, 0)
+        self.assertEqual(nout3["messages"][1]["content"], task_spec)
+        # Level-3 tool output keeps first 200 chars + marker (no tail), and preceding assistant tool_call is intact!
+        self.assertEqual(nout3["messages"][2]["tool_calls"], nmsgs[2]["tool_calls"])
+        self.assertTrue(nout3["messages"][3]["content"].startswith(nmsgs[3]["content"][:200]))
+        self.assertNotIn("_END", nout3["messages"][3]["content"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
