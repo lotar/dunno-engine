@@ -11,6 +11,7 @@ import http.client
 import http.server
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -119,6 +120,7 @@ class MockBackend:
         self._lock = threading.Lock()
         self.requests: List[Dict[str, Any]] = []
         self.cancelled_count = 0
+        self.cancelled = threading.Event()
         self._server = self._start()
 
     @property
@@ -162,28 +164,46 @@ class MockBackend:
 
                 spec = parent.handler(body, idx) if parent.handler else make_completion(content="FINAL_ANSWER: 42")
 
-                # Special SSE raw streaming spec: ("sse", [chunk_dicts_or_delays...])
-                if isinstance(spec, tuple) and spec[0] == "sse":
+                # Special SSE raw streaming spec: ("sse" | "sse_chunked", [chunk_dicts_or_delays_or_events...])
+                # threading.Event items block until set (deterministic barriers); callables are invoked.
+                if isinstance(spec, tuple) and spec[0] in ("sse", "sse_chunked"):
+                    chunked = spec[0] == "sse_chunked"
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
+                    if chunked:
+                        self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Connection", "close")
                     self.end_headers()
+
+                    def _w(raw: bytes) -> None:
+                        self.wfile.write((b"%x\r\n" % len(raw) + raw + b"\r\n") if chunked else raw)
+                        self.wfile.flush()
+
                     try:
                         for item in spec[1]:
                             if isinstance(item, (int, float)):
                                 time.sleep(float(item))
                                 continue
+                            if isinstance(item, threading.Event):
+                                item.wait(10)
+                                continue
+                            if callable(item):
+                                item()
+                                continue
                             if isinstance(item, bytes):
-                                self.wfile.write(item)
+                                _w(item)
                             elif item == "[DONE]":
-                                self.wfile.write(b"data: [DONE]\n\n")
+                                _w(b"data: [DONE]\n\n")
                             else:
-                                self.wfile.write(b"data: " + json.dumps(item).encode("utf-8") + b"\n\n")
+                                _w(b"data: " + json.dumps(item).encode("utf-8") + b"\n\n")
+                        if chunked:
+                            self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
                     except Exception:
                         with parent._lock:
                             parent.cancelled_count += 1
+                        parent.cancelled.set()
                     self.close_connection = True
                     return
 
@@ -5695,6 +5715,759 @@ class TestSlice1HygieneAndCompaction(unittest.TestCase):
             p.close()
             b.close()
 
+
+# ---------------------------------------------------------------------------
+# Live SSE Passthrough (minimal mode / -direct without loop guard)
+# ---------------------------------------------------------------------------
+
+def _sd(**delta: Any) -> Dict[str, Any]:
+    """Tiny upstream SSE delta frame (~40-60 bytes on the wire)."""
+    return {"choices": [{"index": 0, "delta": delta}]}
+
+
+def _sfin(reason: str) -> Dict[str, Any]:
+    return {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+
+
+_SUSAGE = {"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}}
+
+
+def _stc(args: str, *, name: str = "bash", call_id: str = "call_live") -> Dict[str, Any]:
+    fn: Dict[str, Any] = {"arguments": args}
+    if name:
+        fn["name"] = name
+    return _sd(tool_calls=[{"index": 0, "id": call_id, "type": "function", "function": fn}])
+
+
+class LiveSSEClient:
+    """Background SSE reader recording lines as they arrive, so tests can assert delivery ORDER vs backend barriers."""
+
+    def __init__(self, proxy: "RunningProxy", body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> None:
+        host, port = proxy.server.server_address
+        self.conn = http.client.HTTPConnection(host, port, timeout=20)
+        self.lines: List[str] = []
+        self.status: Optional[int] = None
+        self.headers: Dict[str, str] = {}
+        self.done = False
+        self.error: Optional[BaseException] = None
+        self._closing = False
+        self._sock: Optional[socket.socket] = None
+        self._cond = threading.Condition()
+        self._hdrs = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        self._hdrs.update(headers or {})
+        self._body = json.dumps(body).encode("utf-8")
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.conn.request("POST", "/v1/chat/completions", body=self._body, headers=self._hdrs)
+            self._sock = self.conn.sock  # getresponse() drops conn.sock on `Connection: close`
+            resp = self.conn.getresponse()
+            self.status = resp.status
+            self.headers = {k.lower(): v for k, v in resp.getheaders()}
+            while True:
+                ln = resp.readline()
+                if not ln:
+                    break
+                txt = ln.decode("utf-8", "replace").strip()
+                if txt:
+                    with self._cond:
+                        self.lines.append(txt)
+                        self._cond.notify_all()
+        except Exception as e:
+            if not self._closing:
+                self.error = e
+        finally:
+            with self._cond:
+                self.done = True
+                self._cond.notify_all()
+
+    def wait_for(self, pred: Callable[["LiveSSEClient"], Any], timeout: float = 10.0) -> bool:
+        with self._cond:
+            return bool(self._cond.wait_for(lambda: pred(self), timeout))
+
+    def wait_done(self, timeout: float = 15.0) -> bool:
+        return self.wait_for(lambda c: c.done, timeout)
+
+    def abort(self) -> None:
+        self._closing = True
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+    def close(self) -> None:
+        """Stop the reader (bounded join) and release the client socket."""
+        self.abort()
+        self.conn.close()
+        self._thread.join(5.0)
+
+    def chunks(self) -> List[Dict[str, Any]]:
+        out = []
+        for ln in list(self.lines):
+            if ln.startswith("data:") and ln[5:].strip() != "[DONE]":
+                try:
+                    out.append(json.loads(ln[5:].strip()))
+                except Exception:
+                    pass
+        return out
+
+    def deltas(self) -> List[Dict[str, Any]]:
+        return [((c.get("choices") or [{}])[0].get("delta") or {}) for c in self.chunks() if c.get("choices")]
+
+    def text(self, key: str) -> str:
+        return "".join(d.get(key) or "" for d in self.deltas())
+
+    def finishes(self) -> List[str]:
+        return [c["choices"][0]["finish_reason"] for c in self.chunks() if c.get("choices") and c["choices"][0].get("finish_reason")]
+
+
+def _live_proxy(b: MockBackend, **kw: Any) -> RunningProxy:
+    kw.setdefault("profile", "5090")
+    kw.setdefault("proxy_minimal_mode", True)
+    return RunningProxy(dp.DunnoProxyConfig(backend=b.url, engine_has_0079="1", **kw))
+
+
+def _big_msgs(tag: str) -> List[Dict[str, Any]]:
+    """Same oversize shape as test_135: forces a PENDING (uncommitted) proactive compaction watermark."""
+    msgs = [{"role": "system", "content": "SYS_SSE"}, {"role": "user", "content": f"live {tag}"}]
+    for i in range(22):
+        msgs.append({"role": "tool", "tool_call_id": f"s{i}", "content": f"S{i}_" + ("Z" * 35000)})
+    return msgs
+
+
+class TestLiveSSEPassthrough(unittest.TestCase):
+    def _sse(self, p: RunningProxy, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> LiveSSEClient:
+        c = LiveSSEClient(p, body, headers=headers)
+        self.addCleanup(c.close)  # runs even on failure (unittest's finally)
+        return c
+
+    def _assert_clean(self, c: LiveSSEClient, *, reasoning: str, content: str, finish: str, usage: bool = True) -> None:
+        self.assertIsNone(c.error)
+        self.assertEqual(c.status, 200, c.lines)
+        self.assertEqual(c.lines[-1], "data: [DONE]", c.lines)
+        self.assertEqual(sum(1 for ln in c.lines if ln == "data: [DONE]"), 1)
+        self.assertNotIn("event: error", c.lines)
+        ds = c.deltas()
+        self.assertEqual(sum(1 for d in ds if "role" in d), 1, ds)
+        self.assertEqual(ds[0], {"role": "assistant"})
+        self.assertEqual(c.text("reasoning_content"), reasoning)
+        self.assertEqual(c.text("content"), content)
+        self.assertEqual(c.finishes(), [finish])
+        if usage:
+            u_chunks = [ch for ch in c.chunks() if ch.get("choices") == [] and "usage" in ch]
+            self.assertEqual(len(u_chunks), 1, c.lines)
+            self.assertIsInstance(u_chunks[0].get("dunno_meta"), dict)
+
+    def test_139_live_sse_delivery_minimal_mode_close_and_chunked_tool_and_nontool(self):
+        for kind in ("sse", "sse_chunked"):
+            for tools in (None, [BASH_TOOL]):
+                with self.subTest(kind=kind, tools=bool(tools)):
+                    release = threading.Event()
+                    b = MockBackend(handler=lambda body, i, kind=kind, release=release: (kind, [
+                        _sd(role="assistant", reasoning_content="R1"), release,
+                        _sd(content="C2"), _sfin("stop"), _SUSAGE, "[DONE]",
+                    ]))
+                    p = _live_proxy(b)
+                    try:
+                        body: Dict[str, Any] = {
+                            "model": "Inkling", "messages": [{"role": "user", "content": "hi"}],
+                            "stream": True, "stream_options": {"include_usage": True},
+                        }
+                        if tools:
+                            body["tools"] = tools
+                        c = self._sse(p, body)
+                        # Chunk 1 reaches the client while the backend is still blocked before chunk 2.
+                        self.assertTrue(c.wait_for(lambda c: c.text("reasoning_content") == "R1", 5.0), c.lines)
+                        self.assertFalse(release.is_set())
+                        self.assertEqual(c.text("content"), "")
+                        self.assertEqual(c.headers.get("x-accel-buffering"), "no")
+                        release.set()
+                        self.assertTrue(c.wait_done())
+                        self._assert_clean(c, reasoning="R1", content="C2", finish="stop")
+                        u = [ch for ch in c.chunks() if ch.get("choices") == []][0]
+                        self.assertEqual(u["usage"]["completion_tokens"], 7)
+                        self.assertEqual(u["dunno_meta"]["mode"], "minimal")
+                        self.assertEqual(len(b.requests), 1)
+                    finally:
+                        release.set()
+                        p.close()
+                        b.close()
+
+    def test_140_live_inline_think_split_and_trailing_flush(self):
+        g1, g2 = threading.Event(), threading.Event()
+        b = MockBackend(handler=lambda body, i: ("sse", [
+            _sd(role="assistant", content="<thi"), _sd(content="nk>reasoning-part-one "), g1,
+            _sd(content="more</think>ANS1"), g2, _sd(content=" ANS2"), _sfin("stop"), "[DONE]",
+        ]))
+        p = _live_proxy(b)
+        try:
+            c = self._sse(p, {"model": "Inkling", "messages": [{"role": "user", "content": "q"}], "stream": True})
+            self.assertTrue(c.wait_for(lambda c: c.text("reasoning_content").startswith("reasoning-pa"), 5.0), c.lines)
+            self.assertEqual(c.text("content"), "")
+            self.assertFalse(g1.is_set())
+            g1.set()
+            self.assertTrue(c.wait_for(lambda c: c.text("content") == "ANS1", 5.0), c.lines)
+            self.assertEqual(c.text("reasoning_content"), "reasoning-part-one more")
+            self.assertFalse(g2.is_set())
+            g2.set()
+            self.assertTrue(c.wait_done())
+            self._assert_clean(c, reasoning="reasoning-part-one more", content="ANS1 ANS2", finish="stop", usage=False)
+        finally:
+            g1.set()
+            g2.set()
+            p.close()
+            b.close()
+
+        # Trailing splitter flush: held "<thi" prefix and unclosed <think> tail stream exactly once at the end.
+        for frames, exp_r, exp_c in (
+            ([_sd(content="<thi")], "", "<thi"),
+            ([_sd(content="<think>unclosed reasoning")], "unclosed reasoning", ""),
+        ):
+            with self.subTest(frames=frames):
+                b = MockBackend(handler=lambda body, i, frames=frames: ("sse", frames + [_sfin("stop"), "[DONE]"]))
+                p = _live_proxy(b)
+                try:
+                    c = self._sse(p, {"model": "Inkling", "messages": [{"role": "user", "content": "q"}], "stream": True})
+                    self.assertTrue(c.wait_done())
+                    self._assert_clean(c, reasoning=exp_r, content=exp_c, finish="stop", usage=False)
+                finally:
+                    p.close()
+                    b.close()
+
+    def test_141_live_reasoning_with_buffered_validated_tool_calls(self):
+        g1, g2 = threading.Event(), threading.Event()
+        b = MockBackend(handler=lambda body, i: ("sse", [
+            _sd(role="assistant", reasoning_content="plan: list files"), g1,
+            _stc('{"command": '), _sd(reasoning_content=" [args]"), g2,
+            _stc('"ls -la"}', name=""), _sfin("tool_calls"), _SUSAGE, "[DONE]",
+        ]))
+        p = _live_proxy(b)
+        try:
+            c = self._sse(p, {
+                "model": "Inkling", "messages": [{"role": "user", "content": "list"}], "tools": [BASH_TOOL],
+                "stream": True, "stream_options": {"include_usage": True},
+            })
+            self.assertTrue(c.wait_for(lambda c: c.text("reasoning_content") == "plan: list files", 5.0), c.lines)
+            self.assertFalse(g1.is_set())
+            g1.set()
+            # Marker arrives only after the proxy consumed tool_call frame 1 -> deterministic no-leak check.
+            self.assertTrue(c.wait_for(lambda c: c.text("reasoning_content").endswith(" [args]"), 5.0), c.lines)
+            self.assertFalse(any("tool_calls" in d for d in c.deltas()))  # partial tool_call never leaks
+            self.assertFalse(g2.is_set())
+            g2.set()
+            self.assertTrue(c.wait_done())
+            self._assert_clean(c, reasoning="plan: list files [args]", content="", finish="tool_calls")
+            tcs = [d["tool_calls"] for d in c.deltas() if "tool_calls" in d]
+            self.assertEqual(len(tcs), 1)
+            self.assertEqual(tcs[0][0]["id"], "call_live")
+            self.assertEqual(tcs[0][0]["function"]["name"], "bash")
+            self.assertEqual(json.loads(tcs[0][0]["function"]["arguments"]), {"command": "ls -la"})
+        finally:
+            g1.set()
+            g2.set()
+            p.close()
+            b.close()
+
+    def test_142_pre_delta_failures_still_retry_even_after_keepalive(self):
+        # (a) Hollow stream AFTER a keepalive tick -> 1x retry streams cleanly.
+        tick_seen = threading.Event()
+
+        def _hollow_then_ok(body, i):
+            if i == 0:
+                return ("sse", [tick_seen, _sfin("stop"), "[DONE]"])
+            return ("sse", [_sd(role="assistant", content="RECOVERED"), _sfin("stop"), "[DONE]"])
+
+        b = MockBackend(handler=_hollow_then_ok)
+        p = _live_proxy(b, sse_early_headers_sec=0.05, upstream_retry_once=True)
+        try:
+            c = self._sse(p, {"model": "Inkling", "messages": [{"role": "user", "content": "q"}], "stream": True})
+            self.assertTrue(c.wait_for(lambda c: ": dunno-proxy" in c.lines, 5.0), c.lines)
+            tick_seen.set()
+            self.assertTrue(c.wait_done())
+            self._assert_clean(c, reasoning="", content="RECOVERED", finish="stop", usage=False)
+            self.assertEqual(len(b.requests), 2)
+            self.assertEqual(p.state.metrics.snapshot()["hollow_retries"], 1)
+        finally:
+            tick_seen.set()
+            p.close()
+            b.close()
+
+        # (b) Pure tool-call turn with truncated JSON (0 prior reasoning/content) -> 502 + 1x retry recovers.
+        def _trunc_then_ok(body, i):
+            if i == 0:
+                return ("sse", [_stc('{"command": "pyt')])
+            return ("sse", [_stc('{"command": "git status"}'), _sfin("tool_calls"), "[DONE]"])
+
+        b = MockBackend(handler=_trunc_then_ok)
+        p = _live_proxy(b, upstream_retry_once=True)
+        try:
+            c = self._sse(p, {"model": "Inkling", "messages": [{"role": "user", "content": "q"}], "tools": [BASH_TOOL], "stream": True})
+            self.assertTrue(c.wait_done())
+            self.assertEqual(len(b.requests), 2)
+            tcs = [d["tool_calls"] for d in c.deltas() if "tool_calls" in d]
+            self.assertEqual(len(tcs), 1)
+            self.assertEqual(json.loads(tcs[0][0]["function"]["arguments"]), {"command": "git status"})
+            self.assertEqual(c.finishes(), ["tool_calls"])
+            self.assertEqual(c.lines[-1], "data: [DONE]")
+        finally:
+            p.close()
+            b.close()
+
+        # (c) Same truncation with retry disabled -> error, no tool_calls, no [DONE], watermark uncommitted.
+        b = MockBackend(handler=lambda body, i: ("sse", [_stc('{"command": "pyt')]))
+        p = _live_proxy(b, upstream_retry_once=False)
+        try:
+            msgs = _big_msgs("pre-delta-trunc")
+            fp = dp.conversation_fingerprint(msgs, attempt_id="live-pre-trunc")
+            c = self._sse(
+                p, {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL], "stream": True},
+                headers={"X-Dunno-Attempt-Id": "live-pre-trunc"},
+            )
+            self.assertTrue(c.wait_done())
+            self.assertTrue(c.status == 502 or "event: error" in c.lines, (c.status, c.lines))
+            self.assertIn("truncated_tool_call_stream", "\n".join(c.lines))
+            self.assertFalse(any("tool_calls" in d for d in c.deltas()))
+            self.assertNotIn("data: [DONE]", c.lines)
+            self.assertEqual(len(b.requests), 1)
+            self.assertEqual(p.state.compaction_watermarks.get_levels(fp), (0, 0, 0))
+        finally:
+            p.close()
+            b.close()
+
+    def test_143_mid_stream_failure_never_retries_splices_or_commits(self):
+        variants = {
+            "truncated_tool_call": [_sd(role="assistant", reasoning_content="thinking"), _stc('{"command": "pyt')],
+            "sse_error": [_sd(role="assistant", content="partial"), {"error": {"message": "service unavailable", "status": 503}}],
+            "dropped_mid_frame": [_sd(role="assistant", content="partial"), b'data: {"choices":[{"delta":{"content":"cu'],
+            # Would be clamp-recoverable via recover_from_400 if no delta had been emitted yet.
+            "sse_error_recoverable_400": [_sd(role="assistant", content="partial"), {"error": {"message": (
+                "maximum context length is 262144 tokens, prompt has 259500 tokens, request at most 2644 reply tokens"
+            )}}],
+        }
+        for name, frames in variants.items():
+            with self.subTest(variant=name):
+                b = MockBackend(handler=lambda body, i, frames=frames: ("sse", frames))
+                b2 = MockBackend(handler=lambda body, i: ("sse", [_sd(content="SECONDARY"), _sfin("stop"), "[DONE]"]))
+                p = _live_proxy(b, profile="6000", secondary_backend=b2.url, upstream_retry_once=True)
+                try:
+                    msgs = _big_msgs(name)
+                    aid = f"live-mid-{name}"
+                    fp = dp.conversation_fingerprint(msgs, attempt_id=aid)
+                    c = self._sse(
+                        p, {"model": "Inkling", "messages": msgs, "tools": [BASH_TOOL], "stream": True, "max_tokens": 32768},
+                        headers={"X-Dunno-Attempt-Id": aid},
+                    )
+                    self.assertTrue(c.wait_done())
+                    self.assertEqual(c.status, 200)
+                    self.assertIn("event: error", c.lines)
+                    self.assertNotIn("data: [DONE]", c.lines)
+                    self.assertFalse(any("tool_calls" in d for d in c.deltas()))
+                    self.assertEqual(sum(1 for d in c.deltas() if "role" in d), 1)
+                    self.assertEqual(c.text("reasoning_content") + c.text("content"), "thinking" if name == "truncated_tool_call" else "partial")
+                    self.assertNotIn("SECONDARY", c.text("content"))
+                    self.assertEqual(len(b.requests), 1)
+                    self.assertEqual(len(b2.requests), 0)
+                    self.assertEqual(p.state.compaction_watermarks.get_levels(fp), (0, 0, 0))
+                finally:
+                    p.close()
+                    b.close()
+                    b2.close()
+
+        # Control: the same oversize live stream that SUCCEEDS commits its pending watermark (proves the setup compacts).
+        b = MockBackend(handler=lambda body, i: ("sse", [_sd(role="assistant", content="ok"), _sfin("stop"), "[DONE]"]))
+        p = _live_proxy(b, profile="6000", upstream_retry_once=True)
+        try:
+            msgs = _big_msgs("control")
+            fp = dp.conversation_fingerprint(msgs, attempt_id="live-mid-control")
+            c = self._sse(p, {"model": "Inkling", "messages": msgs, "stream": True}, headers={"X-Dunno-Attempt-Id": "live-mid-control"})
+            self.assertTrue(c.wait_done())
+            self._assert_clean(c, reasoning="", content="ok", finish="stop", usage=False)
+            self.assertNotEqual(p.state.compaction_watermarks.get_levels(fp), (0, 0, 0))
+        finally:
+            p.close()
+            b.close()
+
+    def test_144_client_disconnect_mid_stream_cancels_upstream(self):
+        release = threading.Event()
+        tail: List[Any] = []
+        for _ in range(400):
+            tail += [_sd(content="."), 0.02]
+        b = MockBackend(handler=lambda body, i: ("sse", [_sd(role="assistant", content="first"), release] + tail + [_sfin("stop"), "[DONE]"]))
+        p = _live_proxy(b, upstream_retry_once=True)
+        try:
+            c = self._sse(p, {"model": "Inkling", "messages": [{"role": "user", "content": "q"}], "stream": True})
+            self.assertTrue(c.wait_for(lambda c: c.text("content") == "first", 5.0), c.lines)
+            c.abort()
+            release.set()
+            # Upstream socket is torn down long before the ~8 s scripted stream could finish on its own.
+            self.assertTrue(b.cancelled.wait(5.0))
+            self.assertEqual(len(b.requests), 1)
+        finally:
+            release.set()
+            p.close()
+            b.close()
+
+    def test_145_buffered_paths_unchanged_and_direct_without_loop_guard_streams(self):
+        cases = [
+            ("consensus_mode", {"proxy_minimal_mode": False, "nontool_py_tool": False}, "Inkling", False),
+            ("direct_loop_guard_on", {"loop_guard": True}, "Inkling-direct", False),
+            ("direct_loop_guard_off", {"loop_guard": False}, "Inkling-direct", True),
+        ]
+        for name, kw, model, live in cases:
+            with self.subTest(case=name):
+                release = threading.Event()
+                b = MockBackend(handler=lambda body, i, release=release: ("sse", [
+                    _sd(role="assistant", reasoning_content="R1"), release, _sd(content="C2"), _sfin("stop"), "[DONE]",
+                ]))
+                p = _live_proxy(b, **kw)
+                try:
+                    c = self._sse(p, {"model": model, "messages": [{"role": "user", "content": "hi"}], "stream": True})
+                    if live:
+                        self.assertTrue(c.wait_for(lambda c: c.text("reasoning_content") == "R1", 5.0), c.lines)
+                        self.assertFalse(release.is_set())
+                    else:
+                        self.assertFalse(c.wait_for(lambda c: bool(c.deltas()), 0.5), c.lines)
+                    release.set()
+                    self.assertTrue(c.wait_done())
+                    self.assertEqual(c.lines[-1], "data: [DONE]")
+                    self.assertEqual(sum(1 for d in c.deltas() if "role" in d), 1)
+                    self.assertIn("C2", c.text("content"))
+                    if name != "consensus_mode":
+                        self._assert_clean(c, reasoning="R1", content="C2", finish="stop", usage=False)
+                finally:
+                    release.set()
+                    p.close()
+                    b.close()
+
+    def test_146_non_sse_json_upstream_fallback_replays_without_dup(self):
+        long_c = ("X" * 1000) + "END"
+        b = MockBackend(handler=lambda body, i: make_completion(content=long_c, reasoning="json reasoning"))
+        p = _live_proxy(b)
+        try:
+            c = self._sse(p, {
+                "model": "Inkling", "messages": [{"role": "user", "content": "q"}],
+                "stream": True, "stream_options": {"include_usage": True},
+            })
+            self.assertTrue(c.wait_done())
+            self._assert_clean(c, reasoning="json reasoning", content=long_c, finish="stop")
+            self.assertEqual(len(b.requests), 1)
+        finally:
+            p.close()
+            b.close()
+
+
+    def test_147_cancel_during_trailing_flush_or_json_fallback_never_commits_watermark(self):
+        """Defect #1: a client write failure on the LAST (trailing-flush) delta, or a cancel right before the
+        JSON-fallback commit, must return 499 and leave the pending compaction watermark uncommitted."""
+        cfg: Dict[str, Any] = dict(profile="5090", engine_has_0079="1", proxy_minimal_mode=True, verbose=False)
+
+        def _run(b: MockBackend, aid: str, fail_on: Optional[Tuple[str, str]]) -> Tuple[int, Tuple[int, int, int]]:
+            state = dp.RuntimeState(dp.DunnoProxyConfig(backend=b.url, **cfg))
+            cg = dp.CancelGroup()
+
+            def _write(d: Dict[str, Any]) -> None:  # mirrors do_POST emit(): write error -> cancel upstream
+                try:
+                    if fail_on is not None and d.get(fail_on[0]) == fail_on[1]:
+                        raise BrokenPipeError("client gone")
+                except Exception:
+                    cg.cancel()
+
+            msgs = _big_msgs(aid)
+            fp = dp.conversation_fingerprint(msgs, attempt_id=aid)
+            code, _ = dp.handle_minimal_request(
+                {"model": "Inkling", "messages": msgs}, "Inkling", "", state,
+                attempt_id=aid, on_delta=dp.LiveDeltaSink(_write), cancel_group=cg,
+            )
+            return code, state.compaction_watermarks.get_levels(fp)
+
+        # Trailing splitter flush pieces: held "<thi" prefix -> content; unclosed <think> tail "asoning" -> reasoning.
+        for frame, fail_on in (
+            (_sd(role="assistant", content="<thi"), ("content", "<thi")),
+            (_sd(role="assistant", content="<think>unclosed reasoning"), ("reasoning_content", "asoning")),
+        ):
+            with self.subTest(flush=fail_on):
+                b = MockBackend(handler=lambda body, i, frame=frame: ("sse", [frame, _sfin("stop"), "[DONE]"]))
+                try:
+                    code, levels = _run(b, f"flush-{fail_on[0]}", fail_on)
+                    self.assertEqual(code, 499)
+                    self.assertEqual(levels, (0, 0, 0))
+                    ok_code, ok_levels = _run(b, f"flush-ok-{fail_on[0]}", None)  # control: same stream commits
+                    self.assertEqual(ok_code, 200)
+                    self.assertNotEqual(ok_levels, (0, 0, 0))
+                finally:
+                    b.close()
+
+        # JSON (non-SSE) upstream fallback: cancel lands after the body was read, right before the commit.
+        b = MockBackend(handler=lambda body, i: make_completion(content="JSON_OK"))
+        try:
+            real_hollow = dp._is_hollow_completion
+            state = dp.RuntimeState(dp.DunnoProxyConfig(backend=b.url, **cfg))
+            cg = dp.CancelGroup()
+
+            def _cancel_then_check(obj: Any) -> Tuple[bool, str]:
+                cg.cancel()
+                return real_hollow(obj)
+
+            msgs = _big_msgs("json-fallback")
+            fp = dp.conversation_fingerprint(msgs, attempt_id="json-fallback")
+            with mock.patch.object(dp, "_is_hollow_completion", side_effect=_cancel_then_check):
+                code, _ = dp.handle_minimal_request(
+                    {"model": "Inkling", "messages": msgs}, "Inkling", "", state,
+                    attempt_id="json-fallback", on_delta=dp.LiveDeltaSink(lambda d: None), cancel_group=cg,
+                )
+            self.assertEqual(code, 499)
+            self.assertEqual(len(b.requests), 1)
+            self.assertEqual(state.compaction_watermarks.get_levels(fp), (0, 0, 0))
+
+            # Control: same JSON fallback without a cancel returns 200 and commits the pending watermark.
+            msgs_ok = _big_msgs("json-fallback-ok")
+            fp_ok = dp.conversation_fingerprint(msgs_ok, attempt_id="json-fallback-ok")
+            ok_code, ok_j = dp.handle_minimal_request(
+                {"model": "Inkling", "messages": msgs_ok}, "Inkling", "", state,
+                attempt_id="json-fallback-ok", on_delta=dp.LiveDeltaSink(lambda d: None), cancel_group=dp.CancelGroup(),
+            )
+            self.assertEqual(ok_code, 200)
+            self.assertEqual(ok_j["choices"][0]["message"]["content"], "JSON_OK")
+            self.assertEqual(state.compaction_watermarks.get_levels(fp_ok), (8, 0, 0))
+        finally:
+            b.close()
+
+    def test_148_cancel_interrupts_blocked_upstream_read_close_and_chunked(self):
+        """Defect #2: http.client detaches `conn.sock` on `Connection: close`; cancel must still unblock a
+        blocked upstream readline() promptly, while the backend is STILL holding the next chunk."""
+        for kind in ("sse", "sse_chunked"):
+            with self.subTest(kind=kind):
+                hold, probe_hold = threading.Event(), threading.Event()
+                b = MockBackend(handler=lambda body, i, kind=kind, hold=hold, probe_hold=probe_hold: (
+                    (kind, [_sd(content="x"), probe_hold, "[DONE]"]) if body.get("probe")
+                    else (kind, [_sd(role="assistant", content="first"), hold, _sfin("stop"), "[DONE]"])
+                ))
+                try:
+                    # Precondition: the stdlib really detaches conn.sock for this response shape.
+                    host, port = b._server.server_address
+                    conn = http.client.HTTPConnection(host, port, timeout=10)
+                    conn.request("POST", "/v1/chat/completions", body=b'{"probe": true}', headers={"Content-Type": "application/json"})
+                    r = conn.getresponse()
+                    self.assertIsNone(conn.sock)
+                    probe_hold.set()
+                    r.read()
+                    r.close()
+
+                    state = dp.RuntimeState(dp.DunnoProxyConfig(profile="5090", backend=b.url, engine_has_0079="1", verbose=False))
+                    cg = dp.CancelGroup()
+                    res: Dict[str, Any] = {}
+                    rl = {"started": 0, "returned": 0, "at_first": -1}
+                    rl_cond = threading.Condition()
+                    real_readline = http.client.HTTPResponse.readline
+
+                    def _tracked_readline(resp_self: Any, *a: Any, **kw: Any) -> bytes:
+                        with rl_cond:
+                            rl["started"] += 1
+                            rl_cond.notify_all()
+                        try:
+                            return real_readline(resp_self, *a, **kw)
+                        finally:
+                            with rl_cond:
+                                rl["returned"] += 1
+                                rl_cond.notify_all()
+
+                    def _on_first(d: Dict[str, Any]) -> None:
+                        if d.get("content") == "first":
+                            with rl_cond:
+                                rl["at_first"] = rl["started"]
+                                rl_cond.notify_all()
+
+                    def _collect() -> None:
+                        res["r"] = dp.upstream_stream_collect(
+                            b.url, "/v1/chat/completions", {"model": "m", "messages": []}, "", state,
+                            cancel_group=cg, allow_loop_guard=False, on_delta=dp.LiveDeltaSink(_on_first),
+                        )
+
+                    with mock.patch.object(http.client.HTTPResponse, "readline", _tracked_readline):
+                        th = threading.Thread(target=_collect, daemon=True)
+                        th.start()
+                        # Read k returned the "first" frame, read k+1 the blank separator; read k+2 is blocked on `hold`.
+                        with rl_cond:
+                            self.assertTrue(rl_cond.wait_for(
+                                lambda: rl["at_first"] > 0 and rl["started"] == rl["at_first"] + 2
+                                and rl["returned"] == rl["started"] - 1, 5.0), rl)
+                        t0 = time.time()
+                        cg.cancel()
+                        th.join(5.0)
+                    self.assertFalse(th.is_alive())
+                    self.assertLess(time.time() - t0, 5.0)
+                    self.assertFalse(hold.is_set())  # terminated while upstream was still blocked
+                    self.assertEqual(res["r"][0], 499)
+                finally:
+                    hold.set()
+                    probe_hold.set()
+                    b.close()
+
+    def test_149_cancel_between_register_and_request_never_reconnects_or_posts(self):
+        """Defect #2b: a cancel racing register() must never let the POST go out (no auto_open reconnect)."""
+
+        def _full_cancel(cg: dp.CancelGroup, conn: Any) -> None:
+            cg.cancel()
+
+        def _cancel_paused_before_shutdown(cg: dp.CancelGroup, conn: Any) -> None:
+            # cancel() frozen right after event.set() + clearing _conns, BEFORE any transport shutdown.
+            with cg._lock:
+                cg.event.set()
+                entries = list(cg._conns.values())
+                cg._conns.clear()
+            for handle, is_dup in entries:
+                if is_dup:
+                    handle.close()  # release the dup only; the live socket stays fully usable
+
+        def _sock_cleared_no_cancel(cg: dp.CancelGroup, conn: Any) -> None:
+            conn.close()  # conn.sock -> None; with auto_open=0 request() must NOT reconnect
+
+        for name, hook, exp_code in (
+            ("full_cancel", _full_cancel, 499),
+            ("cancel_paused_before_shutdown", _cancel_paused_before_shutdown, 499),
+            ("auto_open_disabled", _sock_cleared_no_cancel, 502),
+        ):
+            with self.subTest(case=name):
+                b = MockBackend(handler=lambda body, i: ("sse", [_sd(content="SHOULD_NOT_RUN"), _sfin("stop"), "[DONE]"]))
+                try:
+                    state = dp.RuntimeState(dp.DunnoProxyConfig(profile="5090", backend=b.url, engine_has_0079="1", verbose=False))
+                    cg = dp.CancelGroup()
+                    real_register = cg.register
+
+                    def _register_then_hook(conn: Any, sock: Any = None, cg=cg, hook=hook, real_register=real_register) -> bool:
+                        ok = real_register(conn, sock)
+                        hook(cg, conn)
+                        return ok
+
+                    cg.register = _register_then_hook  # type: ignore[method-assign]
+                    code, j = dp.upstream_stream_collect(
+                        b.url, "/v1/chat/completions", {"model": "m", "messages": []}, "", state,
+                        cancel_group=cg, allow_loop_guard=False,
+                    )
+                    self.assertEqual(code, exp_code, j)
+                    if exp_code == 499:
+                        self.assertEqual(j, {"cancelled": True})
+                    else:
+                        self.assertEqual(j["error"]["type"], "upstream_exception")
+                    self.assertEqual(len(b.requests), 0)
+                    self.assertEqual(cg._conns, {})
+                finally:
+                    b.close()
+
+    def test_150_cancel_group_dup_fd_shutdown_never_clears_sslobj_or_leaks_fds(self):
+        """R2 #1: cancel shuts the TCP transport via a private dup fd: SSLSocket.shutdown() (which clears
+        `_sslobj` -> plaintext send fallback) is never called, and every dup fd is released."""
+
+        class _SSLLikeSock(socket.socket):
+            """socket subclass carrying an `_sslobj` sentinel; its own shutdown() must never be used."""
+            _sslobj: Any = "SSL_SENTINEL"
+            own_shutdown_calls = 0
+
+            def shutdown(self, how: int) -> None:
+                type(self).own_shutdown_calls += 1
+                self._sslobj = None  # what ssl.SSLSocket.shutdown() does first
+                super().shutdown(how)
+
+        def _nfds() -> int:
+            return len(os.listdir("/dev/fd"))
+
+        def _pair() -> Tuple["_SSLLikeSock", socket.socket]:
+            a, peer = socket.socketpair()
+            s = _SSLLikeSock(a.family, a.type, a.proto, fileno=a.detach())
+            s._sslobj = "SSL_SENTINEL"
+            return s, peer
+
+        conn_key = object()
+
+        # (a) register -> cancel: peer is unblocked by the transport shutdown; _sslobj intact; dup closed.
+        s, peer = _pair()
+        try:
+            base = _nfds()
+            cg = dp.CancelGroup()
+            self.assertTrue(cg.register(conn_key, s))
+            handle, is_dup = cg._conns[conn_key]
+            self.assertTrue(is_dup)
+            self.assertNotEqual(handle.fileno(), s.fileno())
+            self.assertEqual(_nfds(), base + 1)
+            got: Dict[str, Any] = {}
+            unblocked = threading.Event()
+
+            def _reader() -> None:
+                got["data"] = peer.recv(16)  # blocks until the transport is shut down
+                unblocked.set()
+
+            threading.Thread(target=_reader, daemon=True).start()
+            cg.cancel()
+            self.assertTrue(unblocked.wait(5.0))
+            self.assertEqual(got["data"], b"")
+            self.assertEqual(s._sslobj, "SSL_SENTINEL")
+            self.assertEqual(_SSLLikeSock.own_shutdown_calls, 0)
+            self.assertEqual(handle.fileno(), -1)
+            self.assertGreaterEqual(s.fileno(), 0)  # caller's socket is NOT closed by cancel()
+            cg.unregister(conn_key)
+            self.assertEqual(_nfds(), base)
+        finally:
+            s.close()
+            peer.close()
+
+        # (b) register -> unregister: dup released, NO shutdown, original socket still usable.
+        s, peer = _pair()
+        try:
+            base = _nfds()
+            cg = dp.CancelGroup()
+            self.assertTrue(cg.register(conn_key, s))
+            self.assertEqual(_nfds(), base + 1)
+            handle, is_dup = cg._conns[conn_key]  # hold a ref so GC cannot mask a missing explicit close
+            self.assertTrue(is_dup)
+            cg.unregister(conn_key)
+            self.assertEqual(handle.fileno(), -1)
+            self.assertEqual(_nfds(), base)
+            s.sendall(b"still-open")
+            self.assertEqual(peer.recv(16), b"still-open")
+            self.assertEqual(s._sslobj, "SSL_SENTINEL")
+            self.assertEqual(_SSLLikeSock.own_shutdown_calls, 0)
+        finally:
+            s.close()
+            peer.close()
+
+        # (c) register on an already-cancelled group: False, transport shut down, no dup, _sslobj intact.
+        s, peer = _pair()
+        try:
+            base = _nfds()
+            cg = dp.CancelGroup()
+            cg.cancel()
+            self.assertFalse(cg.register(conn_key, s))
+            self.assertEqual(cg._conns, {})
+            self.assertEqual(_nfds(), base)
+            self.assertEqual(peer.recv(16), b"")  # shut down at transport level
+            self.assertEqual(s._sslobj, "SSL_SENTINEL")
+            self.assertEqual(_SSLLikeSock.own_shutdown_calls, 0)
+            self.assertGreaterEqual(s.fileno(), 0)
+        finally:
+            s.close()
+            peer.close()
+
+        # (d) collector lifecycle: a full live stream leaves no leaked fd behind.
+        b = MockBackend(handler=lambda body, i: ("sse", [_sd(role="assistant", content="ok"), _sfin("stop"), "[DONE]"]))
+        try:
+            state = dp.RuntimeState(dp.DunnoProxyConfig(profile="5090", backend=b.url, engine_has_0079="1", verbose=False))
+            dp.upstream_stream_collect(b.url, "/v1/chat/completions", {"model": "m", "messages": []}, "", state)  # warm-up
+            base = _nfds()
+            cg = dp.CancelGroup()
+            code, j = dp.upstream_stream_collect(
+                b.url, "/v1/chat/completions", {"model": "m", "messages": []}, "", state,
+                cancel_group=cg, allow_loop_guard=False, on_delta=dp.LiveDeltaSink(lambda d: None),
+            )
+            self.assertEqual(code, 200, j)
+            self.assertEqual(cg._conns, {})
+            self.assertEqual(_nfds(), base)
+        finally:
+            b.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

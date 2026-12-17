@@ -3298,55 +3298,100 @@ def _tail_from_parts(parts: List[str], max_chars: int = 3000) -> str:
 # ---------------------------------------------------------------------------
 
 class CancelGroup:
-    """Coordinates instant TCP socket teardown of straggler parallel upstream lanes."""
+    """Coordinates instant TCP socket teardown of straggler parallel upstream lanes.
+
+    Keeps a DUPLICATE fd of each lane's raw socket: `http.client` detaches `conn.sock` once a
+    `Connection: close` response starts, so shutting down `conn.sock` alone cannot interrupt a blocked
+    `readline()`. Cancel shuts the TCP transport down through that private dup, which (a) never calls
+    `SSLSocket.shutdown()` (it clears `_sslobj` first, so a concurrent `send()` could fall back to plaintext)
+    and (b) can never hit an unrelated socket that reused a closed fd number.
+    """
 
     def __init__(self) -> None:
         self.event = threading.Event()
         self._lock = threading.Lock()
-        self._conns: Set[Any] = set()
+        self._conns: Dict[Any, Tuple[Any, bool]] = {}  # conn -> (transport handle, handle_is_our_dup)
 
     def is_set(self) -> bool:
         return self.event.is_set()
 
-    def register(self, conn: Any) -> bool:
+    @staticmethod
+    def _shutdown_transport(sock: Any) -> None:
+        """TCP-level `shutdown(SHUT_RDWR)`; on an `SSLSocket` bypasses `SSLSocket.shutdown()` (keeps `_sslobj`)."""
+        if sock is None:
+            return
+        try:
+            if isinstance(sock, socket.socket):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            else:
+                sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _dup_transport_sock(sock: Any) -> Tuple[Any, bool]:
+        if isinstance(sock, socket.socket) and hasattr(socket, "fromfd"):
+            try:
+                fd = sock.fileno()
+                if fd >= 0:
+                    return socket.fromfd(fd, sock.family, sock.type, sock.proto), True
+            except Exception:
+                pass
+        return sock, False
+
+    def register(self, conn: Any, sock: Any = None) -> bool:
+        s = sock if sock is not None else getattr(conn, "sock", None)
         with self._lock:
-            if self.event.is_set():
-                self._close_conn(conn)
-                return False
-            self._conns.add(conn)
-            return True
+            if not self.event.is_set():
+                self._conns[conn] = self._dup_transport_sock(s)  # dup(2): ~1 us, non-blocking
+                return True
+        # Already cancelled: shutdown only; the owning collector closes conn/resp in its `finally`.
+        self._shutdown_transport(s)
+        return False
 
     def unregister(self, conn: Any) -> None:
         with self._lock:
-            self._conns.discard(conn)
+            entry = self._conns.pop(conn, None)
+        if entry is not None and entry[1]:
+            try:
+                entry[0].close()  # release our dup only (no shutdown on a normal finish)
+            except Exception:
+                pass
 
     @staticmethod
-    def _close_conn(conn: Any) -> None:
-        try:
-            s = getattr(conn, "sock", None)
-            if s is not None:
-                try:
-                    s.shutdown(socket.SHUT_RDWR)
-                except Exception:
-                    pass
+    def _close_conn(conn: Any, sock: Any = None, *, close_conn: bool = True) -> None:
+        """Same-thread teardown: transport shutdown (never clears `_sslobj`), then close when `close_conn`."""
+        socks = [sock]
+        cur = getattr(conn, "sock", None)
+        if cur is not None and cur is not sock:
+            socks.append(cur)
+        for s in socks:
+            if s is None:
+                continue
+            CancelGroup._shutdown_transport(s)
+            if close_conn:
                 try:
                     s.close()
                 except Exception:
                     pass
-        except Exception:
-            pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if close_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def cancel(self) -> None:
         with self._lock:
             self.event.set()
-            conns = list(self._conns)
+            items = list(self._conns.values())
             self._conns.clear()
-        for conn in conns:
-            self._close_conn(conn)
+        for handle, is_dup in items:
+            self._shutdown_transport(handle)
+            if is_dup:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
 
 def _open_conn(base_url: str, timeout: float) -> Tuple[http.client.HTTPConnection, str]:
@@ -3468,6 +3513,30 @@ def _split_inline_think_message(msg: Dict[str, Any]) -> None:
         msg["content"] = ""
 
 
+class LiveDeltaSink:
+    """Live SSE passthrough sink for single-sample paths (minimal mode, `-direct` without loop guard).
+
+    `emitted` flips True on the FIRST real delta attempt (before the write, so a partial write still
+    counts); from then on every retry / failover is skipped so two completions are never spliced.
+    """
+
+    def __init__(self, write: Callable[[Dict[str, Any]], None]) -> None:
+        self._write = write
+        self.emitted = False
+
+    def send(self, key: str, piece: str, role: str = "assistant") -> None:
+        if not piece:
+            return
+        if not self.emitted:
+            self.emitted = True
+            self._write({"role": role})
+        self._write({key: piece})
+
+
+def _live_emitted(on_delta: Optional[LiveDeltaSink]) -> bool:
+    return on_delta is not None and on_delta.emitted
+
+
 def upstream_stream_collect(
     base_url: str,
     path: str,
@@ -3485,6 +3554,7 @@ def upstream_stream_collect(
     _compact_retries: int = 0,
     _0079_retried: bool = False,
     _effort_retried: bool = False,
+    on_delta: Optional[LiveDeltaSink] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Call an upstream `/v1/chat/completions` via SSE (or JSON fallback) with:
     - Instant socket cancellation (`CancelGroup`),
@@ -3492,7 +3562,9 @@ def upstream_stream_collect(
     - Automatic 0079 fallback & self-learning HTTP 400 effort-enum fallback,
     - Inline `<think>...</think>` streaming fallback when upstream omits `reasoning_content`,
     - Prefix-preserving Context Compaction & 400 reply-token clamp (immutable retries + atomic 200 commit),
-    - Hollow-stream & partial-JSON SSE EOF rejection (never returns HTTP 200 on truncated tool_calls).
+    - Hollow-stream & partial-JSON SSE EOF rejection (never returns HTTP 200 on truncated tool_calls),
+    - Optional live `reasoning_content`/`content` passthrough via `on_delta` (only when `allow_loop_guard=False`;
+      `tool_calls` stay buffered until validated; no retry once a delta was emitted).
     """
     if cancel_group is not None and cancel_group.is_set():
         return 499, {"cancelled": True}
@@ -3516,14 +3588,20 @@ def upstream_stream_collect(
         hdrs["Authorization"] = eff_auth
 
     conn, base_path = _open_conn(base_url, state.cfg.upstream_timeout_s)
+    resp: Optional[http.client.HTTPResponse] = None
+    raw_sock: Any = None
     loop_aborted = False
     loop_chars = 0
     loop_source = "reasoning"
     sse_error: Optional[Dict[str, Any]] = None
     try:
         conn.connect()
-        if cancel_group is not None and not cancel_group.register(conn):
+        conn.auto_open = 0  # a cancelled (shut-down) lane must never silently reconnect and re-POST
+        raw_sock = conn.sock
+        if cancel_group is not None and not cancel_group.register(conn, raw_sock):
             return 499, {"cancelled": True}
+        if cancel_group is not None and cancel_group.is_set():
+            return 499, {"cancelled": True}  # cancel raced register(): never send the POST
         conn.request("POST", base_path + path, body=data, headers=hdrs)
         resp = conn.getresponse()
         status = resp.status
@@ -3567,6 +3645,7 @@ def upstream_stream_collect(
                     _compact_retries=_compact_retries,
                     _0079_retried=True,
                     _effort_retried=_effort_retried,
+                    on_delta=on_delta,
                 )
             # Self-learning HTTP 400/422 effort-enum fallback (e.g. max -> xhigh -> high or strip)
             if (
@@ -3600,6 +3679,7 @@ def upstream_stream_collect(
                         _compact_retries=_compact_retries,
                         _0079_retried=_0079_retried,
                         _effort_retried=True,
+                        on_delta=on_delta,
                     )
             if status == 400 and _compact_retries < 3:
                 rec_pending: List[PendingWatermarkCommit] = []
@@ -3632,6 +3712,7 @@ def upstream_stream_collect(
                         _compact_retries=_compact_retries + 1,
                         _0079_retried=_0079_retried,
                         _effort_retried=_effort_retried,
+                        on_delta=on_delta,
                     )
             try:
                 err_obj = json.loads(raw)
@@ -3652,6 +3733,8 @@ def upstream_stream_collect(
                 hollow, hreason = _is_hollow_completion(parsed)
                 if hollow:
                     return 502, {"error": {"message": f"dunno proxy: {hreason}", "type": "hollow_stream"}}
+                if cancel_group is not None and cancel_group.is_set():
+                    return 499, {"cancelled": True}
                 commit_pending_watermark(state, _pending_commit)
                 if isinstance(parsed, dict):
                     state.record_prompt_tokens(req_body, parsed.get("usage"), attempt_id=attempt_id)
@@ -3679,6 +3762,8 @@ def upstream_stream_collect(
         saw_native_reasoning = False
         saw_done = False
         malformed_sse_frames = 0
+        # Live passthrough only where no loop-guard abort/retry can splice two completions.
+        live = on_delta if (on_delta is not None and not allow_loop_guard) else None
 
         def _append_reasoning_and_check_loop(piece: str) -> bool:
             nonlocal reas_len, last_loop_check, loop_aborted, loop_chars, loop_source
@@ -3686,6 +3771,8 @@ def upstream_stream_collect(
                 return False
             reas_parts.append(piece)
             reas_len += len(piece)
+            if live is not None:
+                live.send("reasoning_content", piece, role)
             if (
                 allow_loop_guard
                 and state.cfg.loop_guard
@@ -3707,6 +3794,8 @@ def upstream_stream_collect(
                 return False
             content_parts.append(piece)
             content_len += len(piece)
+            if live is not None:
+                live.send("content", piece, role)
             combined_tag_slice = tc_prev_tail + piece
             if "<tool_call>" in combined_tag_slice:
                 saw_tc_tag_in_content = True
@@ -3741,6 +3830,8 @@ def upstream_stream_collect(
                 return 499, {"cancelled": True}
             raw_line = resp.readline()
             if not raw_line:
+                if cancel_group is not None and cancel_group.is_set():
+                    return 499, {"cancelled": True}
                 break
             if cancel_group is not None and cancel_group.is_set():
                 return 499, {"cancelled": True}
@@ -3863,7 +3954,7 @@ def upstream_stream_collect(
                         break
 
         if loop_aborted or sse_error is not None:
-            CancelGroup._close_conn(conn)
+            CancelGroup._close_conn(conn, raw_sock)
         else:
             fl_r, fl_c = think_splitter.flush()
             if fl_r:
@@ -3925,6 +4016,10 @@ def upstream_stream_collect(
                 "message": msg,
                 "finish_reason": finish_reason or ("tool_calls" if tc_map else "stop"),
             }
+            if live is not None:
+                # Trailing splitter flush streams only after every validation above passed.
+                live.send("reasoning_content", fl_r, role)
+                live.send("content", fl_c, role)
             if lp_content or lp_reasoning:
                 lp_out: Dict[str, Any] = {}
                 if lp_content:
@@ -3939,6 +4034,8 @@ def upstream_stream_collect(
                 "model": model,
                 "choices": [choice_out],
             }
+            if cancel_group is not None and cancel_group.is_set():
+                return 499, {"cancelled": True}  # e.g. client write failed during trailing flush
             commit_pending_watermark(state, _pending_commit)
             if usage_obj is not None:
                 out["usage"] = usage_obj
@@ -3951,13 +4048,18 @@ def upstream_stream_collect(
     finally:
         if cancel_group is not None:
             cancel_group.unregister(conn)
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:
             pass
 
     if sse_error is not None:
-        if _compact_retries < 3:
+        if _compact_retries < 3 and not _live_emitted(on_delta):
             rec_pending_sse: List[PendingWatermarkCommit] = []
             recovered, did_rec_compact_sse = recover_from_400(
                 req_body,
@@ -3990,6 +4092,7 @@ def upstream_stream_collect(
                     _compact_retries=_compact_retries + 1,
                     _0079_retried=_0079_retried,
                     _effort_retried=_effort_retried,
+                    on_delta=on_delta,
                 )
         err_status = 400
         if isinstance(sse_error.get("error"), dict):
@@ -9231,6 +9334,9 @@ def handle_minimal_request(
     auth: str,
     state: RuntimeState,
     attempt_id: str = "",
+    *,
+    on_delta: Optional[LiveDeltaSink] = None,
+    cancel_group: Optional[CancelGroup] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Minimal-mode pass-through: ONLY 210K quantized context compaction + KV-invariant effort + telemetry.
 
@@ -9285,12 +9391,14 @@ def handle_minimal_request(
         auth,
         state,
         is_secondary=False,
+        cancel_group=cancel_group,
         allow_loop_guard=False,
         attempt_id=attempt_id,
         _orig_body=orig_req,
         _pending_commit=pending_commit,
+        on_delta=on_delta,
     )
-    if code != 200 and cfg.has_dual_checkpoint and _is_transient_failure(code, j):
+    if code != 200 and cfg.has_dual_checkpoint and _is_transient_failure(code, j) and not _live_emitted(on_delta):
         state.metrics.inc("backend_failovers", 1)
         winner_src = cfg.secondary_backend_name
         req_b = dict(req, model=cfg.secondary_backend_model or base_model)
@@ -9302,10 +9410,12 @@ def handle_minimal_request(
             auth,
             state,
             is_secondary=True,
+            cancel_group=cancel_group,
             allow_loop_guard=False,
             attempt_id=attempt_id,
             _orig_body=orig_req_b,
             _pending_commit=pending_commit,
+            on_delta=on_delta,
         )
     if code != 200:
         return code, j
@@ -9355,7 +9465,12 @@ def single_stream_direct_fallback(
     auth: str,
     state: RuntimeState,
     attempt_id: str = "",
+    *,
+    on_delta: Optional[LiveDeltaSink] = None,
+    cancel_group: Optional[CancelGroup] = None,
 ) -> Tuple[int, Dict[str, Any]]:
+    # Live passthrough only without loop guard (a mid-stream abort + retry would splice two completions).
+    live = on_delta if not state.cfg.loop_guard else None
     caps = state.ensure_capabilities(base_model)
     req = dict(_strip_proxy_meta(body))
     req["model"] = state.cfg.backend_model or base_model
@@ -9390,11 +9505,14 @@ def single_stream_direct_fallback(
         auth,
         state,
         is_secondary=False,
+        cancel_group=cancel_group,
+        allow_loop_guard=live is None,
         attempt_id=attempt_id,
         _orig_body=orig_req,
         _pending_commit=pending_commit,
+        on_delta=live,
     )
-    if code != 200 and state.cfg.has_dual_checkpoint and _is_transient_failure(code, j):
+    if code != 200 and state.cfg.has_dual_checkpoint and _is_transient_failure(code, j) and not _live_emitted(live):
         state.metrics.inc("backend_failovers", 1)
         req_b = dict(req, model=state.cfg.secondary_backend_model or base_model)
         orig_req_b = dict(orig_req, model=state.cfg.secondary_backend_model or base_model)
@@ -9405,9 +9523,12 @@ def single_stream_direct_fallback(
             auth,
             state,
             is_secondary=True,
+            cancel_group=cancel_group,
+            allow_loop_guard=live is None,
             attempt_id=attempt_id,
             _orig_body=orig_req_b,
             _pending_commit=pending_commit,
+            on_delta=live,
         )
     if code == 200:
         hollow, hreason = _is_hollow_completion(j)
@@ -9426,6 +9547,9 @@ def run_chat_resilient(
     auth: str,
     state: RuntimeState,
     attempt_id: str = "",
+    *,
+    on_delta: Optional[LiveDeltaSink] = None,
+    cancel_group: Optional[CancelGroup] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Top-level resilient chat dispatcher: never returns HTTP 500 if backend is reachable."""
     state.metrics.inc("total_requests", 1)
@@ -9438,18 +9562,18 @@ def run_chat_resilient(
 
     if suffix == _DIRECT_SUFFIX:
         state.metrics.inc("passthrough_requests", 1)
-        code, j = single_stream_direct_fallback(body, base_model, auth, state, attempt_id=eff_attempt_id)
-        if code != 200 and state.cfg.upstream_retry_once and _is_transient_failure(code, j):
+        code, j = single_stream_direct_fallback(body, base_model, auth, state, attempt_id=eff_attempt_id, on_delta=on_delta, cancel_group=cancel_group)
+        if code != 200 and state.cfg.upstream_retry_once and _is_transient_failure(code, j) and not _live_emitted(on_delta):
             state.metrics.inc("hollow_retries", 1)
-            code, j = single_stream_direct_fallback(body, base_model, auth, state, attempt_id=eff_attempt_id)
+            code, j = single_stream_direct_fallback(body, base_model, auth, state, attempt_id=eff_attempt_id, on_delta=on_delta, cancel_group=cancel_group)
         return code, j
 
     if state.cfg.proxy_minimal_mode:
         try:
-            code, j = handle_minimal_request(body, base_model, auth, state, attempt_id=eff_attempt_id)
-            if code != 200 and state.cfg.upstream_retry_once and _is_transient_failure(code, j):
+            code, j = handle_minimal_request(body, base_model, auth, state, attempt_id=eff_attempt_id, on_delta=on_delta, cancel_group=cancel_group)
+            if code != 200 and state.cfg.upstream_retry_once and _is_transient_failure(code, j) and not _live_emitted(on_delta):
                 state.metrics.inc("hollow_retries", 1)
-                code, j = handle_minimal_request(body, base_model, auth, state, attempt_id=eff_attempt_id)
+                code, j = handle_minimal_request(body, base_model, auth, state, attempt_id=eff_attempt_id, on_delta=on_delta, cancel_group=cancel_group)
         except Exception as e:
             state.log(f"internal minimal proxy exception ({type(e).__name__}: {e})")
             code, j = 500, {"error": {"message": f"dunno proxy: {type(e).__name__}: {e}", "type": "proxy_exception"}}
@@ -9625,14 +9749,20 @@ def make_handler_class(state: RuntimeState):
             alive = [True]
             headers_sent = [False]
             stop_tick = threading.Event()
+            cancel_group = CancelGroup()
             cid = "chatcmpl-" + uuid.uuid4().hex
 
             def _ensure_headers_locked() -> None:
                 if headers_sent[0]:
                     return
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 headers_sent[0] = True
@@ -9660,6 +9790,7 @@ def make_handler_class(state: RuntimeState):
                         self.wfile.flush()
                     except Exception:
                         alive[0] = False
+                        cancel_group.cancel()  # client gone -> abort upstream now
 
             def tick() -> None:
                 wait_s = max(0.05, state.cfg.sse_early_headers_sec)
@@ -9674,11 +9805,15 @@ def make_handler_class(state: RuntimeState):
                             self.wfile.flush()
                         except Exception:
                             alive[0] = False
+                            cancel_group.cancel()
                             return
 
             threading.Thread(target=tick, daemon=True).start()
-            code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
-            stop_tick.set()
+            live = LiveDeltaSink(emit)
+            try:
+                code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id, on_delta=live, cancel_group=cancel_group)
+            finally:
+                stop_tick.set()
 
             if code != 200:
                 with lock:
@@ -9695,14 +9830,15 @@ def make_handler_class(state: RuntimeState):
                 self.close_connection = True
                 return
 
-            emit({"role": "assistant"})
             m = (j.get("choices") or [{}])[0].get("message") or {}
-            r_txt = m.get("reasoning_content") or m.get("reasoning") or ""
-            for i in range(0, len(r_txt), 400):
-                emit({"reasoning_content": r_txt[i : i + 400]})
-            c_txt = m.get("content") or ""
-            for i in range(0, len(c_txt), 400):
-                emit({"content": c_txt[i : i + 400]})
+            if not live.emitted:  # buffered path: replay; live path already streamed role/reasoning/content
+                emit({"role": "assistant"})
+                r_txt = m.get("reasoning_content") or m.get("reasoning") or ""
+                for i in range(0, len(r_txt), 400):
+                    emit({"reasoning_content": r_txt[i : i + 400]})
+                c_txt = m.get("content") or ""
+                for i in range(0, len(c_txt), 400):
+                    emit({"content": c_txt[i : i + 400]})
             tcs = m.get("tool_calls") or []
             if tcs:
                 deltas = []
