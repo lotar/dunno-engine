@@ -40,7 +40,7 @@ Key capabilities in the ordered stack:
 - **`0083`:** Exact sliding-ring BF16 KV opt-in (`DUNNO_INKLING2_RING_KV_BF16=1`, `+86.34 MB`/slot) and checkpoint-declared `fouroversix_mae` opt-in (`DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=1`, `-5.24%` Gaussian MAE).
 - **`0084`:** Answer-phase loop guard, `think_arm` panic fix, and opt-in `DUNNO_PGMD=1` (`3/3` bit-exact at default `DUNNO_PGMD=0`; `+1` pass & `5.3×` fewer minority draws at `DUNNO_PGMD=1`).
 - **`0086` (`v1.1.0`):** Shared host-prefix VMM, boot VRAM packer, Gumbel clamp, and opt-in default-OFF MoE active-expert override `DUNNO_MOE_TOP_K` (`0` = native 8, or `4..32`) + Watch Your Norms Eq. 4 rescale `DUNNO_MOE_EQ4_RESCALE` (`0`/`1`; Ebing & Glavaš, EMNLP 2026, `arXiv:2612.13386`).
-- **`0087` (`v1.1.0`):** RTX 5090 `opt-c41` SM120 stack — **Tier 1 BF16 exact default** (no extra flags) and opt-in **Tier 2** (`DUNNO_INKLING2_ATTN_FP8=1`, `DUNNO_INKLING2_ATTN_FP8_TC=1`, `DUNNO_INKLING2_PREFILL_TC=2`); BF16X trunk, FP8 `w16` GEMM, PDL/DFlash2 TC ring attention, GPU BootPack, and the 32K Basalt hot vocabulary (MIT) default ON (`TF_INKLING2_DFLASH2_HOTVOCAB_32K=0` / `DUNNO_INKLING2_DFLASH2_HOTVOCAB_32K=0` restores 64K). See [`BENCHMARKS.md`](BENCHMARKS.md) §0.
+- **`0087` (`v1.1.0`):** RTX 5090 `opt-c41` SM120 stack — **Tier 1 BF16 exact default** (no extra precision flags) and opt-in **Tier 2** (`DUNNO_INKLING2_ATTN_FP8=1`, `DUNNO_INKLING2_ATTN_FP8_TC=1`, `DUNNO_INKLING2_PREFILL_TC=2`); BF16X trunk, FP8 `w16` GEMM, PDL/DFlash2 TC ring attention, GPU BootPack, and the 32K Basalt hot vocabulary (MIT) default ON (`TF_INKLING2_DFLASH2_HOTVOCAB_32K=0` / `DUNNO_INKLING2_DFLASH2_HOTVOCAB_32K=0` restores 64K). Measured with direct native `--parallel 8`, `B_ring`, `PACK_VRAM=1`, `SHARE_HOST_PREFIX=1` and automatic SM120 costs/PDL — see [`BENCHMARKS.md`](BENCHMARKS.md) §0.
 - **`0085`:** Dual-fit same-turn pre-reply KV anchor pinning (`findSameTurnAnchor` in `zig/src/core/lane_cache_queue.zig` `keepDecoded`, preserving all upstream `prompt_cache_policy.zig` invariants; eliminates `-48.4%` / `9.8M` tok HARD-51 KV misses alongside proxy min-yield compaction) and `dunno_env.zig` prefix wildcard cleanup. *(On Apple Silicon Metal, `patches/metal/0003-dunno-v101-metal-speed-kv-safety.patch` ships matching `findSameTurnAnchor` in `zig/src/core/lane_host_reply_keep.zig` `keepReply` plus Zero-RoPE Delete-Only KV Splice — `100%` 0-hole bit-exact, median `89.45×` faster compaction TTFT, `5.2×` lower KL — Metal-only in `v1.0.1`–`v1.0.2`; `patches/metal/0004-dunno-v102-qwen4-metal-chip-projection.patch` on `ashhart/TensorFold@40c4595f9` adds 32-lane SIMD `q4_route` and chip-aware `DUNNO_QWEN4_METAL_PROJECTION`.)*
 
 ---
@@ -61,7 +61,10 @@ Key capabilities in the ordered stack:
 #   DUNNO_INKLING2_PREFILL_TC=1 (keeping RING_KV_BF16=1, FULL_KV_BF16=0, FOUROVERSIX=0) for 22.0K cold prefill
 #   (+60.8% vs B_ring), 297.5 tok/s c=1 (+12.4%), 494.3 tok/s c=4 (+11.2%), and +3.31 GiB WDDM-safe 262K boot margin.
 #   Always keep FOUROVERSIX=0 (regressed speed & KL on sm_120).
-# v1.1.0 opt-c41 (0086-0087): Tier 1 BF16 exact needs no extra flags (29/29 vs TensorFold 48f873a12); the B_ring flags below stay the default.
+# v1.1.0 opt-c41 (0086-0087): Tier 1 BF16 exact = B_ring with no FP8 flags (29/29 vs TensorFold 48f873a12). The BENCHMARKS.md §0
+#   numbers were measured natively: direct `dunno serve --parallel 8` (no proxy, --vision OFF), B_ring KV, PACK_VRAM=1,
+#   SHARE_HOST_PREFIX=1 (opt-in), auto SM120 costs & PDL (COST_PROFILE / *_COSTS_SPEC / PDL unset). This profile's
+#   --parallel 4, pinned cost SPECs and PDL=0 are the Compose defaults and were not measured in §0.
 #   Opt-in Tier 2 FAST_FP8 preset: DUNNO_INKLING2_ATTN_FP8=1, DUNNO_INKLING2_ATTN_FP8_TC=1, DUNNO_INKLING2_PREFILL_TC=2
 #   (28/28 vs Basalt Q8_0; lossy vs Tier 1). TF_INKLING2_DFLASH2_HOTVOCAB_32K=0 restores the 64K hot vocabulary.
 #   DUNNO_MOE_TOP_K=0 / DUNNO_MOE_EQ4_RESCALE=0 keep the stock MoE router (opt-in Watch Your Norms override, default OFF).

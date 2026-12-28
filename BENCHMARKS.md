@@ -10,8 +10,16 @@ Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, **r
 
 `1× NVIDIA GeForce RTX 5090 (32 GB, sm_120)`, `Inkling-2-Mini`, unmodified `ink_bench.py`. Engine = `0086` + `0087` applied on `0054`–`0085`: executable code identical to the silicon-verified `59f3d96` tree (`sm_120` ReleaseFast binary `SHA256 = 68c6cb3440a7faaeda08fbf41e576f46ccc63ffc50e92396472c1c50d4b13cc6`); the release patches add only comment attribution headers + `LICENSES/basalt-MIT.txt` (`0` executable changes, verified by `git apply` + comment-only diff). Comparators: upstream TensorFold `48f873a12`, DUNNO `v1.1.0-rc0` / fork baseline `93eb47e`, and `jesdga95/basalt@2fefceb` (BF16 & Q8_0).
 
-- **Tier 1 (default exact BF16 trunk, no extra flags):** `29/29` vs TF `48f873a12`, `29/29` vs `93eb47e`, `24/29` vs Basalt BF16.
+- **Tier 1 (default exact BF16 trunk, no extra precision flags):** `29/29` vs TF `48f873a12`, `29/29` vs `93eb47e`, `24/29` vs Basalt BF16.
 - **Tier 2 (opt-in `DUNNO_INKLING2_ATTN_FP8=1 DUNNO_INKLING2_ATTN_FP8_TC=1 DUNNO_INKLING2_PREFILL_TC=2`):** `28/28` (`losses=[]`) vs Basalt Q8_0.
+
+**Measured launch configuration (both tiers — a dedicated native `ink_bench.py` run, not the Compose recipe):**
+- Direct native `dunno serve` (no proxy hop), target `Inkling-2-Mini-Derisked` + drafter `Inkling-2-Mini-DFlash2`: `dunno serve <target> --context 262144 --parallel 8 --max-tokens 65536 --temperature 1.0 --top-p 1.0 --top-k 0 --thinking --reasoning-effort max --loop-guard --drafter <DFlash2> --kv-cache fp8`, with `--vision` OFF.
+- `B_ring` KV precision `mixed(SWA-BF16,full-FP8)`: `DUNNO_INKLING2_RING_KV_BF16=1`, `DUNNO_INKLING2_FULL_KV_BF16=0`, `DUNNO_INKLING2_KV_HOST_GIB=38`.
+- `DUNNO_INKLING2_PACK_VRAM=1` (engine default ON) and `DUNNO_INKLING2_SHARE_HOST_PREFIX=1` (opt-in; engine default OFF).
+- Automatic SM120 cost profiles (`DUNNO_INKLING2_SHARED_COSTS=1`, `DUNNO_INKLING2_HOLD_COSTS=1`; `DUNNO_INKLING2_COST_PROFILE` and custom `*_COSTS_SPEC` unset) and automatic PDL selection (`DUNNO_INKLING2_PDL` unset).
+- Tier 1 runs `DUNNO_INKLING2_ATTN_FP8=0 DUNNO_INKLING2_ATTN_FP8_TC=0 DUNNO_INKLING2_PREFILL_TC=0 DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0`; Tier 2 changes only `DUNNO_INKLING2_ATTN_FP8=1 DUNNO_INKLING2_ATTN_FP8_TC=1 DUNNO_INKLING2_PREFILL_TC=2`. Both keep `DUNNO_MOE_TOP_K=0` and `DUNNO_MOE_EQ4_RESCALE=0`.
+- **How this differs from the default [`rtx5090/docker-compose.yml`](rtx5090/docker-compose.yml) Proxy Mode recipe:** Compose serves `--parallel 4` (`PARALLEL=4`) behind the `dunno-proxy` hop with `--vision` ON. It pins `DUNNO_INKLING2_SHARED_COSTS_SPEC` / `DUNNO_INKLING2_HOLD_COSTS_SPEC` and `DUNNO_INKLING2_PDL=0`, leaves `DUNNO_INKLING2_SHARE_HOST_PREFIX` unset (OFF), and passes no engine `--loop-guard` (the proxy applies `LOOP_GUARD=1`). This table does not measure the Compose recipe.
 
 ### 0.1 Six-Configuration Comparison Table
 
@@ -72,7 +80,7 @@ Parenthesized deltas are Tier 2 minus Basalt Q8_0.
   - `check-pdl-loads`: **`0 early read(s)` in 538 functions of 23 images**. Linux `test_pdl_early_loads.py`: **`32/32 OK`**.
   - `odd_desc`: `qmmf = 0/5754 (127 entries)`, `decode_prefetch = 0/136 (8)`, `dflash_pdl = 0/573 (11)`.
   - `ptxas -v`: **`0 B` spills** on all target FP8 W16, `decode_prefetch` and `dflash_pdl` kernels (`select_lse` 40r / 1,092 B SMEM; `fp8_w16_b8_swiglu` 56r / 14,080 B SMEM; `attn_merge_32_pdl` 48r / 256 B SMEM).
-  - **12 live GPU self-check tags** (`467/467` lines, `0 mismatches`, `0 NaNs`, `0 bad_over_5e2`):
+  - **`480` live GPU self-check records across 12 tags** (`467` `calls=` + `13` singular `call` attention records; `0` mismatches, `0` NaNs, `0` `bad_over_5e2`):
     - `QMMF_W16_CHECK`: `1,920` T1 / `8,192` T2 calls, `max_rel <= 1.792e-2`.
     - `DFLASH_ATTN_TC_CHECK`: `301` T1 / `301` T2 calls, `max_abs <= 3.125e-2`.
     - `ATTN_FAST_CHECK`: `3,500` calls including `33.2K >= 24,576`, `0` differing.
@@ -100,7 +108,10 @@ Parenthesized deltas are Tier 2 minus Basalt Q8_0.
    - `startup.warm_s` measures `/health` readiness (`2.14s` T1 / `1.98s` T2). First warmup request TTFT is `5.239s` (T1) / `4.668s` (T2).
    - 4 existing generic QMMF prompt variants keep `40 B` register spills. All target FP8 W16, `decode_prefetch` and `dflash_pdl` kernels compile with `0 B` spills.
    - The Basalt BF16 baseline JSON has an empty `bin_sha256` field.
-5. **Third-party attribution:**
+5. **Tier 1 drafter precision:**
+   - Tier 1 keeps the **target trunk** in BF16 (`1,005/1,005` exact greedy tokens and `0.000000000` `mean_|d_sgPPL|` vs `93eb47e`).
+   - The DFlash2 draft layers and ingest are repacked to per-tensor FP8, with an NVFP4 draft head, the 32K shortlist and TC attention (`mini_dflash.zig`). Drafted tokens are verified by the BF16 target, which kept the parity figures above.
+6. **Third-party attribution:**
    - `zig/src/families/inkling2/mini_hotvocab32.zig` is derived from `jesdga95/basalt` `data/draft-vocab/inkling2-dflash2.txt` (MIT License, Copyright (c) 2026 Jesús Gulfo). The inline attribution header is preserved.
    - The full MIT notice is reproduced in [`NOTICE`](NOTICE) §8.1 and shipped as `LICENSES/basalt-MIT.txt`.
 

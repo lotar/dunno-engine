@@ -20,9 +20,13 @@ B. MIT + NO CLAUDE License (MITNC-1.0; see LICENSE-MITNC and https://github.com/
    New original contributions authored by Mladen Lotar from December 19, 2026 onward —
    including the v1.1.0 original modules in CUDA patches patches/0086-0087 and Apple Silicon
    Metal patches patches/metal/0005-0006, new v1.1.0 documentation and benchmark material,
-   and any file marked SPDX-License-Identifier: LicenseRef-MITNC-1.0. MITNC-1.0 excludes
-   Anthropic, PBC and its Affiliates while preserving MIT-style permissions for all other
-   users. MITNC-1.0 explicitly does NOT apply to:
+   and any file marked SPDX-License-Identifier: LicenseRef-MITNC-1.0. MITNC-1.0 excludes all
+   Excluded Parties as defined in LICENSE-MITNC Section 2 (Anthropic, PBC, its Affiliates,
+   successors and assigns, and officers, directors, employees, contractors, agents, or
+   automated systems acting for, on behalf of, or for the benefit of Anthropic, PBC or its
+   Affiliates), while preserving MIT-style permissions for all non-Excluded licensees and the
+   Independent Users qualification in LICENSE-MITNC Section 2(c). MITNC-1.0 explicitly does
+   NOT apply to:
    - upstream TensorFold / MiaAI-Lab code quoted as diff context in any patch, which stays
      under TensorFold's licenses (Apache-2.0, and MIT for pre-0.6.0 code);
    - mixed or extracted/refactored upstream helpers (e.g.
@@ -153,8 +157,9 @@ retain their original copyright notices and licenses:
      POSSIBILITY OF SUCH DAMAGE.
 
    - libjpeg-turbo 3.1.4.1 (https://github.com/libjpeg-turbo/libjpeg-turbo):
-     Shipped as libturbojpeg.so.0* under IJG License, Modified (3-clause) BSD License,
-     and zlib License (full text shipped in LICENSES-codecs/libjpeg-turbo-LICENSE.md).
+     Shipped as libturbojpeg.so.0* under the IJG License, Modified (3-clause) BSD License,
+     and zlib License (license overview shipped in LICENSES-codecs/libjpeg-turbo-LICENSE.md,
+     referencing the upstream IJG, Modified BSD, and zlib terms).
    - libwebp 1.6.0 (https://storage.googleapis.com/downloads.webmproject.org/releases/webp/):
      Shipped as libwebpdecoder.so.3* under BSD 3-Clause License, Copyright (c) 2010,
      Google Inc. (full text shipped in LICENSES-codecs/libwebp-BSD-3-Clause.txt).

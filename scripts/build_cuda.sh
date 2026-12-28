@@ -146,16 +146,16 @@ command -v docker >/dev/null || die "docker is required"
 command -v git >/dev/null || die "git is required"
 docker info >/dev/null 2>&1 || die "cannot talk to Docker daemon (is Docker running and accessible?)"
 [[ -d "$LOCAL_PATCHES_DIR" ]] || die "Local patches directory not found: $LOCAL_PATCHES_DIR"
-if [[ -f "$LOCAL_PATCHES_DIR/SHA256SUMS.txt" ]]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$LOCAL_PATCHES_DIR" && sha256sum -c SHA256SUMS.txt >/dev/null)
-  else
-    (cd "$LOCAL_PATCHES_DIR" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
-  fi
+[[ -s "$LOCAL_PATCHES_DIR/SHA256SUMS.txt" ]] || die "Missing patch checksum manifest: $LOCAL_PATCHES_DIR/SHA256SUMS.txt"
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$LOCAL_PATCHES_DIR" && sha256sum -c SHA256SUMS.txt >/dev/null)
+else
+  (cd "$LOCAL_PATCHES_DIR" && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
 fi
 
 CTX="$(mktemp -d "${TMPDIR:-/tmp}/dunno-engine-build.XXXXXX")"
-trap 'rm -rf -- "$CTX"' EXIT
+TARBALL_TMP=""
+trap 'rm -rf -- "$CTX"; [[ -z "$TARBALL_TMP" ]] || rm -f -- "$TARBALL_TMP"' EXIT
 mkdir -p "$CTX/patches"
 
 # --- 1. Fetch pinned upstream MiaAI-Lab patches 0001..0050 ---
@@ -206,8 +206,11 @@ for p in "${ORDERED_PATCHES[@]}"; do
   cp -- "$LOCAL_PATCHES_DIR/$p" "$CTX/patches/$p"
 done
 
-# Include DUNNO repo attribution files for bundling into /opt/dunno/share/doc/dunno (all required)
+# Required license/notice files: DUNNO's (-> /opt/dunno/share/doc/dunno) and upstream TensorFold's
+# (-> .../upstream-tensorfold; docs/credits.md lands as credits.md). Checked in the build stage, image & tarball.
 DUNNO_DOCS=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION)
+UPSTREAM_REQ_DOCS=(LICENSE NOTICE LICENSES/MIT.txt THIRD_PARTY_NOTICES.md credits.md)
+[[ "$PRE_110" == 0 ]] && UPSTREAM_REQ_DOCS+=(LICENSES/basalt-MIT.txt LICENSES/pico-MIT.txt)
 mkdir -p "$CTX/dunno-docs"
 for doc in "${DUNNO_DOCS[@]}"; do
   [[ -s "$REPO_ROOT/$doc" ]] || die "Missing required license/notice file: $REPO_ROOT/$doc"
@@ -223,12 +226,12 @@ fi
 log "Assembled $PATCH_COUNT patches (release=$RELEASE_VERSION, sha256=$PATCHES_HASH): tail=$(ls "$CTX/patches" | tail -n 3 | tr '\n' ' ')"
 
 # --- 3. Build multi-stage Docker image ---
-NOCACHE_ARGS=()
-[[ "$NO_CACHE" == 1 ]] && NOCACHE_ARGS=(--no-cache)
+DOCKER_BUILD_ARGS=(--progress=plain)
+[[ "$NO_CACHE" == 1 ]] && DOCKER_BUILD_ARGS+=(--no-cache)
 
 log "Building $TAG (release=$RELEASE_VERSION, upstream TensorFold@${UPSTREAM_ENGINE_REF:0:12}, Zig $ZIG_VERSION/$ZIG_ARCH, sm_$SM, cpu=$ZIG_CPU, portable=$PORTABLE_BUILD, patches=$PATCHES_HASH) ..."
 t0=$(date +%s)
-DOCKER_BUILDKIT=1 docker build --progress=plain "${NOCACHE_ARGS[@]}" -t "$TAG" \
+DOCKER_BUILDKIT=1 docker build "${DOCKER_BUILD_ARGS[@]}" -t "$TAG" \
   --build-arg BUILD_BASE_IMAGE="$BUILD_BASE_IMAGE" \
   --build-arg RUNTIME_BASE_IMAGE="$RUNTIME_BASE_IMAGE" \
   --build-arg UPSTREAM_ENGINE_REPO="$UPSTREAM_ENGINE_REPO" \
@@ -245,6 +248,7 @@ DOCKER_BUILDKIT=1 docker build --progress=plain "${NOCACHE_ARGS[@]}" -t "$TAG" \
   --build-arg XGRAMMAR_TAG="$XGRAMMAR_TAG" \
   --build-arg XGRAMMAR_REF="$XGRAMMAR_REF" \
   --build-arg PATCHES_HASH="$PATCHES_HASH" \
+  --build-arg UPSTREAM_REQ_DOCS="${UPSTREAM_REQ_DOCS[*]}" \
   -f - "$CTX" <<'DOCKERFILE'
 ARG BUILD_BASE_IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04
 ARG RUNTIME_BASE_IMAGE=nvidia/cuda:13.3.1-runtime-ubuntu24.04
@@ -377,10 +381,14 @@ RUN set -euo pipefail; \
     else \
       echo "Local native build (PORTABLE_BUILD=0): skipping x86_64_v3/GLIBC<=2.34 portability gate"; \
     fi
-# Preserve upstream TensorFold licenses, notices & credits alongside DUNNO attribution
+# Preserve upstream TensorFold licenses, notices & credits alongside DUNNO attribution (required set must be non-empty)
+ARG UPSTREAM_REQ_DOCS
 RUN mkdir -p /opt/dunno/share/doc/dunno/upstream-tensorfold && cd /src && \
     for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md docs/credits.md; do \
-      if [ -e "$f" ]; then cp -a "$f" /opt/dunno/share/doc/dunno/upstream-tensorfold/ || exit 1; fi; done
+      if [ -e "$f" ]; then cp -a "$f" /opt/dunno/share/doc/dunno/upstream-tensorfold/ || exit 1; fi; done && \
+    test -n "${UPSTREAM_REQ_DOCS}" && \
+    for f in ${UPSTREAM_REQ_DOCS}; do \
+      test -s "/opt/dunno/share/doc/dunno/upstream-tensorfold/$f" || { echo "ERROR: missing upstream notice $f" >&2; exit 1; }; done
 COPY dunno-docs/ /opt/dunno/share/doc/dunno/
 
 FROM ${RUNTIME_BASE_IMAGE}
@@ -432,31 +440,32 @@ docker run --rm --network none --entrypoint sh "$TAG" -c '
     test "$cnt" -gt 0
   done
   test -s /opt/dunno/native/lib/libtfgrammar.so
-  doc=/opt/dunno/share/doc/dunno
-  req_docs="$doc/LICENSE $doc/LICENSE-MITNC $doc/NOTICE $doc/CREDITS.md $doc/VERSION"
   if [ "$2" = 0 ]; then
     for sym in TF_INKLING2_DFLASH2_HOTVOCAB_32K DUNNO_MOE_TOP_K DUNNO_MOE_EQ4_RESCALE; do
       cnt=$(grep -a -cF "$sym" /opt/dunno/native/bin/dunno || true)
       echo "  symbol $sym: $cnt"
       test "$cnt" -gt 0
     done
-    req_docs="$req_docs $doc/upstream-tensorfold/LICENSES/basalt-MIT.txt $doc/upstream-tensorfold/LICENSES/pico-MIT.txt"
   fi
-  for f in $req_docs; do
-    test -s "$f" || { echo "  MISSING license/notice file: $f" >&2; exit 1; }
-    echo "  notice OK: $f"
+  doc=/opt/dunno/share/doc/dunno
+  for f in $3; do
+    test -s "$doc/$f" || { echo "  MISSING license/notice file: $doc/$f" >&2; exit 1; }
+    echo "  notice OK: $doc/$f"
   done
-' _ "$RELEASE_VERSION" "$PRE_110"
+' _ "$RELEASE_VERSION" "$PRE_110" "${DUNNO_DOCS[*]} ${UPSTREAM_REQ_DOCS[*]/#/upstream-tensorfold/}"
 
 # --- 4. Optional portable tarball export (for bare-metal / Google Colab G4) ---
 if [[ "$EXPORT_TARBALL" == 1 ]]; then
   mkdir -p "$(dirname "$TARBALL_PATH")"
   log "Exporting /opt/dunno from $TAG -> $TARBALL_PATH ..."
-  docker run --rm --network none --entrypoint tar "$TAG" -czf - -C / opt/dunno > "$TARBALL_PATH"
-  TARBALL_LIST="$(tar -tzf "$TARBALL_PATH")"
-  for entry in opt/dunno/native/bin/dunno "${DUNNO_DOCS[@]/#/opt/dunno/share/doc/dunno/}"; do
+  TARBALL_TMP="${TARBALL_PATH}.tmp.$$"
+  docker run --rm --network none --entrypoint tar "$TAG" -czf - -C / opt/dunno > "$TARBALL_TMP"
+  TARBALL_LIST="$(tar -tzf "$TARBALL_TMP")"
+  for entry in opt/dunno/native/bin/dunno "${DUNNO_DOCS[@]/#/opt/dunno/share/doc/dunno/}" \
+      "${UPSTREAM_REQ_DOCS[@]/#/opt/dunno/share/doc/dunno/upstream-tensorfold/}"; do
     grep -qxF "$entry" <<<"$TARBALL_LIST" || die "Tarball missing required entry: $entry"
   done
+  mv -f "$TARBALL_TMP" "$TARBALL_PATH"
   log "Exported portable tarball: $TARBALL_PATH ($(du -h "$TARBALL_PATH" | awk '{print $1}'))"
 fi
 

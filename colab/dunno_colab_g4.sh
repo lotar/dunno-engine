@@ -58,6 +58,8 @@ CACHE_DIR="${CACHE_DIR:-$WORK_ROOT/cache}"
 LOG_FILE="$WORK_ROOT/server.log"
 PID_FILE="$WORK_ROOT/server.pid"
 PREFIX="/opt/dunno"
+PRE_110=0
+case "$RELEASE_VERSION" in 1.0.0|1.0.1|1.0.2) PRE_110=1 ;; esac
 PREBUILT_TAR="${PREBUILT_TAR:-$WORK_ROOT/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz}"
 DRIVE_CACHE_DIR="${DRIVE_CACHE_DIR:-}"
 
@@ -134,22 +136,47 @@ check_gpu() {
   log "GPU: $info"
 }
 
+# Returns 0 iff $PREFIX holds exactly DUNNO $RELEASE_VERSION with its required license/notice files;
+# otherwise sets MISMATCH_REASON and returns 1.
+installed_dunno_matches_release() {
+  local bin="$PREFIX/native/bin/dunno" doc="$PREFIX/share/doc/dunno" cuda_lib="/usr/local/cuda-13.3/lib64" ver f
+  [[ -d "$cuda_lib" ]] || cuda_lib=""
+  local docs=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION upstream-tensorfold/LICENSE upstream-tensorfold/NOTICE
+    upstream-tensorfold/LICENSES/MIT.txt upstream-tensorfold/THIRD_PARTY_NOTICES.md upstream-tensorfold/credits.md)
+  [[ "$PRE_110" == 1 ]] || docs+=(upstream-tensorfold/LICENSES/basalt-MIT.txt upstream-tensorfold/LICENSES/pico-MIT.txt)
+  MISMATCH_REASON=""
+  [[ -x "$bin" ]] || { MISMATCH_REASON="missing executable $bin"; return 1; }
+  [[ -s "$PREFIX/native/lib/libtfgrammar.so" ]] || { MISMATCH_REASON="missing $PREFIX/native/lib/libtfgrammar.so"; return 1; }
+  ver="$(LD_LIBRARY_PATH="${cuda_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin" --version 2>&1 || true)"
+  [[ "$ver" == *"dunno ${RELEASE_VERSION} "* ]] || { MISMATCH_REASON="'dunno --version' reports '${ver}', expected 'dunno ${RELEASE_VERSION} '"; return 1; }
+  [[ "$(tr -d '[:space:]' < "$doc/VERSION" 2>/dev/null || true)" == "$RELEASE_VERSION" ]] || \
+    { MISMATCH_REASON="$doc/VERSION does not equal ${RELEASE_VERSION}"; return 1; }
+  for f in "${docs[@]}"; do
+    [[ -s "$doc/$f" ]] || { MISMATCH_REASON="missing license/notice file $doc/$f"; return 1; }
+  done
+}
+
 verify_dunno_binary() {
-  local bin="$PREFIX/native/bin/dunno"
-  [[ -x "$bin" ]] || die "Missing executable $bin"
-  [[ -s "$PREFIX/native/lib/libtfgrammar.so" ]] || die "Missing $PREFIX/native/lib/libtfgrammar.so"
-  if ! grep -a -qF "or the next tool call" "$bin"; then
-    die "$bin does not appear to be a current DUNNO build (missing 0081 symbol). Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
-  fi
+  local bin="$PREFIX/native/bin/dunno" sym
+  local rebuild="Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
+  local markers=("or the next tool call")
+  [[ "$PRE_110" == 1 ]] || markers+=(DUNNO_MOE_TOP_K TF_INKLING2_DFLASH2_HOTVOCAB_32K)
+  installed_dunno_matches_release || die "DUNNO at $PREFIX does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON}. ${rebuild}"
+  for sym in "${markers[@]}"; do
+    grep -a -qF "$sym" "$bin" || die "$bin is missing the DUNNO ${RELEASE_VERSION} marker '${sym}' (0081/0086/0087). ${rebuild}"
+  done
 }
 
 build_or_restore_engine() {
   mkdir -p "$WORK_ROOT" "$CACHE_DIR/nv"
 
-  if [[ -x "$PREFIX/native/bin/dunno" && -s "$PREFIX/native/lib/libtfgrammar.so" ]]; then
+  if installed_dunno_matches_release; then
     verify_dunno_binary
     log "DUNNO ${RELEASE_VERSION} already installed at $PREFIX"
     return 0
+  fi
+  if [[ -e "$PREFIX" ]]; then
+    log "Existing install at $PREFIX does not match release ${RELEASE_VERSION} (${MISMATCH_REASON}); replacing it from the ${RELEASE_VERSION} tarball"
   fi
 
   local cache_tar=""
@@ -172,8 +199,9 @@ Then upload it (or pass PREBUILT_TAR=/path/to/dunno-engine-sm${SM}-${RELEASE_VER
 
   log "Restoring prebuilt DUNNO ${RELEASE_VERSION} binary from: $restore_from"
   ensure_cuda_runtime_libs
+  rm -rf -- "${PREFIX:?}"
   mkdir -p "$PREFIX"
-  tar -xzf "$restore_from" -C /
+  tar -xzf "$restore_from" -C "$PREFIX" --strip-components=2
   verify_dunno_binary
   ln -sf "$PREFIX/native/bin/dunno" /usr/local/bin/dunno
   ln -sf /usr/local/bin/dunno /usr/local/bin/tensorfold-native

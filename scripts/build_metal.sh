@@ -47,8 +47,9 @@ Usage: $0 [options]
 Options:
   --install-dir DIR    Where to install \`dunno\` + \`tensorfold-native\` symlink (default: mac-metal/bin)
   --zig PATH           Explicit path to Zig 0.17.x binary (auto-detects PATH and ~/.local/opt/zig-0.17.*)
-  --work-dir DIR       Build working directory (default: temp dir, cleaned on exit unless --keep-work-dir)
-  --keep-work-dir      Keep the patched build source directory after finishing
+  --work-dir DIR       Caller-owned build directory; never deleted, and must not already contain tensorfold-src
+                       (default: temp dir, cleaned on exit unless --keep-work-dir)
+  --keep-work-dir      Keep the temp build directory after finishing
   --dry-run-patches    Clone pinned upstream, verify SHA-256, apply patches, then exit without compiling
   -h, --help           Show this help message
 EOF
@@ -58,7 +59,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --zig) ZIG_BIN="$2"; shift 2 ;;
-    --work-dir) WORK_DIR="$2"; KEEP_WORK_DIR=1; shift 2 ;;
+    --work-dir) WORK_DIR="$2"; shift 2 ;;
     --keep-work-dir) KEEP_WORK_DIR=1; shift ;;
     --dry-run-patches) DRY_RUN_PATCHES=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -75,6 +76,16 @@ fi
 for cmd in git shasum xcrun; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "[build_metal] ERROR: Required tool '$cmd' not found (install Xcode Command Line Tools: xcode-select --install)." >&2
+    exit 1
+  fi
+done
+
+# Required license/notice files: DUNNO's are checked now; both lists are verified again after install (step 8)
+DUNNO_DOCS=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION)
+UPSTREAM_REQ_DOCS=(LICENSE NOTICE LICENSES/MIT.txt THIRD_PARTY_NOTICES.md credits.md)
+for doc in "${DUNNO_DOCS[@]}"; do
+  if [[ ! -s "${REPO_ROOT}/${doc}" ]]; then
+    echo "[build_metal] ERROR: Missing required license/notice file ${REPO_ROOT}/${doc}" >&2
     exit 1
   fi
 done
@@ -122,18 +133,24 @@ echo "[build_metal] Verifying patches/metal/SHA256SUMS.txt..."
 (cd "${PATCH_DIR}" && shasum -a 256 -c SHA256SUMS.txt)
 
 # 4. Prepare working directory & clone pinned upstream TensorFold
+# Only a temp dir created here is ever deleted; a caller-supplied WORK_DIR is never removed.
+CREATED_WORK_DIR=0
 if [[ -z "$WORK_DIR" ]]; then
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dunno-metal-build.XXXXXX")"
+  CREATED_WORK_DIR=1
 fi
 cleanup() {
-  if [[ "$KEEP_WORK_DIR" -eq 0 && -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+  if [[ "$CREATED_WORK_DIR" -eq 1 && "$KEEP_WORK_DIR" -eq 0 && -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
   fi
 }
 trap cleanup EXIT
 
 SRC_DIR="${WORK_DIR}/tensorfold-src"
-rm -rf "$SRC_DIR"
+if [[ -e "$SRC_DIR" ]]; then
+  echo "[build_metal] ERROR: Refusing to overwrite existing ${SRC_DIR}; pass an empty --work-dir or remove it manually" >&2
+  exit 1
+fi
 mkdir -p "$SRC_DIR"
 
 echo "[build_metal] Fetching pinned upstream TensorFold (${UPSTREAM_REF:0:12})..."
@@ -241,13 +258,7 @@ fi
 # 8. Install binary, compat symlink, and DUNNO + upstream TensorFold license/notice files (all required)
 DOC_DIR="${INSTALL_DIR}/share/doc/dunno"
 UPSTREAM_DOC_DIR="${DOC_DIR}/upstream-tensorfold"
-DUNNO_DOCS=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION)
-for f in "${DUNNO_DOCS[@]/#/${REPO_ROOT}/}" "${SRC_DIR}/LICENSE" "${SRC_DIR}/NOTICE"; do
-  if [[ ! -s "$f" ]]; then
-    echo "[build_metal] ERROR: Missing required license/notice file ${f}" >&2
-    exit 1
-  fi
-done
+rm -rf "${UPSTREAM_DOC_DIR:?}"
 mkdir -p "$INSTALL_DIR" "$UPSTREAM_DOC_DIR"
 for doc in "${DUNNO_DOCS[@]}"; do
   cp -f "${REPO_ROOT}/${doc}" "${DOC_DIR}/${doc}"
@@ -257,7 +268,7 @@ for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md docs/credits.
     cp -Rf "${SRC_DIR}/${f}" "${UPSTREAM_DOC_DIR}/"
   fi
 done
-for f in "${DUNNO_DOCS[@]/#/${DOC_DIR}/}" "${UPSTREAM_DOC_DIR}/LICENSE" "${UPSTREAM_DOC_DIR}/NOTICE"; do
+for f in "${DUNNO_DOCS[@]/#/${DOC_DIR}/}" "${UPSTREAM_REQ_DOCS[@]/#/${UPSTREAM_DOC_DIR}/}"; do
   if [[ ! -s "$f" ]]; then
     echo "[build_metal] ERROR: Installed notice ${f} is missing or empty" >&2
     exit 1
