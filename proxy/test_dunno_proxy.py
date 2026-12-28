@@ -618,6 +618,106 @@ class TestKVPrefixInvariance(unittest.TestCase):
         self.assertEqual(json.dumps(canon["tools"][0]["function"]["parameters"]), '{"a": 2, "b": 1}')
         self.assertEqual(json.dumps(canon["tools"][1]["function"]["parameters"]), '{"x": 2, "y": 1}')
 
+    def test_152_detect_bash_tool_schema_prefers_required_string_after_canonicalization(self):
+        raw_body = {
+            "model": "Inkling",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "cwd": {"type": "string"},
+                                "timeout": {"type": "integer"},
+                            },
+                            "required": ["timeout", "text"],
+                        },
+                    },
+                },
+                {"type": "function", "function": {"name": "submit", "parameters": {"type": "object", "properties": {}}}},
+            ],
+        }
+        canon, _ = dp.canonicalize_request(raw_body)
+        # Canonicalization sorts properties alphabetically ("cwd" before "text"),
+        # so schema detection must prefer the required string parameter ("text").
+        self.assertEqual(list(canon["tools"][0]["function"]["parameters"]["properties"].keys()), ["cwd", "text", "timeout"])
+        self.assertEqual(dp._detect_bash_tool_schema(canon["tools"]), ("shell", "text"))
+        # Standard command key still wins over required order.
+        std_tools = [{
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cwd": {"type": "string"}, "command": {"type": "string"}},
+                    "required": ["cwd", "command"],
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(std_tools), ("bash", "command"))
+        # Required integer must NOT beat an available string parameter.
+        req_int_tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"timeout": {"type": "integer"}, "text": {"type": "string"}},
+                    "required": ["timeout"],
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(req_int_tools), ("shell", "text"))
+        # Explicitly typed string beats an earlier untyped required property (required or optional).
+        untyped_first_tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"zmeta": {}, "text": {"type": ["null", "string"]}},
+                    "required": ["zmeta"],
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(untyped_first_tools), ("shell", "text"))
+        # Non-string standard command aliases must not bypass type validation (bash and fallback paths).
+        non_str_alias_tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "integer"}, "text": {"type": "string"}},
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(non_str_alias_tools), ("shell", "text"))
+        fallback_non_str_tools = [{
+            "type": "function",
+            "function": {
+                "name": "runner",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cmd": {"type": "boolean"}, "script": {"type": "string"}},
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(fallback_non_str_tools), ("runner", "script"))
+        # Malformed non-dict function/parameters/properties must not raise in either helper.
+        malformed_tools = [
+            {"type": "function", "function": "bad"},
+            {"type": "function", "function": {"parameters": {"properties": {"command": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "tool_x", "parameters": "bad"}},
+            {"type": "function", "function": {"name": "tool_y", "parameters": {"properties": ["command"]}}},
+            {"type": "function", "function": {"name": "runner", "parameters": {"properties": {"cmd": {"type": "string"}}}}},
+        ]
+        canon_mal, _ = dp.canonicalize_request({"model": "Inkling", "tools": malformed_tools})
+        self.assertEqual(dp._detect_bash_tool_schema(canon_mal["tools"]), ("runner", "cmd"))
+
 
 # ---------------------------------------------------------------------------
 # 4. Tier-0 Suppression & Tier-1 Escalation Tests

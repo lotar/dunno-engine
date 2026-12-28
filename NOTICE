@@ -33,7 +33,12 @@ B. MIT + NO CLAUDE License (MITNC-1.0; see LICENSE-MITNC and https://github.com/
    - mixed or extracted/refactored upstream helpers (e.g.
      zig/kernels/cuda/inkling2/dflash_glue.cuh), whose inherited portions retain their
      upstream Apache-2.0 / MIT terms;
-   - external community contributions (A above); and
+   - external community contributions submitted under Apache-2.0 (A above). External
+     contributions explicitly designated MITNC-1.0 by their author under Apache-2.0 Section 5 —
+     currently PR #12's test (`test_151_canonicalize_tools_key_order_when_list_order_matches`
+     in `proxy/test_dunno_proxy.py`, Copyright (c) 2026 @KGoldenboy) — are included under
+     MITNC-1.0 (`LicenseRef-MITNC-1.0`) under their contributor's copyright while surrounding
+     pre-existing proxy code stays Apache-2.0; and
    - all third-party MIT components (C below), explicitly including
      zig/src/families/inkling2/mini_hotvocab32.zig derived from jesdga95/basalt.
    Prior Apache-2.0 grants and third-party upstream notices are unaffected.
