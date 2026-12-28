@@ -1,0 +1,693 @@
+diff --git a/docs/api.md b/docs/api.md
+index aad9f92a9..1969fbcd9 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -130,9 +130,9 @@ routes still require when keys are on. Without the flag no reply carries a CORS
+ | `POST /v1/completions` | Raw text without a chat template, or token IDs |
+ | `POST /v1/messages` | Anthropic Messages: text, supported images, function tools and thinking; JSON or SSE |
+ | `POST /v1/messages/count_tokens` | Count the rendered text prompt; media placeholders are not expanded |
+-| `POST /tokenize`, `POST /v1/tokenize` | vLLM's: a `prompt`'s token IDs, or the IDs a chat request's `messages` render to |
++| `POST /tokenize`, `POST /v1/tokenize` | vLLM's: a `prompt`'s token IDs, or the IDs a chat request's `messages` render to (a `messages` render holds and wakes the engine as `/apply-template` does) |
+ | `POST /detokenize`, `POST /v1/detokenize` | vLLM's: the text of `tokens`, special tokens included |
+-| `POST /apply-template`, `POST /v1/apply-template` | `{"prompt": TEXT}`: the text a `/tokenize` body's `messages` render to (tools, `reasoning_effort`, `chat_template_kwargs`, `add_generation_prompt`, media expanded), special tokens included; no engine work |
++| `POST /apply-template`, `POST /v1/apply-template` | `{"prompt": TEXT}`: the text a `/tokenize` body's `messages` render to (tools, `reasoning_effort`, `chat_template_kwargs`, `add_generation_prompt`, media expanded), special tokens included; nothing is generated, but with `--idle-unload` a `messages` render holds the engine and wakes a parked one (a retryable 503 when the reload fails or the server drains) |
+ | `POST /v1/responses` | OpenAI's Responses API, run as the equivalent chat completion; streamed or non-streamed |
+ | `POST /v1/responses/input_tokens` | The prompt tokens the same `/v1/responses` body would prefill; nothing is generated ([counts](#input-token-counts)) |
+ | `GET /v1/responses` (WebSocket upgrade) | OpenAI's Responses [WebSocket mode](#websocket-mode): `response.create` events over one socket |
+diff --git a/zig/src/server/control_tokens_http_test.zig b/zig/src/server/control_tokens_http_test.zig
+index 5c982d099..0012b962e 100644
+--- a/zig/src/server/control_tokens_http_test.zig
++++ b/zig/src/server/control_tokens_http_test.zig
+@@ -97,7 +97,7 @@ test "request provenance: chat usage equals tokenize count and exact prompt ids
+             @memcpy(conn.buf[0..bytes.len], bytes);
+             conn.start = 0;
+             conn.end = bytes.len;
+-            tokens.post(srv, &conn, a, "/tokenize");
++            tokens.post(srv, &conn, a, "/tokenize", false);
+             const at = std.mem.indexOf(u8, wire.bytes.items, "\r\n\r\n") orelse return error.MissingReply;
+             const tokenized = (try json.parse(a, wire.bytes.items[at + 4 ..])).ok;
+             try std.testing.expectEqual(used, tokenized.get("count").?.int64().?);
+diff --git a/zig/src/server/idle_unload.zig b/zig/src/server/idle_unload.zig
+index 0326d4a8c..3407b3cbf 100644
+--- a/zig/src/server/idle_unload.zig
++++ b/zig/src/server/idle_unload.zig
+@@ -359,14 +359,19 @@ pub fn reloadAt(m: *Manager, srv: *server_mod.Server, reply: Allocator, dir: []c
+         problem_out.* = "the reopened engine does not draft from the recall record; send the request again";
+         return error.ReloadFailed;
+     }
++    var info = opened.engine.info();
++    info.thinking_switch = srv.info.thinking_switch; // the chat template's facts, read once at start-up, not the engine's
++    info.thinking_applicable = srv.info.thinking_applicable;
++    @import("audio.zig").bindLocator(&info, srv.text) catch { // startup's binding, before VERIFYING: a switch keeps this reason
++        opened.close(opened.ctx);
++        problem_out.* = "the reopened engine's audio locator is not a token of the served tokenizer";
++        return error.ReloadFailed;
++    };
+     if (verify) |v| if (!v.check(v.ctx, opened)) { // the caller's own check, before anything publishes
+         opened.close(opened.ctx);
+         problem_out.* = "the reopened engine did not verify";
+         return error.ReloadFailed;
+     };
+-    var info = opened.engine.info();
+-    info.thinking_switch = srv.info.thinking_switch; // the chat template's facts, read once at start-up, not the engine's
+-    info.thinking_applicable = srv.info.thinking_applicable;
+     var keepalive: ?*api.keepalive.Keepalive = null;
+     if (srv.config.keep_warm_s > 0) if (opened.engine.keepaliveTarget()) |target| {
+         keepalive = api.keepalive.Keepalive.start(m.gpa, m.io, target, @as(i64, srv.config.keep_warm_s) * std.time.ns_per_s) catch |e| blk: {
+@@ -515,4 +520,5 @@ test {
+     _ = @import("idle_unload_policy.zig");
+     _ = @import("idle_unload_review_test.zig");
+     _ = @import("idle_unload_switch_test.zig");
++    _ = @import("idle_unload_tokens_test.zig");
+ }
+diff --git a/zig/src/server/idle_unload_test.zig b/zig/src/server/idle_unload_test.zig
+index 88fc94c85..94dc07fd0 100644
+--- a/zig/src/server/idle_unload_test.zig
++++ b/zig/src/server/idle_unload_test.zig
+@@ -213,17 +213,28 @@ pub const Harness = struct {
+         m.cond.broadcast(self.io);
+     }
+ 
+-    /// Waits on the manager's condition for the unload `expire` makes due; a zero `timeout_ms` checks once.
++    /// Waits on the manager's condition for the unload `expire` makes due, at most `timeout_ms`; 0 checks once.
+     pub fn waitParked(self: *Harness, timeout_ms: u32) !void {
+         const m = self.man.?;
+         m.mutex.lockUncancelable(self.io);
+         defer m.mutex.unlock(self.io);
+-        if (m.state != .unloaded) {
+-            if (timeout_ms == 0) return error.CloseNotComplete;
+-            while (m.state != .unloaded) m.cond.waitUncancelable(self.io, &m.mutex);
++        if (m.state == .unloaded) return;
++        if (timeout_ms == 0) return error.CloseNotComplete;
++        const until = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }).toDeadline(self.io);
++        while (m.state != .unloaded) {
++            if (until.deadline.durationFromNow(self.io).raw.nanoseconds <= 0) return error.CloseNotComplete;
++            m.cond.waitTimeout(self.io, &m.mutex, until) catch |err| if (err != error.Timeout) return err;
+         }
+     }
+ 
++    /// The manager's in-flight engine work, read under its lock.
++    pub fn active(self: *Harness) u32 {
++        const m = self.man.?;
++        m.mutex.lockUncancelable(self.io);
++        defer m.mutex.unlock(self.io);
++        return m.active;
++    }
++
+     /// Waits for completed park under the same lock the timer uses to publish the state.
+     pub fn waitUnloaded(self: *Harness, timeout_ms: u32) !void {
+         return self.waitParked(timeout_ms);
+diff --git a/zig/src/server/idle_unload_tokens_test.zig b/zig/src/server/idle_unload_tokens_test.zig
+new file mode 100644
+index 000000000..cf04c7497
+--- /dev/null
++++ b/zig/src/server/idle_unload_tokens_test.zig
+@@ -0,0 +1,403 @@
++//! T128: the token routes' messages renders read the engine's vision offer; idle unload must never free it under them.
++const std = @import("std");
++const api = @import("engine_api");
++const json = @import("json");
++const cli = @import("cli.zig");
++const http = @import("http_conn.zig");
++const idle_unload = @import("idle_unload.zig");
++const wait = @import("wait_reason.zig");
++const HfText = @import("hf_text.zig").HfText;
++const Harness = @import("idle_unload_test.zig").Harness;
++const Wire = @import("image_test_harness.zig").Wire;
++const t = std.testing;
++const Allocator = std.mem.Allocator;
++const Count = std.atomic.Value(u32);
++
++/// The audio offer's locator: any single added token of the fixture's tokenizer binds; the bad one binds none.
++const locator = "<|im_end|>";
++const bad_locator = "<|no such token|>";
++/// The exact header every 503 wait carries (routes.sendDraining).
++const retry_after = std.fmt.comptimePrint("\r\nRetry-After: {d}\r\n", .{@import("routes.zig").retry_after_s});
++
++/// One engine generation: its vision offer points at this struct and at heap markers its close poisons and frees.
++const Eng = struct {
++    fx: *Fixture,
++    markers: []u32 = &.{},
++    live: std.atomic.Value(bool) = .init(false),
++    prepares: Count = .init(0),
++
++    fn engine(e: *Eng) api.Engine {
++        return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
++    }
++    fn info(ctx: *anyopaque) api.Info {
++        const e: *Eng = @ptrCast(@alignCast(ctx));
++        const v: api.Vision = .{ .ctx = e, .prepare = prepare, .image_token = e.markers[0], .markers = e.markers, .image_tokens = 64, .max_images = 4 };
++        // an engine's audio offer arrives unbound (audio_token 0): the server binds the locator's id
++        const named = if (e.fx.bad_locator) bad_locator else locator;
++        const o: ?api.AudioOffer = if (e.fx.audio) .{ .ctx = e, .prepare = undefined, .locator = named, .audio_tokens = 64, .max_audios = 1 } else null;
++        return .{ .lanes = 1, .name = "fake", .vision = v, .audio = o };
++    }
++    fn submit(_: *anyopaque, _: api.Id, _: *const api.Request, _: api.Sink) api.SubmitError!void {
++        return error.Closed;
++    }
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
++        out.* = .{ .healthy = true };
++    }
++    fn memory(_: *anyopaque, _: bool) ?api.Memory {
++        return null;
++    }
++    /// A closed engine's prepare is the use-after-free: counted, never served.
++    fn prepare(ctx: *anyopaque, a: Allocator, _: []const u8, _: u32) anyerror!api.PreparedImage {
++        const e: *Eng = @ptrCast(@alignCast(ctx));
++        if (!e.live.load(.acquire)) {
++            _ = e.fx.unsafe.fetchAdd(1, .acq_rel);
++            return error.ClosedEngine;
++        }
++        _ = e.prepares.fetchAdd(1, .acq_rel);
++        e.fx.prepare_entered.set(t.io);
++        if (e.fx.gate_prepare.load(.acquire)) e.fx.prepare_release.waitUncancelable(t.io);
++        return .{ .pixels = try a.alloc(f32, 0), .gh = 1, .gw = 2, .tokens = 2, .hash = 7 };
++    }
++
++    /// Host.close's effect on the published offer: the markers are poisoned and freed, the context is dead.
++    fn kill(e: *Eng) void {
++        @memset(e.markers, 0xaaaa_aaaa);
++        t.allocator.free(e.markers);
++        e.live.store(false, .release);
++    }
++};
++
++const Fixture = struct {
++    h: Harness = .{},
++    files: @import("control_tokens_fixture.zig").Fixture = undefined,
++    hf: *HfText = undefined,
++    engs: [2]Eng = undefined,
++    current: usize = 0,
++    cycle: ?*std.heap.ArenaAllocator = null,
++    image_token: u32 = 0,
++    audio: bool = false,
++    bad_locator: bool = false,
++    fail_open: bool = false,
++    open_attempts: Count = .init(0),
++    opens: Count = .init(0),
++    closes: Count = .init(0),
++    candidate_closes: Count = .init(0),
++    unsafe: Count = .init(0),
++    gate_prepare: std.atomic.Value(bool) = .init(false),
++    prepare_entered: std.Io.Event = .unset,
++    prepare_release: std.Io.Event = .unset,
++
++    /// The harness's server with an image template, the first engine resident and this fixture's reopen.
++    fn init(fx: *Fixture, a: Allocator, audio: bool) !void {
++        fx.* = .{ .audio = audio };
++        fx.engs = .{ .{ .fx = fx }, .{ .fx = fx } };
++        try fx.h.setup(3600); // the test makes each window due with `expire`
++        errdefer fx.h.deinit();
++        fx.files = try .init(a, 0);
++        errdefer fx.files.deinit();
++        try fx.files.tmp.dir.writeFile(t.io, .{ .sub_path = "chat_template.jinja", .data = @import("image_reuse_test.zig").template });
++        var problem: []const u8 = "";
++        fx.hf = try HfText.load(t.allocator, t.io, fx.files.path, null, a, &problem);
++        errdefer fx.hf.deinit();
++        fx.image_token = fx.hf.text().tokenId("<|image|>").?;
++        try fx.make(0);
++        errdefer t.allocator.free(fx.engs[0].markers);
++        const srv = fx.h.srv.?;
++        const m = fx.h.man.?;
++        m.mutex.lockUncancelable(t.io);
++        defer m.mutex.unlock(t.io);
++        m.re = .{ .ctx = fx, .open = open, .close_held = closeHeld, .replace = replace };
++        srv.text = fx.hf.text();
++        srv.engine = fx.engs[0].engine();
++        srv.info = srv.engine.info();
++        try @import("audio.zig").bindLocator(&srv.info, srv.text); // as startup's input_types.start binds it
++    }
++
++    fn make(fx: *Fixture, i: usize) !void {
++        fx.engs[i].markers = try t.allocator.dupe(u32, &.{fx.image_token});
++        fx.engs[i].live.store(true, .release);
++        fx.current = i;
++    }
++
++    fn deinit(fx: *Fixture) void {
++        fx.prepare_release.set(t.io);
++        fx.h.deinit();
++        if (fx.cycle) |s| @import("idle_unload_closer.zig").destroyScratch(s);
++        for (&fx.engs) |*e| if (e.live.load(.acquire)) t.allocator.free(e.markers);
++        fx.hf.deinit();
++        fx.files.deinit();
++    }
++
++    fn open(ctx: *anyopaque, scratch: Allocator, _: Allocator, _: std.Io, _: []const u8, _: []const u8, _: cli.Args, problem: *[]const u8) anyerror!?api.Opened {
++        const fx: *Fixture = @ptrCast(@alignCast(ctx));
++        _ = fx.open_attempts.fetchAdd(1, .acq_rel);
++        if (fx.fail_open) {
++            problem.* = "the fake open failed";
++            return error.OpenFailed;
++        }
++        _ = try scratch.dupe(u8, "fake-reload-scratch"); // a refused reload must free its scratch: the leak check sees it
++        _ = fx.opens.fetchAdd(1, .acq_rel);
++        try fx.make(1);
++        return .{ .engine = fx.engs[1].engine(), .close = closeCandidate, .ctx = fx };
++    }
++
++    /// A candidate the reload refused before publishing: it closes, as the published one would.
++    fn closeCandidate(ctx: *anyopaque) void {
++        const fx: *Fixture = @ptrCast(@alignCast(ctx));
++        fx.engs[1].kill();
++        _ = fx.candidate_closes.fetchAdd(1, .acq_rel);
++    }
++
++    fn closeHeld(ctx: *anyopaque) void {
++        const fx: *Fixture = @ptrCast(@alignCast(ctx));
++        fx.engs[fx.current].kill();
++        _ = fx.closes.fetchAdd(1, .acq_rel);
++    }
++
++    fn replace(ctx: *anyopaque, _: api.Opened, scratch: *std.heap.ArenaAllocator) void {
++        const fx: *Fixture = @ptrCast(@alignCast(ctx));
++        if (fx.cycle) |s| @import("idle_unload_closer.zig").destroyScratch(s);
++        fx.cycle = scratch;
++    }
++
++    fn park(fx: *Fixture) !void {
++        fx.h.expire();
++        try fx.h.waitParked(3000);
++    }
++};
++
++/// Waits at most `ms` for `event`: a worker that never signals fails the test instead of hanging it.
++fn waitFor(event: *std.Io.Event, ms: u32) !void {
++    const until = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }).toDeadline(t.io);
++    while (!event.isSet()) event.waitTimeout(t.io, until) catch |err| {
++        if (err != error.Timeout) return err;
++        if (!event.isSet() and until.deadline.durationFromNow(t.io).raw.nanoseconds <= 0) return error.EventTimeout;
++    };
++}
++
++const Reply = struct { code: u16, headers: []const u8, body: []const u8 };
++
++/// One POST through the server's own dispatch, without a socket.
++fn post(srv: anytype, a: Allocator, path: []const u8, body: []const u8) !Reply {
++    var wire: Wire = .{ .a = a };
++    const length = try std.fmt.allocPrint(a, "{d}", .{body.len});
++    var conn: http.Conn = .{
++        .fd = -1,
++        .buf = try a.dupe(u8, body),
++        .end = body.len,
++        .peer = "",
++        .gpa = a,
++        .version = "HTTP/1.1",
++        .method = "POST",
++        .path = path,
++        .headers = try a.dupe(http.Header, &.{.{ .name = "Content-Length", .value = length }}),
++        .write_hooks = .{ .ctx = &wire, .write = Wire.write },
++    };
++    srv.dispatch(&conn, a);
++    const raw = wire.bytes.items;
++    const at = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.NoReply;
++    return .{ .code = try std.fmt.parseInt(u16, raw[9..12], 10), .headers = raw[0 .. at + 2], .body = raw[at + 4 ..] };
++}
++
++/// A 503 wait exactly: Retry-After's value and the JSON body's `error.code`.
++fn expectWait(a: Allocator, reply: Reply, w: wait.Wait) !void {
++    try t.expectEqual(@as(u16, 503), reply.code);
++    try t.expect(std.mem.indexOf(u8, reply.headers, retry_after) != null);
++    const body = (try json.parse(a, reply.body)).ok;
++    try t.expectEqualStrings(w.code, body.get("error").?.get("code").?.string);
++}
++
++const image_body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoBAgA=\"}},{\"type\":\"text\",\"text\":\"x\"}]}]}";
++
++test "idle tokens: a parked image render wakes and prepares on the reloaded engine, never the freed one" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var fx: Fixture = undefined;
++    try fx.init(a, false);
++    defer fx.deinit();
++    for ([_][]const u8{ "/tokenize", "/v1/tokenize", "/apply-template", "/v1/apply-template" }, 1..) |path, n| {
++        try fx.park();
++        try t.expect(!fx.engs[fx.current].live.load(.acquire)); // the parked offer's markers are freed
++        const reply = try post(fx.h.srv.?, a, path, image_body);
++        try t.expectEqual(@as(u16, 200), reply.code);
++        try t.expectEqual(@as(u32, 0), fx.unsafe.load(.acquire)); // no closed engine's prepare ran
++        try t.expectEqual(@as(u32, @intCast(n)), fx.opens.load(.acquire));
++        try t.expectEqual(@as(u32, @intCast(n)), fx.engs[1].prepares.load(.acquire));
++        try t.expect(!fx.h.man.?.isParked());
++    }
++    try t.expectEqual(@as(u32, 0), fx.engs[0].prepares.load(.acquire));
++}
++
++/// Opens the prepare gate and joins the worker; it borrows this stack's fixture, so a stuck one fails fast.
++fn finish(fx: *Fixture, exited: *std.Io.Event, thread: std.Thread) void {
++    fx.prepare_release.set(t.io);
++    waitFor(exited, 5000) catch @panic("inFlight worker thread stuck after prepare release");
++    thread.join();
++}
++
++/// A render gated inside prepare: one idle hold and one drain count, whichever lease routes took; the park waits.
++fn inFlight(switched: bool) !void {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    var fx: Fixture = undefined;
++    try fx.init(arena.allocator(), false);
++    defer fx.deinit();
++    const srv = fx.h.srv.?;
++    var state: @import("model_switch.zig").Switch = .{ .re = fx.h.reopen() };
++    if (switched) srv.switch_state = &state; // --allow-switch: the route's lease counts the request
++    defer srv.switch_state = null;
++    fx.gate_prepare.store(true, .release);
++    var reply: anyerror!Reply = error.NoReply;
++    var request_arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer request_arena.deinit();
++    var finished: std.atomic.Value(bool) = .init(false);
++    var worker_done: std.Io.Event = .unset;
++    const Run = struct {
++        fn run(f: *Fixture, a: Allocator, out: *anyerror!Reply, done: *std.atomic.Value(bool), exited: *std.Io.Event) void {
++            defer {
++                done.store(true, .release);
++                f.prepare_entered.set(t.io); // an early return wakes the waiting test, which then fails fast
++                exited.set(t.io);
++            }
++            out.* = post(f.h.srv.?, a, "/v1/tokenize", image_body);
++        }
++    };
++    const thread = try std.Thread.spawn(.{}, Run.run, .{ &fx, request_arena.allocator(), &reply, &finished, &worker_done });
++    var joined = false;
++    defer if (!joined) finish(&fx, &worker_done, thread);
++    try waitFor(&fx.prepare_entered, 5000); // the render is inside the engine's prepare, or the worker returned
++    try t.expect(!finished.load(.acquire));
++    try t.expectEqual(@as(u32, 1), fx.h.active());
++    try t.expectEqual(@as(u32, 1), srv.generating.load(.seq_cst)); // counted once, by the lease or by the render
++    fx.h.expire();
++    try t.expectError(error.CloseNotComplete, fx.h.waitParked(400)); // the window is due: an unheld route parks
++    try t.expectEqual(@as(u32, 0), fx.closes.load(.acquire));
++    try t.expect(fx.engs[0].live.load(.acquire));
++    finish(&fx, &worker_done, thread);
++    joined = true;
++    try t.expectEqual(@as(u16, 200), (try reply).code);
++    try t.expectEqual(@as(u32, 0), fx.h.active());
++    try t.expectEqual(@as(u32, 0), srv.generating.load(.seq_cst));
++    try fx.park(); // the route's end re-armed the window: the park lands after it
++    try t.expectEqual(@as(u32, 1), fx.closes.load(.acquire));
++    try t.expectEqual(@as(u32, 0), fx.unsafe.load(.acquire));
++}
++
++test "idle tokens: an in-flight image render holds the engine; the park waits for its end" {
++    try inFlight(false);
++    try inFlight(true);
++}
++
++test "idle tokens: a failed wake answers 503 with Retry-After and never touches the freed offer" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var fx: Fixture = undefined;
++    try fx.init(a, false);
++    defer fx.deinit();
++    try fx.park();
++    fx.fail_open = true;
++    for ([_][]const u8{ "/v1/tokenize", "/v1/apply-template" }, 1..) |path, n| {
++        try expectWait(a, try post(fx.h.srv.?, a, path, image_body), wait.reload_failed);
++        try t.expectEqual(@as(u32, @intCast(n)), fx.open_attempts.load(.acquire)); // one reload a request
++    }
++    try t.expectEqual(@as(u32, 0), fx.unsafe.load(.acquire));
++    try t.expectEqual(@as(u32, 0), fx.opens.load(.acquire));
++    try t.expectEqual(@as(u32, 0), fx.candidate_closes.load(.acquire)); // no candidate opened
++    try t.expect(fx.h.man.?.isParked()); // still parked: the next request retries the reload
++}
++
++test "idle tokens: a stop's drain refuses a render with 503 and never wakes the parked engine (switch off)" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var fx: Fixture = undefined;
++    try fx.init(a, false);
++    defer fx.deinit();
++    const srv = fx.h.srv.?;
++    try t.expect(srv.switch_state == null); // the switch lease counts nothing here: the render counts itself
++    try fx.park();
++    srv.draining.store(true, .seq_cst);
++    defer srv.draining.store(false, .seq_cst);
++    for ([_][]const u8{ "/v1/tokenize", "/v1/apply-template" }) |path|
++        try expectWait(a, try post(srv, a, path, image_body), wait.restarting);
++    try t.expectEqual(@as(u32, 0), srv.generating.load(.seq_cst)); // the count is released with the refusal
++    try t.expectEqual(@as(u32, 0), fx.open_attempts.load(.acquire));
++    try t.expect(fx.h.man.?.isParked());
++}
++
++test "idle tokens: null and empty messages answer 400 and leave the engine parked" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var fx: Fixture = undefined;
++    try fx.init(a, false);
++    defer fx.deinit();
++    try fx.park();
++    for ([_][]const u8{ "/v1/tokenize", "/v1/apply-template" }) |path| {
++        for ([_][]const u8{ "{\"messages\":null}", "{\"messages\":[]}", "{\"messages\":\"hi\"}" }) |body| {
++            const reply = try post(fx.h.srv.?, a, path, body);
++            try t.expectEqual(@as(u16, 400), reply.code);
++            const message = (try json.parse(a, reply.body)).ok.get("error").?.get("message").?.string;
++            try t.expectEqualStrings("messages must be a non-empty list", message);
++        }
++    }
++    try t.expectEqual(@as(u32, 0), fx.open_attempts.load(.acquire));
++    try t.expect(fx.h.man.?.isParked());
++}
++
++test "idle tokens: prompt-only tokenize and detokenize read the text alone and leave the engine parked" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var fx: Fixture = undefined;
++    try fx.init(a, false);
++    defer fx.deinit();
++    try fx.park();
++    const tokens = try post(fx.h.srv.?, a, "/v1/tokenize", "{\"prompt\":\"hi\"}");
++    try t.expectEqual(@as(u16, 200), tokens.code);
++    try t.expect(std.mem.indexOf(u8, tokens.body, "\"tokens\"") != null);
++    const text = try post(fx.h.srv.?, a, "/detokenize", "{\"tokens\":[104,105]}");
++    try t.expectEqual(@as(u16, 200), text.code);
++    try t.expect(std.mem.indexOf(u8, text.body, "\"prompt\"") != null);
++    try t.expectEqual(@as(u32, 0), fx.open_attempts.load(.acquire));
++    try t.expect(fx.h.man.?.isParked());
++}
++
++test "idle tokens: a reload binds the audio locator's token id as startup did" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    var fx: Fixture = undefined;
++    try fx.init(arena.allocator(), true);
++    defer fx.deinit();
++    const want = fx.hf.text().tokenId(locator).?;
++    try t.expect(want != 0);
++    try t.expectEqual(want, fx.h.srv.?.info.audio.?.audio_token);
++    try fx.park();
++    var problem: []const u8 = "";
++    try fx.h.reload(&problem);
++    try t.expectEqual(@as(u32, 1), fx.opens.load(.acquire));
++    try t.expectEqual(want, fx.h.srv.?.info.audio.?.audio_token); // the reopened offer arrived with 0
++}
++
++test "idle tokens: an unbindable audio locator closes the candidate, stays parked and retries cleanly" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    var fx: Fixture = undefined;
++    try fx.init(arena.allocator(), true);
++    defer fx.deinit();
++    try fx.park();
++    fx.bad_locator = true; // the reopened engine names a locator the served tokenizer lacks
++    var problem: []const u8 = "";
++    try t.expectError(error.ReloadFailed, fx.h.reload(&problem));
++    try t.expectEqual(@as(u32, 1), fx.candidate_closes.load(.acquire)); // closed once; its scratch freed (leak check)
++    try t.expectEqual(idle_unload.State.unloaded, fx.h.state());
++    try t.expect(fx.h.man.?.isParked());
++    fx.bad_locator = false;
++    try fx.h.reload(&problem);
++    try t.expectEqual(@as(u32, 2), fx.open_attempts.load(.acquire));
++    try t.expectEqual(@as(u32, 1), fx.candidate_closes.load(.acquire));
++    try t.expectEqual(fx.hf.text().tokenId(locator).?, fx.h.srv.?.info.audio.?.audio_token);
++}
+diff --git a/zig/src/server/image_reuse_test.zig b/zig/src/server/image_reuse_test.zig
+index 35e0d1a41..2d363a14c 100644
+--- a/zig/src/server/image_reuse_test.zig
++++ b/zig/src/server/image_reuse_test.zig
+@@ -13,7 +13,7 @@ const t = std.testing;
+ const Allocator = std.mem.Allocator;
+ 
+ /// A Qwen-like template: each message's text and image parts in order, an image part as its one `<|image|>`.
+-const template =
++pub const template =
+     \\{% for m in messages %}<|im_start|>{{ m['role'] }}
+     \\{% if m['content'] is string %}{{ m['content'] }}{% else %}{% for p in m['content'] %}{% if p['type'] == 'text' %}{{ p['text'] }}{% else %}<|image|>{% endif %}{% endfor %}{% endif %}<|im_end|>
+     \\{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
+diff --git a/zig/src/server/request_gate.zig b/zig/src/server/request_gate.zig
+index 064faeefe..9ba81f74e 100644
+--- a/zig/src/server/request_gate.zig
++++ b/zig/src/server/request_gate.zig
+@@ -44,7 +44,7 @@ pub const Held = struct {
+     }
+ };
+ 
+-/// A parked engine that could not wake: the wait sent and the problem the route logs.
++/// A parked engine that could not wake: the wait sent, and the problem `idle_unload.wakeReload` logged.
+ pub const Waiting = struct { wait: wait.Wait, problem: []const u8 };
+ 
+ pub const Refusal = union(enum) {
+@@ -96,7 +96,7 @@ pub fn enter(srv: *Server, a: Allocator, key_digest: ?[32]u8, group: RouteGroup,
+             return e;
+         },
+     };
+-    e.refusal = modelKind(srv, kind) orelse wake(srv, a);
++    e.refusal = modelKind(srv, kind) orelse if (wake(srv, a)) |w| .{ .waiting = w } else null;
+     return e;
+ }
+ 
+@@ -112,11 +112,13 @@ fn modelKind(srv: *Server, kind: RouteKind) ?Refusal {
+     return null;
+ }
+ 
+-/// The wake for every engine-using route: a parked server reloads under the `active` count this begin raised.
+-fn wake(srv: *Server, a: Allocator) ?Refusal {
++/// The wake for every engine-using route: a parked server reloads under the `active` count its begin raised.
++pub fn wake(srv: *Server, a: Allocator) ?Waiting {
+     const m = srv.idle_manager orelse return null;
+-    const problem = idle_unload.wakeReload(m, srv, a) catch |err|
+-        return .{ .waiting = .{ .wait = wait.reload_failed, .problem = @errorName(err) } };
++    const problem = idle_unload.wakeReload(m, srv, a) catch |err| { // the one failure wakeReload does not log
++        @import("log.zig").line("idle reload failed: {s}", .{@errorName(err)});
++        return .{ .wait = wait.reload_failed, .problem = @errorName(err) };
++    };
+     if (problem.len == 0) return null;
+-    return .{ .waiting = .{ .wait = wait.reloadReason(problem), .problem = problem } };
++    return .{ .wait = wait.reloadReason(problem), .problem = problem };
+ }
+diff --git a/zig/src/server/responses_ws_turn.zig b/zig/src/server/responses_ws_turn.zig
+index ddb9ecfd4..2ac2fe819 100644
+--- a/zig/src/server/responses_ws_turn.zig
++++ b/zig/src/server/responses_ws_turn.zig
+@@ -173,10 +173,7 @@ fn gateProblem(a: Allocator, r: request_gate.Refusal) Problem {
+         .switching => .{ .status = 503, .kind = "server_error", .code = wait.engine_switching.code, .message = wait.engine_switching.message },
+         .overloaded => |o| .{ .status = 429, .kind = "rate_limit_error", .code = admission.code(o.reason), .message = admission.message(o.reason) },
+         .model_kind => |text| Problem.fromBody(a, 400, text),
+-        .waiting => |w| blk: {
+-            log.line("idle reload failed: {s}", .{w.problem});
+-            break :blk .{ .status = 503, .kind = "server_error", .code = w.wait.code, .message = w.wait.message };
+-        },
++        .waiting => |w| .{ .status = 503, .kind = "server_error", .code = w.wait.code, .message = w.wait.message },
+     };
+ }
+ 
+diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
+index 1a289e4c4..4d7b4df0b 100644
+--- a/zig/src/server/routes.zig
++++ b/zig/src/server/routes.zig
+@@ -35,7 +35,6 @@ const voice_routes = @import("drama_voice_routes.zig");
+ const Server = @import("server.zig").Server;
+ const request_gate = @import("request_gate.zig");
+ const admission = @import("request_admission.zig");
+-const log = @import("log.zig");
+ const wait = @import("wait_reason.zig");
+ const Conn = http_conn.Conn;
+ const Allocator = std.mem.Allocator;
+@@ -258,7 +257,7 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+         const lease = model_switch_install.enter(srv);
+         defer lease.release(srv);
+         if (lease.why) |why| return leaseRefusal(conn, a, why, false); // POST: the dispatcher skipped the body here
+-        return tokens.post(srv, conn, a, route);
++        return tokens.post(srv, conn, a, route, lease.taken);
+     };
+     const is_edit = std.mem.eql(u8, route, speech_edit.route) or std.mem.eql(u8, route, speech_edit.align_route);
+     const is_speech = std.mem.eql(u8, route, "/v1/audio/speech") or is_edit;
+@@ -340,10 +339,7 @@ fn refuse(conn: *Conn, a: Allocator, anthropic_shape: bool, refusal: request_gat
+         .switching => waiting(conn, anthropic_shape, wait.engine_switching),
+         .overloaded => |r| overloaded(conn, anthropic_shape, r),
+         .model_kind => |body| conn.sendJson(400, body),
+-        .waiting => |w| {
+-            log.line("idle reload failed: {s}", .{w.problem});
+-            waiting(conn, anthropic_shape, w.wait);
+-        },
++        .waiting => |w| waiting(conn, anthropic_shape, w.wait), // idle_unload.wakeReload logged why
+     }
+ }
+ 
+diff --git a/zig/src/server/tokens.zig b/zig/src/server/tokens.zig
+index 9f860d908..fec08a3bc 100644
+--- a/zig/src/server/tokens.zig
++++ b/zig/src/server/tokens.zig
+@@ -23,10 +23,19 @@ fn flag(cx: *Cx, body: Value, name: []const u8, default: bool) errors.Refused!bo
+     return v.bool;
+ }
+ 
++/// Whether `messages` is a render's shape, a non-empty list: only then does a render read the engine's media offers.
++fn renders(raw: ?Value) bool {
++    const v = raw orelse return false;
++    return v == .array and v.array.len > 0;
++}
++
+ /// The ids a body renders to, with main's named effort and media expansion preserved.
+ pub fn messageIds(srv: *Server, cx: *Cx, body: Value) errors.Refused![]const u32 {
+     const generation = try flag(cx, body, "add_generation_prompt", true);
+-    const normalized = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
++    const raw = body.get("messages");
++    // another shape is the normalizer's own 400, refused before `srv.media()` reads the engine's offers unheld
++    const media: messages.Media = if (renders(raw)) srv.media() else .{};
++    const normalized = try messages.normalizeWith(cx, raw, "system", srv.needs_user_after_tool, media);
+     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, body.get("tools"), srv.text.deferred_native);
+     const tools = tool_specs.active(cx, body.get("tools"), body.get("tool_choice")) catch |e| switch (e) {
+         error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
+@@ -67,7 +76,9 @@ fn tokenize(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
+     try @import("prompt_budget.zig").ids(cx, ids.len);
+     const o = try json.newObject(a);
+     try o.put(a, "count", try json.intValue(a, ids.len));
+-    try o.put(a, "max_model_len", if (srv.info.context_window > 0) try json.intValue(a, srv.info.context_window) else .null);
++    // the reload swaps `srv.info` under the manager's lock: read the window there too, without waking the engine
++    const window = (if (srv.idle_manager) |m| m.readInfo(srv) else srv.info).context_window;
++    try o.put(a, "max_model_len", if (window > 0) try json.intValue(a, window) else .null);
+     const list = try a.alloc(Value, ids.len);
+     for (ids, list) |t, *slot| slot.* = try json.intValue(a, t);
+     try o.put(a, "tokens", .{ .array = list });
+@@ -99,7 +110,7 @@ fn detokenize(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
+     return .{ .object = o };
+ }
+ 
+-/// The prompt text /tokenize's `messages` render to, decoded with its special tokens: no engine work.
++/// The prompt text /tokenize's `messages` render to, decoded with its special tokens; `post` holds the engine for it.
+ fn applyTemplate(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
+     if (body != .object) return cx.refuse("the request body must be a JSON object");
+     if (!body.has("messages")) return cx.refuse("messages is required");
+@@ -111,12 +122,25 @@ fn applyTemplate(srv: *Server, cx: *Cx, body: Value) errors.Refused!Value {
+     return .{ .object = o };
+ }
+ 
+-/// `route` is one of `paths`.
+-pub fn post(srv: *Server, conn: *Conn, a: Allocator, route: []const u8) void {
++/// `route` is one of `paths`; `counted`: the caller's switch lease already counted this request and read the drain.
++pub fn post(srv: *Server, conn: *Conn, a: Allocator, route: []const u8, counted: bool) void {
+     var cx: Cx = .{ .a = a };
++    const detok = std.mem.endsWith(u8, route, "/detokenize");
+     const reply = blk: {
+         const body = http_body.readJson(conn, &cx) catch break :blk null;
+-        const run = if (std.mem.endsWith(u8, route, "/apply-template")) applyTemplate(srv, &cx, body) else if (std.mem.endsWith(u8, route, "/detokenize")) detokenize(srv, &cx, body) else tokenize(srv, &cx, body);
++        // a render reads the engine's media offers (`srv.info.vision`, `.audio`): neither stop nor park may free them
++        const render = !detok and body == .object and renders(body.get("messages")); // other shapes: their own 400
++        const count = render and !counted;
++        if (count) _ = srv.generating.fetchAdd(1, .seq_cst); // counted before the drain flag, as request_gate.enter
++        defer if (count) {
++            _ = srv.generating.fetchSub(1, .seq_cst);
++        };
++        if (count and srv.draining.load(.seq_cst)) return routes.draining(conn, false);
++        const m = if (render) srv.idle_manager else null;
++        if (m) |held| held.begin();
++        defer if (m) |held| held.end();
++        if (m != null) if (@import("request_gate.zig").wake(srv, a)) |w| return routes.waiting(conn, false, w.wait);
++        const run = if (std.mem.endsWith(u8, route, "/apply-template")) applyTemplate(srv, &cx, body) else if (detok) detokenize(srv, &cx, body) else tokenize(srv, &cx, body);
+         break :blk run catch null;
+     };
+     if (reply) |r| return routes.sendValue(conn, a, 200, r);
+@@ -181,6 +205,7 @@ test "HTTP limits: strict tokenization caps ids before reply arrays while unset
+     var srv: Server = undefined;
+     srv.text = @import("mark_text.zig").MarkText.text();
+     srv.info = .{ .context_window = 0 };
++    srv.idle_manager = null;
+     _ = @import("sys").env.unsetenv(name);
+     const plain = try tokenLimitReply(&srv, arena.allocator(), 32769);
+     try std.testing.expectEqual(@as(?i64, 32769), plain.get("count").?.int64());

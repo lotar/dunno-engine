@@ -5,10 +5,12 @@
 # Reproducibly builds the native macOS arm64 `dunno` Metal binary from scratch:
 #   1. Clones pinned upstream ashhart/TensorFold @ 40c4595f9ee24e8da9daaad814eddf4c75c4ae85
 #   2. Verifies SHA-256 checksums of patches/metal/SHA256SUMS.txt
-#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0004, incl. 0003 speed/KV-safety & 0004 Qwen4 chip-aware projection) cleanly in order
+#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0006, incl. 0003 speed/KV-safety, 0004 Qwen4 chip-aware projection,
+#      0005 [T127] prompt-cache vtable lifetime & 0006 [T128] --vision + --idle-unload UAF fix) cleanly in order
 #   4. Builds `zig build native -Doptimize=ReleaseFast -Dversion=<VERSION>`
 #   5. Verifies `dunno --version` and installs `dunno` + compat symlink `tensorfold-native`
-#      into `mac-metal/bin/` (auto-discovered by `mac-metal/serve_metal.sh`)
+#      into `mac-metal/bin/` (auto-discovered by `mac-metal/serve_metal.sh`), plus DUNNO + upstream TensorFold
+#      license/notice files into `<install-dir>/share/doc/dunno/` (build fails if any required notice is missing)
 #
 # Zero inference SSD writes (`--prompt-cache-disk` remains OFF by default).
 # Usage:
@@ -26,7 +28,7 @@ PATCH_DIR="${REPO_ROOT}/patches/metal"
 if [[ -f "${REPO_ROOT}/VERSION" ]]; then
   RELEASE_VERSION="$(tr -d ' \t\r\n' < "${REPO_ROOT}/VERSION")"
 else
-  RELEASE_VERSION="1.0.2"
+  RELEASE_VERSION="1.1.0"
 fi
 
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/ashhart/TensorFold.git}"
@@ -146,7 +148,7 @@ if [[ "$ACTUAL_REF" != "$UPSTREAM_REF" ]]; then
   exit 1
 fi
 
-# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0004 for v1.0.2+)
+# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0004 for v1.0.2, 0001..0006 for v1.1.0+)
 METAL_PATCH_ORDER="${PATCH_DIR}/PATCH_ORDER.txt"
 if [[ ! -f "$METAL_PATCH_ORDER" ]]; then
   echo "[build_metal] ERROR: Missing ${METAL_PATCH_ORDER}" >&2
@@ -172,6 +174,16 @@ if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
     exit 1
   fi
 fi
+case "$RELEASE_VERSION" in
+  1.0.0|1.0.1|1.0.2) ;;
+  *)
+    for req in 0005-dunno-v110-t127-metal-vtable-lifetime.patch 0006-dunno-v110-t128-idle-unload-vision-uaf.patch; do
+      if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "$req"; then
+        echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires ${req} in ${METAL_PATCH_ORDER}." >&2
+        exit 1
+      fi
+    done ;;
+esac
 for pname in "${METAL_PATCHES[@]}"; do
   p="${PATCH_DIR}/${pname}"
   if [[ ! -f "$p" ]]; then
@@ -226,8 +238,31 @@ if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
   done
 fi
 
-# 8. Install binary, compat symlink, and upstream notices
-mkdir -p "$INSTALL_DIR"
+# 8. Install binary, compat symlink, and DUNNO + upstream TensorFold license/notice files (all required)
+DOC_DIR="${INSTALL_DIR}/share/doc/dunno"
+UPSTREAM_DOC_DIR="${DOC_DIR}/upstream-tensorfold"
+DUNNO_DOCS=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION)
+for f in "${DUNNO_DOCS[@]/#/${REPO_ROOT}/}" "${SRC_DIR}/LICENSE" "${SRC_DIR}/NOTICE"; do
+  if [[ ! -s "$f" ]]; then
+    echo "[build_metal] ERROR: Missing required license/notice file ${f}" >&2
+    exit 1
+  fi
+done
+mkdir -p "$INSTALL_DIR" "$UPSTREAM_DOC_DIR"
+for doc in "${DUNNO_DOCS[@]}"; do
+  cp -f "${REPO_ROOT}/${doc}" "${DOC_DIR}/${doc}"
+done
+for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md docs/credits.md; do
+  if [[ -e "${SRC_DIR}/${f}" ]]; then
+    cp -Rf "${SRC_DIR}/${f}" "${UPSTREAM_DOC_DIR}/"
+  fi
+done
+for f in "${DUNNO_DOCS[@]/#/${DOC_DIR}/}" "${UPSTREAM_DOC_DIR}/LICENSE" "${UPSTREAM_DOC_DIR}/NOTICE"; do
+  if [[ ! -s "$f" ]]; then
+    echo "[build_metal] ERROR: Installed notice ${f} is missing or empty" >&2
+    exit 1
+  fi
+done
 cp -f "$BUILT_BIN" "${INSTALL_DIR}/dunno"
 chmod +x "${INSTALL_DIR}/dunno"
 ln -sf "dunno" "${INSTALL_DIR}/tensorfold-native"
@@ -242,4 +277,5 @@ done
 echo "[build_metal] Installed:"
 echo "  Binary:         ${INSTALL_DIR}/dunno"
 echo "  Compat symlink: ${INSTALL_DIR}/tensorfold-native -> dunno"
+echo "  Notices:        ${DOC_DIR}"
 echo "  Next step:      MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked"

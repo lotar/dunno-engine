@@ -1,17 +1,50 @@
 DUNNO — Deep Unified Neural Network Optimizer
 Copyright 2026 DUNNO contributors (Mladen Lotar and contributors)
 
-DUNNO's prior original contributions (including CUDA SM120 engine patches 0054-0085
-excluding 0064, Apple Silicon Metal extensions 0001-0004, OpenAI-compatible DUNNO Proxy,
-Docker/Compose & Metal launch recipes, Colab scripts, benchmark harnesses, and documentation
-committed prior to December 19, 2026) and all upstream Apache-2.0 components remain licensed
-under the Apache License, Version 2.0 (see LICENSE).
+License boundary (release 1.1.0). DUNNO is a mixed-license derivative work; each part keeps
+exactly one of the following terms:
 
-New original contributions authored by Mladen Lotar from December 19, 2026 onward, and any
-files marked with SPDX-License-Identifier: LicenseRef-MITNC-1.0, are licensed under the
-MIT + NO CLAUDE License (MITNC-1.0; see LICENSE-MITNC and https://github.com/the-shop/mitnc),
-which excludes Anthropic, PBC and its Affiliates while preserving MIT-style permissions for
-all other users. Prior Apache-2.0 commits and third-party upstream notices are unaffected.
+A. Apache License, Version 2.0 (see LICENSE):
+   - Upstream TensorFold (Apache-2.0 from 0.6.0; code written before 0.6.0 keeps its MIT
+     notice, section 1) and MiaAI-Lab's 0001-0050 patch series (Apache-2.0) retain their
+     original copyright notices and licenses.
+   - DUNNO contributions committed prior to December 19, 2026: CUDA SM120 engine patches
+     patches/0054-0085 (excluding 0064), Apple Silicon Metal patches patches/metal/0001-0004,
+     the OpenAI-compatible DUNNO Proxy, Docker/Compose & Metal launch recipes, Colab scripts,
+     benchmark harnesses, and documentation.
+   - External community contributions (pull requests by contributors other than Mladen
+     Lotar), which are submitted under Apache-2.0 Section 5 unless the contributor explicitly
+     marks them otherwise.
+
+B. MIT + NO CLAUDE License (MITNC-1.0; see LICENSE-MITNC and https://github.com/the-shop/mitnc):
+   New original contributions authored by Mladen Lotar from December 19, 2026 onward —
+   including the v1.1.0 original modules in CUDA patches patches/0086-0087 and Apple Silicon
+   Metal patches patches/metal/0005-0006, new v1.1.0 documentation and benchmark material,
+   and any file marked SPDX-License-Identifier: LicenseRef-MITNC-1.0. MITNC-1.0 excludes
+   Anthropic, PBC and its Affiliates while preserving MIT-style permissions for all other
+   users. MITNC-1.0 explicitly does NOT apply to:
+   - upstream TensorFold / MiaAI-Lab code quoted as diff context in any patch, which stays
+     under TensorFold's licenses (Apache-2.0, and MIT for pre-0.6.0 code);
+   - mixed or extracted/refactored upstream helpers (e.g.
+     zig/kernels/cuda/inkling2/dflash_glue.cuh), whose inherited portions retain their
+     upstream Apache-2.0 / MIT terms;
+   - external community contributions (A above); and
+   - all third-party MIT components (C below), explicitly including
+     zig/src/families/inkling2/mini_hotvocab32.zig derived from jesdga95/basalt.
+   Prior Apache-2.0 grants and third-party upstream notices are unaffected.
+
+C. MIT License (third-party components, original copyright and permission notices
+   reproduced verbatim in sections 1 and 8): TensorFold pre-0.6.0 code, jesdga95/basalt,
+   knapcio/Inkling-2-Mini-1x-DGX-Spark, tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark,
+   blaesus/dsgb10 & Picom-code/pico-dgx-ds4, SWE-agent/mini-swe-agent, and
+   scaleapi/SWE-bench_Pro-os.
+
+Binary distributions preserve these notices: CUDA images and portable tarballs ship
+LICENSE, LICENSE-MITNC, NOTICE, CREDITS.md and VERSION under /opt/dunno/share/doc/dunno/,
+and Apple Silicon Metal builds (scripts/build_metal.sh) ship the same files under
+${INSTALL_DIR}/share/doc/dunno/. Both also preserve upstream TensorFold's LICENSE, LICENSES/,
+NOTICE, THIRD_PARTY_NOTICES.md, and docs/credits.md under .../share/doc/dunno/upstream-tensorfold/
+(the applied CUDA tree's LICENSES/ includes basalt-MIT.txt and pico-MIT.txt).
 
 DUNNO is a derivative work forked from TensorFold and built atop MiaAI-Lab's
 Inkling-2-Mini recipe. All upstream projects, libraries, and third-party components
@@ -31,14 +64,16 @@ retain their original copyright notices and licenses:
    retains its MIT notice (reproduced below). TensorFold's NOTICE reads:
    "TensorFold / Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
 
-   The patch files in patches/ (0054-0085, excluding 0064) and patches/metal/ (0001-0004)
+   The patch files in patches/ (0054-0087, excluding 0064) and patches/metal/ (0001-0006)
    modify TensorFold's source and are applied at image/binary build time on top of upstream
    TensorFold (and MiaAI-Lab's 0001-0050 patch series on CUDA). The modifications in
-   patches/0054-0085 and patches/metal/0001-0004 are licensed under the Apache License 2.0; the
-   TensorFold code they modify and quote as diff context stays under TensorFold's licenses
+   patches/0054-0085 and patches/metal/0001-0004 are licensed under the Apache License 2.0;
+   Mladen Lotar's original modifications in patches/0086-0087 and patches/metal/0005-0006 are
+   licensed under MITNC-1.0, subject to the exclusions in B above. The TensorFold code all of
+   these patches modify and quote as diff context stays under TensorFold's licenses
    (Apache-2.0, and MIT for pre-0.6.0 code). Upstream TensorFold LICENSES/, NOTICE,
-   THIRD_PARTY_NOTICES.md, and docs/credits.md are preserved inside built containers and
-   tarballs under /opt/dunno/share/doc/dunno/upstream-tensorfold/. Retain TensorFold's
+   THIRD_PARTY_NOTICES.md, and docs/credits.md are preserved inside built containers,
+   tarballs, and Metal installs under share/doc/dunno/upstream-tensorfold/. Retain TensorFold's
    NOTICE and the following MIT notice with any copy of a patched tree:
 
      Copyright (c) 2026 TensorFold contributors
@@ -70,10 +105,15 @@ retain their original copyright notices and licenses:
    attributions for:
    - ajensenwaud (TensorFold PR #4124, patch 0004)
    - SvangenStudios (PR #28 grammar leak fix adapted in patch 0017)
-   - tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark (Apache-2.0, patch 0018)
+   - tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark (MIT, Copyright (c) 2026 Tech2wild; NVFP4
+     draft-head quantization and landing-table calibration, patch 0018, preserved through
+     the v1.1.0 refactor in patch 0087; full notice in section 8.3)
    - plotarmordev (PR #6/#7 loop/prompt fusions, patches 0028-0029)
-   - knapcio/Inkling-2-Mini-1x-DGX-Spark (MIT, hot-vocabulary bitmap & speed levers, patches 0031-0042)
-   - Andy Shu (@blaesus), dsgb10 / pico-dgx-ds4 (MIT, 12-bit bf16x LM head, patch 0042)
+   - knapcio/Inkling-2-Mini-1x-DGX-Spark (MIT, Copyright (c) 2026 Zbigniew Majewski;
+     hot-vocabulary bitmap & speed levers, patches 0031-0042; full notice in section 8.2)
+   - Andy Shu (@blaesus), dsgb10 / pico-dgx-ds4 (MIT, Copyright (c) 2026 Andy Shu; 12-bit
+     bf16x LM head, patch 0042, extended to BF16X trunk projections in v1.1.0 patch 0087;
+     full notice in section 8.4)
    - professorpalmer/kintsugi-method (stray tool-call rescue, patch 0050)
 
 3. Structured Output & Vision Codec Libraries Built/Shipped in Container & Tarball
@@ -133,9 +173,12 @@ retain their original copyright notices and licenses:
 5. Evaluation Harness Patches & External Benchmark Suites
    - swebench/host_mini_swe_try_finally.patch modifies v2/tooling/host_mini_swe.py from
      Scale AI's SWE-bench_Pro-os (https://github.com/scaleapi/SWE-bench_Pro-os, v2.0.0),
-     Copyright (c) 2026 Scale AI, Inc., MIT License.
+     Copyright (c) 2026 Scale AI, Inc, MIT License (full notice in section 8.6).
    - Harbor (https://github.com/laude-institute/harbor, Laude Institute): Apache License 2.0.
-   - mini-swe-agent (https://github.com/SWE-agent/mini-swe-agent, Princeton / SWE-agent): MIT License.
+   - mini-swe-agent (https://github.com/SWE-agent/mini-swe-agent, Princeton / SWE-agent):
+     MIT License. swebench/mini_local.yaml is derived from mini-swe-agent v2.4.6
+     src/minisweagent/config/mini.yaml, with DUNNO hygiene rules added (full notice in
+     section 8.5).
 
 6. External Model Weights & Speculative Drafters (NOT Included or Redistributed)
    Model checkpoints and drafters are obtained separately by the user and mounted read-only
@@ -154,9 +197,193 @@ retain their original copyright notices and licenses:
    - Blackfrost-AI/Cyber-Frost-35B / -FP8 / -NVFP4 (Blackfrost AI): Apache License, Version 2.0.
    - Blackfrost-AI/Cyber-Frost-35B-DFlash2 (Blackfrost AI): retains upstream Hugging Face terms.
 
-7. Research & Experimental Lab Attributions
+7. Research, Benchmark Comparisons & Clean-Room References (No Third-Party Code Copied)
+   The following are external references only: DUNNO's implementations are clean-room, and
+   no code or data from them is incorporated beyond the MIT components listed in section 8.
    - Weight-Space Programming (Concept Country, 2026):
      https://github.com/conceptcountry/weight-space-programming,
-     Copyright 2026 Concept Country, Apache License 2.0.
+     Copyright 2026 Concept Country, Apache License 2.0 (experimental research reference).
+   - Basalt (https://github.com/jesdga95/basalt, commit 2fefceb): benchmarked, unmodified, as
+     the v1.1.0 RTX 5090 BF16 & Q8_0 speed/parity comparator. Only the 32,768-token draft
+     vocabulary (section 8.1) is incorporated; no Basalt engine code is copied.
+   - Four Over Six (Cook et al., arXiv:2512.02010, https://github.com/mit-han-lab/fouroversix):
+     clean-room opt-in fouroversix_mae scaling (patch 0083, default OFF).
+   - Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs (Benedikt Ebing &
+     Goran Glavaš, EMNLP 2026, arXiv:2612.13386): clean-room Eq. 4 implementation in
+     mini_moe_override.zig (patch 0086, DUNNO_MOE_TOP_K / DUNNO_MOE_EQ4_RESCALE, default OFF).
+
+8. Third-Party MIT Components — Verbatim Copyright & Permission Notices
+   Each component below remains under its MIT License (never MITNC-1.0). The notice text
+   between the dashed lines is reproduced verbatim from the upstream LICENSE file.
+
+   8.1 jesdga95/basalt — Jesús Gulfo (@jesdga95); draft vocabulary contributed by @xyehya
+   Source: https://github.com/jesdga95/basalt, data/draft-vocab/inkling2-dflash2.txt (commit
+   9aa0452bce; benchmarked at 2fefceb). Derived 32,768-token DFlash2 hot-vocabulary bitmap in
+   zig/src/families/inkling2/mini_hotvocab32.zig (SPDX-License-Identifier: MIT, patch 0087;
+   default ON), shipped with LICENSES/basalt-MIT.txt in the applied CUDA tree. Explicitly
+   excluded from MITNC-1.0.
+-------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-------------------------------------------------------------------------------
+
+   8.2 knapcio/Inkling-2-Mini-1x-DGX-Spark — Zbigniew Majewski
+   Source: https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark. 64K hot-vocabulary bitmap
+   (mini_hotvocab.zig, inkling2-mini-hot-r2.json) and single-GPU speed levers (MiaAI-Lab
+   patches 0031-0042).
+-------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2026 Zbigniew Majewski
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-------------------------------------------------------------------------------
+
+   8.3 tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark — Tech2wild
+   Source: https://github.com/tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark. NVFP4 draft-head
+   quantization (fp4Of) and landing-table calibration, adapted via MiaAI-Lab patch 0018 and
+   preserved (with restored inline attribution) in v1.1.0 patch 0087 (mini_dflash_types.zig,
+   mini_dflash.zig, mini_dflash_load.zig, mini_boot_pack.zig).
+-------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2026 Tech2wild
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-------------------------------------------------------------------------------
+
+   8.4 blaesus/dsgb10 & Picom-code/pico-dgx-ds4 — Andy Shu (@blaesus)
+   Sources: https://github.com/blaesus/dsgb10 and https://github.com/Picom-code/pico-dgx-ds4
+   (both repositories carry the identical MIT notice below). Lossless 12-bit bf16x tiled LM
+   head weight coding (MiaAI-Lab patch 0042) and the v1.1.0 BF16X trunk projections
+   (bf16x_trunk.cu / mini_bf16x_trunk.zig, patch 0087); LICENSES/pico-MIT.txt is preserved.
+-------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2026 Andy Shu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-------------------------------------------------------------------------------
+
+   8.5 SWE-agent/mini-swe-agent — Kilian A. Lieret and Carlos E. Jimenez
+   Source: https://github.com/SWE-agent/mini-swe-agent (v2.4.6). swebench/mini_local.yaml is
+   derived from src/minisweagent/config/mini.yaml.
+-------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2025 Kilian A. Lieret and Carlos E. Jimenez
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-------------------------------------------------------------------------------
+
+   8.6 scaleapi/SWE-bench_Pro-os — Scale AI, Inc
+   Source: https://github.com/scaleapi/SWE-bench_Pro-os (v2.0.0). swebench/
+   host_mini_swe_try_finally.patch carries context from v2/tooling/host_mini_swe.py.
+-------------------------------------------------------------------------------
+MIT License
+
+Copyright (c) 2026 Scale AI, Inc
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-------------------------------------------------------------------------------
 
 See CREDITS.md for the complete contributor roll, upstream library inspirations, and research citations.
