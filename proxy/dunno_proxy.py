@@ -2060,9 +2060,9 @@ def canonicalize_request(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         canon_tools.sort(
             key=lambda t: str((t.get("function") or {}).get("name") if isinstance(t, dict) else "")
         )
+        body = dict(body)
+        body["tools"] = canon_tools
         if canon_tools != tools:
-            body = dict(body)
-            body["tools"] = canon_tools
             changed = True
 
     msgs = body.get("messages")
