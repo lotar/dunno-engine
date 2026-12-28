@@ -155,14 +155,22 @@ installed_dunno_matches_release() {
     upstream-tensorfold/LICENSES/MIT.txt upstream-tensorfold/THIRD_PARTY_NOTICES.md upstream-tensorfold/credits.md)
   [[ "$PRE_110" == 1 ]] || docs+=(upstream-tensorfold/LICENSES/basalt-MIT.txt upstream-tensorfold/LICENSES/pico-MIT.txt)
   MISMATCH_REASON=""
-  [[ -x "$bin" ]] || { MISMATCH_REASON="missing executable $bin"; return 1; }
-  [[ -s "$root/native/lib/libtfgrammar.so" ]] || { MISMATCH_REASON="missing $root/native/lib/libtfgrammar.so"; return 1; }
-  ver="$(export_cuda_ld_path; "$bin" --version 2>&1 || true)"
-  [[ "$ver" == *"dunno ${RELEASE_VERSION} "* ]] || { MISMATCH_REASON="'dunno --version' reports '${ver}', expected 'dunno ${RELEASE_VERSION} '"; return 1; }
-  [[ "$(tr -d '[:space:]' < "$doc/VERSION" 2>/dev/null || true)" == "$RELEASE_VERSION" ]] || \
+  [[ -f "$bin" && -x "$bin" ]] || { MISMATCH_REASON="missing executable file $bin"; return 1; }
+  [[ -f "$root/native/lib/libtfgrammar.so" && -s "$root/native/lib/libtfgrammar.so" ]] || \
+    { MISMATCH_REASON="missing $root/native/lib/libtfgrammar.so"; return 1; }
+  if ! ver="$(export_cuda_ld_path; "$bin" --version 2>&1)"; then
+    MISMATCH_REASON="'$bin --version' exited non-zero: ${ver}"
+    return 1
+  fi
+  # Exact banner from 0082: "dunno <VERSION> (based on TensorFold)" on a single line.
+  [[ "$ver" == "dunno ${RELEASE_VERSION} "* && "$ver" != *$'\n'* ]] || {
+    MISMATCH_REASON="'dunno --version' reports '${ver}', expected prefix 'dunno ${RELEASE_VERSION} '"
+    return 1
+  }
+  [[ -f "$doc/VERSION" && -s "$doc/VERSION" && "$(tr -d '[:space:]' < "$doc/VERSION")" == "$RELEASE_VERSION" ]] || \
     { MISMATCH_REASON="$doc/VERSION does not equal ${RELEASE_VERSION}"; return 1; }
   for f in "${docs[@]}"; do
-    [[ -s "$doc/$f" ]] || { MISMATCH_REASON="missing license/notice file $doc/$f"; return 1; }
+    [[ -f "$doc/$f" && -s "$doc/$f" ]] || { MISMATCH_REASON="missing license/notice file $doc/$f"; return 1; }
   done
   for sym in "${markers[@]}"; do
     grep -a -qF "$sym" "$bin" || { MISMATCH_REASON="$bin is missing the DUNNO ${RELEASE_VERSION} marker '${sym}' (0081/0086/0087)"; return 1; }
@@ -174,6 +182,25 @@ REBUILD_HINT="Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tar
 verify_dunno_binary() {
   local root="${1:-$PREFIX}"
   installed_dunno_matches_release "$root" || die "DUNNO at $root does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON}. ${REBUILD_HINT}"
+}
+
+# Swap state shared with _rollback_and_die (also run from the INT/TERM trap during a restore).
+SWAP_STAGE="" SWAP_BACKUP="" SWAP_MOVED=0
+
+# Undo a restore in progress: drop the stage dir and any unverified new $PREFIX, move the previous
+# install back, then die with msg plus the honest rollback outcome.
+_rollback_and_die() {
+  local msg="$1"
+  trap - INT TERM
+  [[ -z "$SWAP_STAGE" ]] || rm -rf -- "$SWAP_STAGE"
+  [[ "$SWAP_MOVED" != 1 ]] || rm -rf -- "${PREFIX:?}"
+  if [[ -n "$SWAP_BACKUP" && -e "$SWAP_BACKUP" ]]; then
+    if [[ ! -e "$PREFIX" ]] && mv "$SWAP_BACKUP" "$PREFIX"; then
+      die "${msg} (previous install restored)"
+    fi
+    die "${msg} (ROLLBACK FAILED: previous install remains at ${SWAP_BACKUP})"
+  fi
+  die "$msg"
 }
 
 build_or_restore_engine() {
@@ -210,37 +237,37 @@ Then upload it (or pass PREBUILT_TAR=/path/to/dunno-engine-sm${SM}-${RELEASE_VER
   tar -tzf "$restore_from" >/dev/null 2>&1 || die "Corrupt or unreadable DUNNO tarball: $restore_from (existing $PREFIX left untouched)"
   ensure_cuda_runtime_libs
 
-  # Stage beside $PREFIX, verify fully, then swap; the existing install is only replaced by a verified one.
-  local parent stage_dir backup_dir=""
+  # Stage beside $PREFIX, verify fully, then swap. The previous install is kept as $SWAP_BACKUP until the
+  # new one is moved in, linked and re-verified; any failure or INT/TERM before that rolls back.
+  local parent
   parent="$(dirname "$PREFIX")"
   mkdir -p "$parent"
-  stage_dir="$(mktemp -d "$parent/.dunno-stage.XXXXXX")" || die "Cannot create a staging directory in $parent"
-  if ! tar -xzf "$restore_from" -C "$stage_dir" --strip-components=2 2>/dev/null; then
-    rm -rf -- "$stage_dir"
-    die "Failed to extract $restore_from (existing $PREFIX left untouched)"
+  SWAP_STAGE="" SWAP_BACKUP="" SWAP_MOVED=0
+  SWAP_STAGE="$(mktemp -d "$parent/.dunno-stage.XXXXXX")" || die "Cannot create a staging directory in $parent"
+  trap '_rollback_and_die "Interrupted while installing DUNNO ${RELEASE_VERSION} into $PREFIX"' INT TERM
+  if ! tar -xzf "$restore_from" -C "$SWAP_STAGE" --strip-components=2 2>/dev/null; then
+    _rollback_and_die "Failed to extract $restore_from (existing $PREFIX left untouched)"
   fi
-  if ! installed_dunno_matches_release "$stage_dir"; then
-    rm -rf -- "$stage_dir"
-    die "DUNNO tarball $restore_from does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON} (existing $PREFIX left untouched). ${REBUILD_HINT}"
+  if ! installed_dunno_matches_release "$SWAP_STAGE"; then
+    _rollback_and_die "DUNNO tarball $restore_from does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON} (existing $PREFIX left untouched). ${REBUILD_HINT}"
   fi
   if [[ -e "$PREFIX" ]]; then
-    backup_dir="${PREFIX}.bak.$$"
-    rm -rf -- "$backup_dir"
-    if ! mv "$PREFIX" "$backup_dir"; then
-      rm -rf -- "$stage_dir"
-      die "Cannot move existing $PREFIX aside (left untouched)"
-    fi
+    rm -rf -- "${PREFIX}.bak.$$"
+    mv "$PREFIX" "${PREFIX}.bak.$$" || _rollback_and_die "Cannot move existing $PREFIX aside (left untouched)"
+    SWAP_BACKUP="${PREFIX}.bak.$$"
   fi
-  if ! mv "$stage_dir" "$PREFIX"; then
-    if [[ -n "$backup_dir" && -e "$backup_dir" ]]; then mv "$backup_dir" "$PREFIX" || true; fi
-    rm -rf -- "$stage_dir"
-    die "Failed to install staged DUNNO ${RELEASE_VERSION} into $PREFIX (previous install restored)"
+  mv "$SWAP_STAGE" "$PREFIX" || _rollback_and_die "Failed to install staged DUNNO ${RELEASE_VERSION} into $PREFIX"
+  SWAP_STAGE="" SWAP_MOVED=1
+  if ! ln -sf "$PREFIX/native/bin/dunno" /usr/local/bin/dunno || ! ln -sf /usr/local/bin/dunno /usr/local/bin/tensorfold-native; then
+    _rollback_and_die "Failed to link /usr/local/bin/dunno to $PREFIX"
   fi
-  [[ -z "$backup_dir" ]] || rm -rf -- "$backup_dir"
+  if ! installed_dunno_matches_release "$PREFIX"; then
+    _rollback_and_die "Installed DUNNO at $PREFIX failed post-swap verification: ${MISMATCH_REASON}"
+  fi
+  trap - INT TERM
+  [[ -z "$SWAP_BACKUP" ]] || rm -rf -- "$SWAP_BACKUP"
+  SWAP_BACKUP="" SWAP_MOVED=0
 
-  ln -sf "$PREFIX/native/bin/dunno" /usr/local/bin/dunno
-  ln -sf /usr/local/bin/dunno /usr/local/bin/tensorfold-native
-  verify_dunno_binary "$PREFIX"
   export_cuda_ld_path
   log "Restored DUNNO (release $RELEASE_VERSION): $(dunno --version)"
 }
