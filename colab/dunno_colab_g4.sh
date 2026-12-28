@@ -147,7 +147,13 @@ installed_dunno_matches_release() {
   MISMATCH_REASON=""
   [[ -x "$bin" ]] || { MISMATCH_REASON="missing executable $bin"; return 1; }
   [[ -s "$PREFIX/native/lib/libtfgrammar.so" ]] || { MISMATCH_REASON="missing $PREFIX/native/lib/libtfgrammar.so"; return 1; }
-  ver="$(LD_LIBRARY_PATH="${cuda_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$bin" --version 2>&1 || true)"
+  local ld_path="${LD_LIBRARY_PATH:-}"
+  [[ -z "$cuda_lib" ]] || ld_path="${cuda_lib}${ld_path:+:$ld_path}"
+  if [[ -n "$ld_path" ]]; then
+    ver="$(LD_LIBRARY_PATH="$ld_path" "$bin" --version 2>&1 || true)"
+  else
+    ver="$("$bin" --version 2>&1 || true)"
+  fi
   [[ "$ver" == *"dunno ${RELEASE_VERSION} "* ]] || { MISMATCH_REASON="'dunno --version' reports '${ver}', expected 'dunno ${RELEASE_VERSION} '"; return 1; }
   [[ "$(tr -d '[:space:]' < "$doc/VERSION" 2>/dev/null || true)" == "$RELEASE_VERSION" ]] || \
     { MISMATCH_REASON="$doc/VERSION does not equal ${RELEASE_VERSION}"; return 1; }
@@ -198,6 +204,11 @@ Then upload it (or pass PREBUILT_TAR=/path/to/dunno-engine-sm${SM}-${RELEASE_VER
   fi
 
   log "Restoring prebuilt DUNNO ${RELEASE_VERSION} binary from: $restore_from"
+  local tar_list entry
+  tar_list="$(tar -tzf "$restore_from" 2>/dev/null)" || die "Corrupt or unreadable DUNNO tarball: $restore_from (existing $PREFIX left untouched)"
+  for entry in opt/dunno/native/bin/dunno opt/dunno/share/doc/dunno/VERSION; do
+    grep -qxF "$entry" <<<"$tar_list" || die "DUNNO tarball $restore_from is missing $entry (existing $PREFIX left untouched)"
+  done
   ensure_cuda_runtime_libs
   rm -rf -- "${PREFIX:?}"
   mkdir -p "$PREFIX"

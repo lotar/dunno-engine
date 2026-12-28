@@ -22,9 +22,10 @@ B. MIT + NO CLAUDE License (MITNC-1.0; see LICENSE-MITNC and https://github.com/
    Metal patches patches/metal/0005-0006, new v1.1.0 documentation and benchmark material,
    and any file marked SPDX-License-Identifier: LicenseRef-MITNC-1.0. MITNC-1.0 excludes all
    Excluded Parties as defined in LICENSE-MITNC Section 2 (Anthropic, PBC, its Affiliates,
-   successors and assigns, and officers, directors, employees, contractors, agents, or
-   automated systems acting for, on behalf of, or for the benefit of Anthropic, PBC or its
-   Affiliates), while preserving MIT-style permissions for all non-Excluded licensees and the
+   successors and assigns, officers, directors, employees, contractors, or agents acting for,
+   on behalf of, or at the direction of Anthropic, PBC or its Affiliates, and automated
+   systems owned, operated, or controlled by Anthropic, PBC or its Affiliates operating for
+   their benefit), while preserving MIT-style permissions for all non-Excluded licensees and the
    Independent Users qualification in LICENSE-MITNC Section 2(c). MITNC-1.0 explicitly does
    NOT apply to:
    - upstream TensorFold / MiaAI-Lab code quoted as diff context in any patch, which stays
