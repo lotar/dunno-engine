@@ -136,41 +136,44 @@ check_gpu() {
   log "GPU: $info"
 }
 
-# Returns 0 iff $PREFIX holds exactly DUNNO $RELEASE_VERSION with its required license/notice files;
-# otherwise sets MISMATCH_REASON and returns 1.
+# Prepend the CUDA 13.3 runtime dir (when present) to LD_LIBRARY_PATH, never adding an empty ':' entry.
+export_cuda_ld_path() {
+  local d="/usr/local/cuda-13.3/lib64"
+  [[ -d "$d" ]] || return 0
+  case ":${LD_LIBRARY_PATH:-}:" in *":$d:"*) return 0 ;; esac
+  export LD_LIBRARY_PATH="${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+# Returns 0 iff root (default $PREFIX) holds exactly DUNNO $RELEASE_VERSION: binary + markers, libtfgrammar,
+# version, VERSION file and all required license/notice files. Otherwise sets MISMATCH_REASON and returns 1.
 installed_dunno_matches_release() {
-  local bin="$PREFIX/native/bin/dunno" doc="$PREFIX/share/doc/dunno" cuda_lib="/usr/local/cuda-13.3/lib64" ver f
-  [[ -d "$cuda_lib" ]] || cuda_lib=""
+  local root="${1:-$PREFIX}"
+  local bin="$root/native/bin/dunno" doc="$root/share/doc/dunno" ver f sym
+  local markers=("or the next tool call")
+  [[ "$PRE_110" == 1 ]] || markers+=(DUNNO_MOE_TOP_K TF_INKLING2_DFLASH2_HOTVOCAB_32K)
   local docs=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION upstream-tensorfold/LICENSE upstream-tensorfold/NOTICE
     upstream-tensorfold/LICENSES/MIT.txt upstream-tensorfold/THIRD_PARTY_NOTICES.md upstream-tensorfold/credits.md)
   [[ "$PRE_110" == 1 ]] || docs+=(upstream-tensorfold/LICENSES/basalt-MIT.txt upstream-tensorfold/LICENSES/pico-MIT.txt)
   MISMATCH_REASON=""
   [[ -x "$bin" ]] || { MISMATCH_REASON="missing executable $bin"; return 1; }
-  [[ -s "$PREFIX/native/lib/libtfgrammar.so" ]] || { MISMATCH_REASON="missing $PREFIX/native/lib/libtfgrammar.so"; return 1; }
-  local ld_path="${LD_LIBRARY_PATH:-}"
-  [[ -z "$cuda_lib" ]] || ld_path="${cuda_lib}${ld_path:+:$ld_path}"
-  if [[ -n "$ld_path" ]]; then
-    ver="$(LD_LIBRARY_PATH="$ld_path" "$bin" --version 2>&1 || true)"
-  else
-    ver="$("$bin" --version 2>&1 || true)"
-  fi
+  [[ -s "$root/native/lib/libtfgrammar.so" ]] || { MISMATCH_REASON="missing $root/native/lib/libtfgrammar.so"; return 1; }
+  ver="$(export_cuda_ld_path; "$bin" --version 2>&1 || true)"
   [[ "$ver" == *"dunno ${RELEASE_VERSION} "* ]] || { MISMATCH_REASON="'dunno --version' reports '${ver}', expected 'dunno ${RELEASE_VERSION} '"; return 1; }
   [[ "$(tr -d '[:space:]' < "$doc/VERSION" 2>/dev/null || true)" == "$RELEASE_VERSION" ]] || \
     { MISMATCH_REASON="$doc/VERSION does not equal ${RELEASE_VERSION}"; return 1; }
   for f in "${docs[@]}"; do
     [[ -s "$doc/$f" ]] || { MISMATCH_REASON="missing license/notice file $doc/$f"; return 1; }
   done
+  for sym in "${markers[@]}"; do
+    grep -a -qF "$sym" "$bin" || { MISMATCH_REASON="$bin is missing the DUNNO ${RELEASE_VERSION} marker '${sym}' (0081/0086/0087)"; return 1; }
+  done
 }
 
+REBUILD_HINT="Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
+
 verify_dunno_binary() {
-  local bin="$PREFIX/native/bin/dunno" sym
-  local rebuild="Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
-  local markers=("or the next tool call")
-  [[ "$PRE_110" == 1 ]] || markers+=(DUNNO_MOE_TOP_K TF_INKLING2_DFLASH2_HOTVOCAB_32K)
-  installed_dunno_matches_release || die "DUNNO at $PREFIX does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON}. ${rebuild}"
-  for sym in "${markers[@]}"; do
-    grep -a -qF "$sym" "$bin" || die "$bin is missing the DUNNO ${RELEASE_VERSION} marker '${sym}' (0081/0086/0087). ${rebuild}"
-  done
+  local root="${1:-$PREFIX}"
+  installed_dunno_matches_release "$root" || die "DUNNO at $root does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON}. ${REBUILD_HINT}"
 }
 
 build_or_restore_engine() {
@@ -204,21 +207,41 @@ Then upload it (or pass PREBUILT_TAR=/path/to/dunno-engine-sm${SM}-${RELEASE_VER
   fi
 
   log "Restoring prebuilt DUNNO ${RELEASE_VERSION} binary from: $restore_from"
-  local tar_list entry
-  tar_list="$(tar -tzf "$restore_from" 2>/dev/null)" || die "Corrupt or unreadable DUNNO tarball: $restore_from (existing $PREFIX left untouched)"
-  for entry in opt/dunno/native/bin/dunno opt/dunno/share/doc/dunno/VERSION; do
-    grep -qxF "$entry" <<<"$tar_list" || die "DUNNO tarball $restore_from is missing $entry (existing $PREFIX left untouched)"
-  done
+  tar -tzf "$restore_from" >/dev/null 2>&1 || die "Corrupt or unreadable DUNNO tarball: $restore_from (existing $PREFIX left untouched)"
   ensure_cuda_runtime_libs
-  rm -rf -- "${PREFIX:?}"
-  mkdir -p "$PREFIX"
-  tar -xzf "$restore_from" -C "$PREFIX" --strip-components=2
-  verify_dunno_binary
+
+  # Stage beside $PREFIX, verify fully, then swap; the existing install is only replaced by a verified one.
+  local parent stage_dir backup_dir=""
+  parent="$(dirname "$PREFIX")"
+  mkdir -p "$parent"
+  stage_dir="$(mktemp -d "$parent/.dunno-stage.XXXXXX")" || die "Cannot create a staging directory in $parent"
+  if ! tar -xzf "$restore_from" -C "$stage_dir" --strip-components=2 2>/dev/null; then
+    rm -rf -- "$stage_dir"
+    die "Failed to extract $restore_from (existing $PREFIX left untouched)"
+  fi
+  if ! installed_dunno_matches_release "$stage_dir"; then
+    rm -rf -- "$stage_dir"
+    die "DUNNO tarball $restore_from does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON} (existing $PREFIX left untouched). ${REBUILD_HINT}"
+  fi
+  if [[ -e "$PREFIX" ]]; then
+    backup_dir="${PREFIX}.bak.$$"
+    rm -rf -- "$backup_dir"
+    if ! mv "$PREFIX" "$backup_dir"; then
+      rm -rf -- "$stage_dir"
+      die "Cannot move existing $PREFIX aside (left untouched)"
+    fi
+  fi
+  if ! mv "$stage_dir" "$PREFIX"; then
+    if [[ -n "$backup_dir" && -e "$backup_dir" ]]; then mv "$backup_dir" "$PREFIX" || true; fi
+    rm -rf -- "$stage_dir"
+    die "Failed to install staged DUNNO ${RELEASE_VERSION} into $PREFIX (previous install restored)"
+  fi
+  [[ -z "$backup_dir" ]] || rm -rf -- "$backup_dir"
+
   ln -sf "$PREFIX/native/bin/dunno" /usr/local/bin/dunno
   ln -sf /usr/local/bin/dunno /usr/local/bin/tensorfold-native
-  if [[ -d /usr/local/cuda-13.3/lib64 ]]; then
-    export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
-  fi
+  verify_dunno_binary "$PREFIX"
+  export_cuda_ld_path
   log "Restored DUNNO (release $RELEASE_VERSION): $(dunno --version)"
 }
 
@@ -331,9 +354,7 @@ start_server() {
     die "START_PROXY=1 requires dunno_proxy.py (checked PROXY_PY=$PROXY_PY). Upload proxy/dunno_proxy.py or pass START_PROXY=0 for direct engine mode."
   fi
 
-  if [[ -d /usr/local/cuda-13.3/lib64 ]]; then
-    export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
-  fi
+  export_cuda_ld_path
 
   # Verified DUNNO RTX PRO 6000 (sm_120) tuning — KL-proven All-BF16 Reference (`R` / `B_both`) defaults:
   # FULL_KV_BF16=1 + RING_KV_BF16=1 (0.000e+00 reference KL across all 48 attention visits, >55 GiB headroom),
