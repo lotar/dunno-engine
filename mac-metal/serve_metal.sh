@@ -274,6 +274,42 @@ build_engine_cmd() {
       exit 2
       ;;
   esac
+
+  # Opt-in MongrelKV flags forwarded to a MongrelKV-enabled dunno/TensorFold binary ONLY when explicitly requested.
+  if [ "${DUNNO_ENGINE_MONGREL_KV:-0}" = "1" ]; then
+    if [ -n "${DUNNO_MONGREL_KV_DIRS:-}" ]; then
+      local IFS_BAK="$IFS"
+      IFS=":"
+      local mk_dir
+      for mk_dir in $DUNNO_MONGREL_KV_DIRS; do
+        [ -n "$mk_dir" ] && ENGINE_CMD+=(--enable-mongrel-kv-dir "$mk_dir")
+      done
+      IFS="$IFS_BAK"
+    fi
+    if [ -n "${DUNNO_MONGREL_KV_HMAC_KEY_FILE:-}" ]; then
+      ENGINE_CMD+=(--mongrel-kv-hmac-key-file "$DUNNO_MONGREL_KV_HMAC_KEY_FILE")
+    fi
+    if [ -n "${DUNNO_MONGREL_KV_BASE_FINGERPRINT:-}" ]; then
+      ENGINE_CMD+=(--mongrel-kv-base-fingerprint "$DUNNO_MONGREL_KV_BASE_FINGERPRINT")
+    fi
+    if [ -n "${DUNNO_MONGREL_KV_SYSTEM_PROMPT_SHA256:-}" ]; then
+      ENGINE_CMD+=(--mongrel-kv-system-prompt-sha256 "$DUNNO_MONGREL_KV_SYSTEM_PROMPT_SHA256")
+    fi
+    if [ "${DUNNO_MONGREL_KV_ALLOW_INLINE:-0}" = "1" ]; then
+      ENGINE_CMD+=(--mongrel-kv-allow-inline)
+    fi
+  fi
+}
+
+build_proxy_mongrel_kv_args() {
+  PROXY_MK_ARGS=()
+  if [ -n "${DUNNO_MONGREL_KV_DIRS:-}" ] || [ "${DUNNO_MONGREL_KV_ALLOW_INLINE:-0}" = "1" ]; then
+    if [ "${DRAFT_MODE:-none}" = "mtp" ]; then
+      PROXY_MK_ARGS+=(--mongrel-kv-mtp-active)
+    elif [ "${DRAFT_MODE:-none}" = "drafter" ]; then
+      PROXY_MK_ARGS+=(--mongrel-kv-drafter-active)
+    fi
+  fi
 }
 
 cmd_start_or_fg() {
@@ -366,6 +402,7 @@ cmd_start_or_fg() {
   fi
 
   build_engine_cmd "$dunno_bin"
+  build_proxy_mongrel_kv_args
 
   export DUNNO_MEMORY_LIMIT_GB="$mem_limit_gb"
   export DUNNO_REASONING_FIELD="${DUNNO_REASONING_FIELD:-both}"
@@ -412,7 +449,8 @@ cmd_start_or_fg() {
         --backend "http://${BIND}:${ENGINE_PORT}" \
         --backend-name "$SERVED_NAME" \
         --backend-model "$SERVED_NAME" \
-        --engine-has-0079 "${ENGINE_HAS_0079:-auto}" >"$PROXY_LOG" 2>&1 &
+        --engine-has-0079 "${ENGINE_HAS_0079:-auto}" \
+        ${PROXY_MK_ARGS[@]+"${PROXY_MK_ARGS[@]}"} >"$PROXY_LOG" 2>&1 &
       px_pid=$!
       echo "$px_pid" >"$PROXY_PID_FILE"
       wait_http_200 "http://${BIND}:${PROXY_PORT}/health" "dunno-proxy" 30 "$px_pid"
@@ -442,7 +480,8 @@ cmd_start_or_fg() {
       --backend "http://${BIND}:${ENGINE_PORT}" \
       --backend-name "$SERVED_NAME" \
       --backend-model "$SERVED_NAME" \
-      --engine-has-0079 "${ENGINE_HAS_0079:-auto}" >"$PROXY_LOG" 2>&1 </dev/null &
+      --engine-has-0079 "${ENGINE_HAS_0079:-auto}" \
+      ${PROXY_MK_ARGS[@]+"${PROXY_MK_ARGS[@]}"} >"$PROXY_LOG" 2>&1 </dev/null &
     local px_pid=$!
     echo "$px_pid" >"$PROXY_PID_FILE"
     if ! wait_http_200 "http://${BIND}:${PROXY_PORT}/health" "dunno-proxy" 30 "$px_pid"; then

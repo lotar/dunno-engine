@@ -120,6 +120,76 @@ def _read_git_sha() -> Optional[str]:
     return None
 
 
+_DUNNO_MONGRELKV_MOD: Optional[Any] = None
+
+
+def _load_dunno_mongrelkv() -> Any:
+    """Lazily import sibling `dunno_mongrelkv.py` ONLY when MongrelKV is enabled or requested."""
+    global _DUNNO_MONGRELKV_MOD
+    if _DUNNO_MONGRELKV_MOD is not None:
+        return _DUNNO_MONGRELKV_MOD
+    import importlib.util
+
+    sibling = Path(__file__).resolve().parent / "dunno_mongrelkv.py"
+    if not sibling.is_file():
+        raise ValueError("MongrelKV integration module (dunno_mongrelkv.py) is unavailable")
+    mod_name = "_dunno_mongrelkv_mod"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _DUNNO_MONGRELKV_MOD = existing
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, str(sibling))
+    if spec is None or spec.loader is None:
+        raise ValueError("Cannot load dunno_mongrelkv.py module spec")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    _DUNNO_MONGRELKV_MOD = mod
+    return mod
+
+
+def _strict_no_dup_pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON object key {k!r}")
+        out[k] = v
+    return out
+
+
+def _escape_standard_cache_salt_inline(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """O(1) stdlib-only §5 escape for standard requests carrying `cache_salt`."""
+    escaped = False
+    out = body
+
+    def _norm_one(raw_val: Any) -> Tuple[str, bool]:
+        if not isinstance(raw_val, str) or "\x00" in raw_val:
+            raise ValueError("cache_salt must be a string without NUL bytes")
+        if raw_val.startswith("mongrelkv:"):
+            return "standard:" + raw_val, True
+        return raw_val, False
+
+    if "cache_salt" in body and body["cache_salt"] is not None:
+        new_s, did = _norm_one(body["cache_salt"])
+        if did:
+            out = dict(out)
+            out["cache_salt"] = new_s
+            escaped = True
+
+    eb = out.get("extra_body")
+    if isinstance(eb, dict) and "cache_salt" in eb and eb["cache_salt"] is not None:
+        new_es, did = _norm_one(eb["cache_salt"])
+        if did:
+            if out is body:
+                out = dict(out)
+            neb = dict(eb)
+            neb["cache_salt"] = new_es
+            out["extra_body"] = neb
+            escaped = True
+
+    return out, escaped
+
+
 RELEASE_VERSION = _read_release_version()
 GIT_SHA = _read_git_sha()
 PROXY_VERSION = f"dunno-proxy/{RELEASE_VERSION}"
@@ -924,6 +994,21 @@ class DunnoProxyConfig:
     upstream_timeout_s: Optional[float] = None
     verbose: bool = True
 
+    # Opt-in MongrelKV (`MKKV` v1/v2 + `MHSP`/`CHSP` v1/v2) security & isolation knobs (ALL disabled by default)
+    mongrel_kv_dirs: Tuple[str, ...] = ()
+    mongrel_kv_allow_inline: bool = False
+    mongrel_kv_arch: str = "auto"  # "auto", "none", "gemma4", "qwen4", "nemotron"
+    mongrel_kv_hmac_key_file: str = ""
+    mongrel_kv_base_fingerprint: str = ""
+    mongrel_kv_is_oscar_rv_folded: Optional[bool] = None
+    mongrel_kv_system_prompt_sha256: str = ""
+    mongrel_kv_model_fingerprint: str = ""
+    mongrel_kv_tokenizer_fingerprint: str = ""
+    mongrel_kv_adapter_fingerprint: str = ""
+    mongrel_kv_mtp_active: bool = False
+    mongrel_kv_drafter_active: bool = False
+    mongrel_kv_enforce_validity_window: bool = False
+
     def __post_init__(self) -> None:
         raw_profile = str(self.profile or "5090").strip().lower()
         if raw_profile in ("metal", "mac_metal", "mac-metal"):
@@ -952,10 +1037,25 @@ class DunnoProxyConfig:
             )
         self.backend = self.backend.rstrip("/")
         self.secondary_backend = (self.secondary_backend or "").strip().rstrip("/")
+        self.mongrel_kv_dirs = tuple(
+            str(d).strip() for d in (self.mongrel_kv_dirs or ()) if isinstance(d, str) and d.strip()
+        )
+        self.mongrel_kv_arch = str(self.mongrel_kv_arch or "auto").strip().lower()
+        self.mongrel_kv_hmac_key_file = str(self.mongrel_kv_hmac_key_file or "").strip()
+        self.mongrel_kv_base_fingerprint = str(self.mongrel_kv_base_fingerprint or "").strip()
+        self.mongrel_kv_system_prompt_sha256 = str(self.mongrel_kv_system_prompt_sha256 or "").strip()
+        self.mongrel_kv_model_fingerprint = str(self.mongrel_kv_model_fingerprint or "").strip()
+        self.mongrel_kv_tokenizer_fingerprint = str(self.mongrel_kv_tokenizer_fingerprint or "").strip()
+        self.mongrel_kv_adapter_fingerprint = str(self.mongrel_kv_adapter_fingerprint or "").strip()
+
         self._explicit_backend_name = bool(self.backend_name)
         if not self.backend_name:
             if self.model_profile == "qwen4_moe":
                 self.backend_name = "Qwen4-35B-A3B"
+            elif self.mongrel_kv_arch in ("gemma4", "bolt", "gemma-4", "gemma_4"):
+                self.backend_name = "Gemma-4"
+            elif self.mongrel_kv_arch in ("nemotron", "cascade", "nemotron-h", "nemotron_h"):
+                self.backend_name = "Nemotron-H"
             else:
                 self.backend_name = "Inkling-2-Mini-Derisked"
         if not self.secondary_backend_name:
@@ -999,6 +1099,26 @@ class DunnoProxyConfig:
             self.presubmit_audit_enable = bool(self.presubmit_audit_enable)
         self.context_compact_trigger_tokens = max(0, int(self.context_compact_trigger_tokens))
         self.context_compact_min_yield_chars = max(1, int(self.context_compact_min_yield_chars))
+
+    @property
+    def mongrel_kv_enabled(self) -> bool:
+        return bool(self.mongrel_kv_dirs) or bool(self.mongrel_kv_allow_inline)
+
+    @property
+    def mongrel_kv_has_any_setting(self) -> bool:
+        return any((
+            bool(self.mongrel_kv_dirs),
+            bool(self.mongrel_kv_allow_inline),
+            self.mongrel_kv_arch not in ("", "auto", "none"),
+            bool(self.mongrel_kv_hmac_key_file),
+            bool(self.mongrel_kv_base_fingerprint),
+            self.mongrel_kv_is_oscar_rv_folded is not None,
+            bool(self.mongrel_kv_system_prompt_sha256),
+            bool(self.mongrel_kv_model_fingerprint),
+            bool(self.mongrel_kv_tokenizer_fingerprint),
+            bool(self.mongrel_kv_adapter_fingerprint),
+            bool(self.mongrel_kv_enforce_validity_window),
+        ))
 
     @property
     def has_dual_checkpoint(self) -> bool:
@@ -1189,6 +1309,23 @@ class DunnoProxyConfig:
                 if e("DUNNO_PROXY_VERBOSE") is not None
                 else _env_bool("UNIFIED_PROXY_VERBOSE", True)
             ),
+            mongrel_kv_dirs=tuple(
+                seg.strip()
+                for seg in (e("DUNNO_MONGREL_KV_DIRS") or "").split(os.pathsep)
+                if seg.strip()
+            ),
+            mongrel_kv_allow_inline=_env_bool("DUNNO_MONGREL_KV_ALLOW_INLINE", False),
+            mongrel_kv_arch=(e("DUNNO_MONGREL_KV_ARCH") or "auto").strip().lower(),
+            mongrel_kv_hmac_key_file=(e("DUNNO_MONGREL_KV_HMAC_KEY_FILE") or "").strip(),
+            mongrel_kv_base_fingerprint=(e("DUNNO_MONGREL_KV_BASE_FINGERPRINT") or "").strip(),
+            mongrel_kv_is_oscar_rv_folded=_env_opt_bool("DUNNO_MONGREL_KV_IS_OSCAR_RV_FOLDED"),
+            mongrel_kv_system_prompt_sha256=(e("DUNNO_MONGREL_KV_SYSTEM_PROMPT_SHA256") or "").strip(),
+            mongrel_kv_model_fingerprint=(e("DUNNO_MONGREL_KV_MODEL_FINGERPRINT") or "").strip(),
+            mongrel_kv_tokenizer_fingerprint=(e("DUNNO_MONGREL_KV_TOKENIZER_FINGERPRINT") or "").strip(),
+            mongrel_kv_adapter_fingerprint=(e("DUNNO_MONGREL_KV_ADAPTER_FINGERPRINT") or "").strip(),
+            mongrel_kv_mtp_active=_env_bool("DUNNO_MONGREL_KV_MTP_ACTIVE", False),
+            mongrel_kv_drafter_active=_env_bool("DUNNO_MONGREL_KV_DRAFTER_ACTIVE", False),
+            mongrel_kv_enforce_validity_window=_env_bool("DUNNO_MONGREL_KV_ENFORCE_VALIDITY_WINDOW", False),
         )
         if overrides:
             for k, v in overrides.items():
@@ -1254,6 +1391,9 @@ class DunnoMetrics:
         self.completion_tokens_total = 0
         self.reasoning_tokens_total = 0
         self.zero_reasoning_turns = 0
+        self.mongrel_kv_requests = 0
+        self.mongrel_kv_rejected = 0
+        self.mongrel_kv_cache_salt_escaped = 0
         self.winner_sources: Dict[str, int] = defaultdict(int)
 
     def inc(self, field: str, delta: int = 1) -> None:
@@ -1336,6 +1476,9 @@ class DunnoMetrics:
                 "completion_tokens_total": self.completion_tokens_total,
                 "reasoning_tokens_total": self.reasoning_tokens_total,
                 "zero_reasoning_turns": self.zero_reasoning_turns,
+                "mongrel_kv_requests": self.mongrel_kv_requests,
+                "mongrel_kv_rejected": self.mongrel_kv_rejected,
+                "mongrel_kv_cache_salt_escaped": self.mongrel_kv_cache_salt_escaped,
                 "winner_sources": dict(sorted(self.winner_sources.items())),
                 "uptime_s": round(time.time() - self._started_at, 2),
             }
@@ -1544,8 +1687,37 @@ class RuntimeState:
             if hint is not None:
                 initial_mp = hint
                 self._probed_profile = True
+            elif cfg.mongrel_kv_arch in ("gemma4", "bolt", "gemma-4", "gemma_4", "nemotron", "cascade", "nemotron-h", "nemotron_h"):
+                initial_mp = "generic"
+            elif cfg.mongrel_kv_arch in ("qwen4", "qwen4_moe", "qwen-4", "qwen_4"):
+                initial_mp = "qwen4_moe"
             else:
                 initial_mp = "inkling2"
+
+        # Validate opt-in MongrelKV security policy fail-closed at startup (zero import when disabled)
+        self.mongrel_kv_policy: Optional[Any] = None
+        self.mongrel_kv_page_cache: Optional[Any] = None
+        if cfg.mongrel_kv_has_any_setting:
+            dm = _load_dunno_mongrelkv()
+            self.mongrel_kv_policy = dm.MongrelKVPolicy.build(
+                allowed_dirs=cfg.mongrel_kv_dirs,
+                allow_inline=cfg.mongrel_kv_allow_inline,
+                arch=cfg.mongrel_kv_arch,
+                model_profile=cfg.model_profile,
+                hmac_key_file=cfg.mongrel_kv_hmac_key_file,
+                base_fingerprint=cfg.mongrel_kv_base_fingerprint,
+                is_oscar_rv_folded=cfg.mongrel_kv_is_oscar_rv_folded,
+                system_prompt_sha256=cfg.mongrel_kv_system_prompt_sha256,
+                model_fingerprint=cfg.mongrel_kv_model_fingerprint,
+                tokenizer_fingerprint=cfg.mongrel_kv_tokenizer_fingerprint,
+                adapter_fingerprint=cfg.mongrel_kv_adapter_fingerprint,
+                mtp_active=cfg.mongrel_kv_mtp_active,
+                drafter_active=cfg.mongrel_kv_drafter_active,
+                enforce_validity_window=cfg.mongrel_kv_enforce_validity_window,
+                max_context_tokens=cfg.context_window,
+            )
+            if self.mongrel_kv_policy.enabled:
+                self.mongrel_kv_page_cache = dm.MongrelKVPageCache()
 
         initial_0079 = (
             self._has_0079
@@ -3478,6 +3650,7 @@ def upstream_stream_collect(
     is_secondary: bool = False,
     cancel_group: Optional[CancelGroup] = None,
     allow_loop_guard: bool = True,
+    allow_upstream_mutations: bool = True,
     attempt_id: str = "",
     _orig_body: Optional[Dict[str, Any]] = None,
     _pending_commit: Optional[PendingWatermarkCommit] = None,
@@ -3537,7 +3710,8 @@ def upstream_stream_collect(
             raw_txt = raw.decode("utf-8", "replace")
             # Runtime auto-fallback if upstream lacks 0079 adaptive effort support
             if (
-                status in (400, 422)
+                allow_upstream_mutations
+                and status in (400, 422)
                 and not _0079_retried
                 and (req_body.get("reasoning_effort") == "auto" or "adaptive_min_budget" in req_body)
                 and _UNSUPPORTED_0079_RE.search(raw_txt)
@@ -3570,7 +3744,8 @@ def upstream_stream_collect(
                 )
             # Self-learning HTTP 400/422 effort-enum fallback (e.g. max -> xhigh -> high or strip)
             if (
-                status in (400, 422)
+                allow_upstream_mutations
+                and status in (400, 422)
                 and not _effort_retried
                 and "reasoning_effort" in req_body
                 and _UNSUPPORTED_EFFORT_RE.search(raw_txt)
@@ -3601,7 +3776,7 @@ def upstream_stream_collect(
                         _0079_retried=_0079_retried,
                         _effort_retried=True,
                     )
-            if status == 400 and _compact_retries < 3:
+            if allow_upstream_mutations and status == 400 and _compact_retries < 3:
                 rec_pending: List[PendingWatermarkCommit] = []
                 recovered, did_rec_compact = recover_from_400(
                     req_body,
@@ -3653,7 +3828,7 @@ def upstream_stream_collect(
                 if hollow:
                     return 502, {"error": {"message": f"dunno proxy: {hreason}", "type": "hollow_stream"}}
                 commit_pending_watermark(state, _pending_commit)
-                if isinstance(parsed, dict):
+                if allow_upstream_mutations and isinstance(parsed, dict):
                     state.record_prompt_tokens(req_body, parsed.get("usage"), attempt_id=attempt_id)
                 return 200, parsed
 
@@ -3942,7 +4117,8 @@ def upstream_stream_collect(
             commit_pending_watermark(state, _pending_commit)
             if usage_obj is not None:
                 out["usage"] = usage_obj
-                state.record_prompt_tokens(req_body, usage_obj, attempt_id=attempt_id)
+                if allow_upstream_mutations:
+                    state.record_prompt_tokens(req_body, usage_obj, attempt_id=attempt_id)
             return 200, out
     except Exception as e:
         if cancel_group is not None and cancel_group.is_set():
@@ -3957,7 +4133,7 @@ def upstream_stream_collect(
             pass
 
     if sse_error is not None:
-        if _compact_retries < 3:
+        if allow_upstream_mutations and _compact_retries < 3:
             rec_pending_sse: List[PendingWatermarkCommit] = []
             recovered, did_rec_compact_sse = recover_from_400(
                 req_body,
@@ -9421,6 +9597,85 @@ def single_stream_direct_fallback(
     return code, j
 
 
+def handle_mongrel_kv_request(
+    prepared: Any,
+    orig_body: Dict[str, Any],
+    auth: str,
+    state: RuntimeState,
+    attempt_id: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    """Isolated single-stream passthrough for verified MongrelKV turns.
+
+    Enforces zero proxy prompt mutation: no context compaction, no Quorum-2 consensus,
+    no python tool injection, no presubmit critique, no thinking_budget/reasoning_effort
+    escalation, no loop-guard rewriting, no blind retries, and no secondary-checkpoint
+    failover (preserving base_fingerprint / vo_basis_sha256 / system_prompt_sha256 invariants).
+    """
+    t0 = time.time()
+    cfg = state.cfg
+    state.metrics.inc("total_requests", 1)
+    state.metrics.inc("mongrel_kv_requests", 1)
+
+    req = dict(_strip_proxy_meta(prepared.upstream_req))
+    code, j = upstream_stream_collect(
+        cfg.backend,
+        "/v1/chat/completions",
+        req,
+        auth,
+        state,
+        is_secondary=False,
+        allow_loop_guard=False,
+        allow_upstream_mutations=False,
+        attempt_id=attempt_id,
+    )
+    if code != 200:
+        return code, j
+
+    hollow, hreason = _is_hollow_completion(j)
+    if hollow:
+        return 502, {"error": {"message": f"dunno proxy: mongrel_kv passthrough {hreason}", "type": "hollow_stream"}}
+
+    out = json.loads(json.dumps(j))
+    out["model"] = orig_body.get("model", prepared.base_model)
+    ch0 = (out.get("choices") or [{}])[0]
+    msg0 = ch0.get("message") or {}
+    reas0 = msg0.get("reasoning_content") or msg0.get("reasoning") or ""
+    u = out.get("usage") or {}
+    ptok = int(u.get("prompt_tokens") or 0)
+    ctok = int(u.get("completion_tokens") or 0)
+    cached_tok = int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    rtok = _extract_reasoning_tokens(u, reas0, ctok)
+    state.metrics.add_usage(ptok, cached_tok, ctok, rtok)
+    if rtok == 0:
+        state.metrics.inc("zero_reasoning_turns", 1)
+    state.metrics.inc_map("winner_sources", cfg.backend_name, 1)
+
+    out["dunno_meta"] = {
+        "version": PROXY_SHORT_VERSION,
+        "profile": cfg.profile,
+        "model_profile": state.caps.model_profile,
+        "mode": "mongrel_kv",
+        "route": "mongrel_kv_isolated",
+        "vote": "single",
+        "audit": "disabled",
+        "compacted": False,
+        "consensus": False,
+        "n_samples": 1,
+        "winner_source": cfg.backend_name,
+        "mongrel_kv": {
+            "arch": prepared.arch,
+            "format": prepared.format_name,
+            "page_count": len(prepared.loaded_pages),
+            "total_tokens": prepared.total_tokens,
+            "pos_offset": prepared.pos_offset,
+            "cache_salt_prefix": prepared.cache_salt[:26],
+            "swa_skip_span": prepared.swa_skip_span.to_dict() if prepared.swa_skip_span is not None else None,
+        },
+        "wall_s": round(time.time() - t0, 3),
+    }
+    return 200, out
+
+
 def run_chat_resilient(
     body: Dict[str, Any],
     auth: str,
@@ -9576,8 +9831,52 @@ def make_handler_class(state: RuntimeState):
                             "consec_error": state.cfg.adaptive_floor_consec_error,
                             "presubmit": state.cfg.adaptive_floor_presubmit,
                         },
+                        "mongrel_kv": (
+                            state.mongrel_kv_policy.public_summary()
+                            if state.mongrel_kv_policy is not None
+                            else {
+                                "enabled": False,
+                                "arch": "none",
+                                "allow_inline": False,
+                                "hmac_required": False,
+                                "base_fingerprint_pinned": False,
+                                "is_oscar_rv_folded": None,
+                                "system_prompt_pinned": False,
+                                "allowed_dir_count": 0,
+                                "mtp_active": False,
+                                "drafter_active": False,
+                            }
+                        ),
                         "uptime_s": state.metrics.snapshot()["uptime_s"],
                     },
+                )
+            if path == "/props":
+                if state.mongrel_kv_policy is None or not state.mongrel_kv_policy.enabled:
+                    return self.send_json(
+                        200,
+                        {
+                            "supports_mongrel_kv": False,
+                            "supports_mongrel_kv_v2": False,
+                            "supports_mongrel_kv_hybrid": False,
+                            "supports_mongrel_kv_page_cache": False,
+                            "supports_mongrel_kv_binary_put": False,
+                            "supports_mongrel_kv_kv_min_pos": False,
+                            "mongrel_kv_format": "none",
+                            "arch": "none",
+                            "cached_pages": 0,
+                        },
+                    )
+                caps = state.ensure_capabilities(request_model="")
+                dm = _load_dunno_mongrelkv()
+                return self.send_json(
+                    200,
+                    dm.build_props_payload(
+                        policy=state.mongrel_kv_policy,
+                        effective_model_profile=caps.model_profile,
+                        backend_model=state.cfg.backend_model,
+                        backend_name=state.cfg.backend_name,
+                        page_cache=state.mongrel_kv_page_cache,
+                    ),
                 )
             if path == "/metrics":
                 return self.send_json(200, state.metrics.snapshot())
@@ -9597,14 +9896,70 @@ def make_handler_class(state: RuntimeState):
                 return self.send_json(code, j)
             self.send_json(404, {"error": {"message": f"Not found: {path}"}})
 
+        def do_DELETE(self) -> None:
+            if not self._check_auth():
+                return
+            path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+            prefix = "/v1/mongrelkv/pages/"
+            if not path.startswith(prefix):
+                return self.send_json(404, {"error": {"message": f"Not found: {path}"}})
+            handle = urllib.parse.unquote(path[len(prefix):])
+            if state.mongrel_kv_policy is None or not state.mongrel_kv_policy.enabled:
+                return self.send_json(
+                    400,
+                    {"error": {"message": "MongrelKV is disabled on this server", "type": "mongrel_kv_error"}},
+                )
+            dm = _load_dunno_mongrelkv()
+            code, payload = dm.handle_delete_page_request(
+                handle,
+                headers=self.headers,
+                policy=state.mongrel_kv_policy,
+                page_cache=state.mongrel_kv_page_cache,
+            )
+            return self.send_json(code, payload)
+
         def do_POST(self) -> None:
             if not self._check_auth():
                 return
             path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+            if path == "/v1/mongrelkv/pages":
+                try:
+                    clen = int(self.headers.get("Content-Length") or 0)
+                except Exception:
+                    return self.send_json(400, {"error": {"message": "Invalid Content-Length header"}})
+                if clen <= 0 or clen > 268_435_456:
+                    return self.send_json(
+                        400,
+                        {"error": {"message": f"Invalid /v1/mongrelkv/pages Content-Length {clen}", "type": "mongrel_kv_error"}},
+                    )
+                if state.mongrel_kv_policy is None or not state.mongrel_kv_policy.enabled:
+                    return self.send_json(
+                        400,
+                        {"error": {"message": "MongrelKV is disabled on this server", "type": "mongrel_kv_error"}},
+                    )
+                raw_payload = self.rfile.read(clen)
+                caps_put = state.ensure_capabilities(request_model="")
+                dm = _load_dunno_mongrelkv()
+                code, resp_obj = dm.handle_put_page_request(
+                    raw_payload,
+                    content_type=self.headers.get("Content-Type") or "",
+                    headers=self.headers,
+                    policy=state.mongrel_kv_policy,
+                    page_cache=state.mongrel_kv_page_cache,
+                    effective_model_profile=caps_put.model_profile,
+                    backend_model=state.cfg.backend_model,
+                    backend_name=state.cfg.backend_name,
+                )
+                return self.send_json(code, resp_obj)
             if path != "/v1/chat/completions":
                 return self.send_json(404, {"error": {"message": f"Not found: {path}"}})
 
-            clen = int(self.headers.get("Content-Length") or 0)
+            try:
+                clen = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                return self.send_json(400, {"error": {"message": "Invalid Content-Length header"}})
+            if clen < 0:
+                return self.send_json(400, {"error": {"message": "Negative Content-Length header"}})
             data = self.rfile.read(clen) if clen > 0 else b""
             try:
                 body = json.loads(data)
@@ -9615,9 +9970,89 @@ def make_handler_class(state: RuntimeState):
 
             auth = self.headers.get("Authorization") or ""
             attempt_id = _extract_attempt_id(self.headers, body)
+
+            # Fast O(1) presence check: zero overhead on standard traffic when MongrelKV / cache_salt are absent.
+            eb_raw = body.get("extra_body")
+            has_mk_key = "mongrel_kv" in body or (isinstance(eb_raw, dict) and "mongrel_kv" in eb_raw)
+            prepared_mk: Optional[Any] = None
+            if has_mk_key:
+                # Re-parse raw bytes strictly to catch duplicate JSON keys (e.g., duplicate mongrel_kv/enable_thinking/messages)
+                try:
+                    strict_body = json.loads(data.decode("utf-8"), object_pairs_hook=_strict_no_dup_pairs_hook)
+                except Exception as e:
+                    state.metrics.inc("mongrel_kv_rejected", 1)
+                    return self.send_json(400, {"error": {"message": f"Strict JSON validation failed: {e}", "type": "mongrel_kv_error"}})
+                eb_strict = strict_body.get("extra_body") if isinstance(strict_body, dict) else None
+                mk_active = (
+                    (isinstance(strict_body, dict) and strict_body.get("mongrel_kv") is not None)
+                    or (isinstance(eb_strict, dict) and eb_strict.get("mongrel_kv") is not None)
+                )
+                if mk_active:
+                    # Validate 100% SYNCHRONOUSLY PRE-STREAM (before SSE headers or tick() thread can start!)
+                    if state.mongrel_kv_policy is None or not state.mongrel_kv_policy.enabled:
+                        state.metrics.inc("mongrel_kv_rejected", 1)
+                        return self.send_json(
+                            400,
+                            {
+                                "error": {
+                                    "message": "MongrelKV is disabled on this server (opt in with --enable-mongrel-kv-dir or --mongrel-kv-allow-inline)",
+                                    "type": "mongrel_kv_error",
+                                }
+                            },
+                        )
+                    req_model_str = str(strict_body.get("model") or "")
+                    base_model_mk, suffix_mk = _base_model_name(req_model_str)
+                    # Probe trusted backend capabilities ONLY (request_model="" prevents client-spoofed model bypass!)
+                    caps_mk = state.ensure_capabilities(request_model="")
+                    try:
+                        dm = _load_dunno_mongrelkv()
+                        prepared_mk = dm.prepare_mongrel_kv_chat_request(
+                            data,
+                            policy=state.mongrel_kv_policy,
+                            effective_model_profile=caps_mk.model_profile,
+                            backend_model=state.cfg.backend_model,
+                            backend_name=state.cfg.backend_name,
+                            supported_efforts=caps_mk.supported_efforts,
+                            base_model=base_model_mk,
+                            model_suffix=suffix_mk,
+                            endpoint="/v1/chat/completions",
+                            page_cache=state.mongrel_kv_page_cache,
+                        )
+                    except Exception as e:
+                        state.metrics.inc("mongrel_kv_rejected", 1)
+                        return self.send_json(
+                            400,
+                            {"error": {"message": str(e), "type": "mongrel_kv_error"}},
+                        )
+                    body = strict_body
+                else:
+                    # Caller passed explicit `mongrel_kv: null`; strip null key and continue standard path
+                    body = dict(strict_body)
+                    body.pop("mongrel_kv", None)
+                    if isinstance(body.get("extra_body"), dict) and "mongrel_kv" in body["extra_body"]:
+                        neb = dict(body["extra_body"])
+                        neb.pop("mongrel_kv", None)
+                        if neb:
+                            body["extra_body"] = neb
+                        else:
+                            body.pop("extra_body", None)
+
+            if prepared_mk is None:
+                # Normative §5 standard cache_salt escaping (prevents probing/poisoning `mongrelkv:` blocks)
+                if "cache_salt" in body or (isinstance(body.get("extra_body"), dict) and "cache_salt" in body["extra_body"]):
+                    try:
+                        body, did_escape = _escape_standard_cache_salt_inline(body)
+                        if did_escape:
+                            state.metrics.inc("mongrel_kv_cache_salt_escaped", 1)
+                    except Exception as e:
+                        return self.send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+
             body = _strip_proxy_meta(body)
             if not body.get("stream"):
-                code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
+                if prepared_mk is not None:
+                    code, j = handle_mongrel_kv_request(prepared_mk, body, auth, state, attempt_id=attempt_id)
+                else:
+                    code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
                 return self.send_json(code, j)
 
             # SSE streaming client path with keepalive timer
@@ -9677,7 +10112,10 @@ def make_handler_class(state: RuntimeState):
                             return
 
             threading.Thread(target=tick, daemon=True).start()
-            code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
+            if prepared_mk is not None:
+                code, j = handle_mongrel_kv_request(prepared_mk, body, auth, state, attempt_id=attempt_id)
+            else:
+                code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
             stop_tick.set()
 
             if code != 200:
@@ -9757,6 +10195,67 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--minimal-mode", action="store_true", default=None, help="Minimal passthrough + 210K quantized context compaction + telemetry only (default via PROXY_MINIMAL_MODE=1)")
     mode_grp.add_argument("--consensus-mode", "--no-minimal-mode", dest="consensus_mode", action="store_true", default=None, help="Opt in to full 4-tier multi-sample consensus mode (equivalent to PROXY_MINIMAL_MODE=0)")
     p.add_argument("--quiet", action="store_true", help="Suppress verbose logs")
+    p.add_argument(
+        "--enable-mongrel-kv-dir",
+        action="append",
+        dest="mongrel_kv_dirs",
+        default=None,
+        help="Opt-in allowlist directory for confined MongrelKV page loading (repeatable; disabled by default)",
+    )
+    p.add_argument(
+        "--mongrel-kv-allow-inline",
+        action="store_true",
+        default=None,
+        help="Opt-in to allow inline base64 MongrelKV page payloads (disabled by default)",
+    )
+    p.add_argument(
+        "--mongrel-kv-arch",
+        choices=("auto", "none", "gemma4", "qwen4", "nemotron"),
+        default=None,
+        help="Explicit backend architecture for MongrelKV format gating (auto, none, gemma4, qwen4, nemotron)",
+    )
+    p.add_argument(
+        "--mongrel-kv-hmac-key-file",
+        default=None,
+        help="Owner-only (0600/0400) HMAC-SHA256 key file for mandatory MongrelKV manifest authentication",
+    )
+    p.add_argument(
+        "--mongrel-kv-base-fingerprint",
+        default=None,
+        help="Pinned 64-hex vo_basis_sha256, mindfall_base_fingerprint.json file, or model directory",
+    )
+    p.add_argument(
+        "--mongrel-kv-is-oscar-rv-folded",
+        choices=("0", "1"),
+        default=None,
+        help="Require manifest.base_fingerprint.is_oscar_rv_folded to match 0 (false) or 1 (true)",
+    )
+    p.add_argument(
+        "--mongrel-kv-system-prompt-sha256",
+        default=None,
+        help="Pinned 64-hex SHA-256 of the required effective chat system prompt",
+    )
+    p.add_argument("--mongrel-kv-model-fingerprint", default=None, help="Pinned 64-hex model_fingerprint")
+    p.add_argument("--mongrel-kv-tokenizer-fingerprint", default=None, help="Pinned 64-hex tokenizer_fingerprint")
+    p.add_argument("--mongrel-kv-adapter-fingerprint", default=None, help="Pinned 64-hex adapter_fingerprint")
+    p.add_argument(
+        "--mongrel-kv-mtp-active",
+        action="store_true",
+        default=None,
+        help="Declare that upstream engine has MTP drafting active (fails closed on has_mtp=0 MHSP pages)",
+    )
+    p.add_argument(
+        "--mongrel-kv-drafter-active",
+        action="store_true",
+        default=None,
+        help="Declare that upstream engine has an external speculative drafter active (fails closed on hybrid state pages)",
+    )
+    p.add_argument(
+        "--mongrel-kv-enforce-validity-window",
+        action="store_true",
+        default=None,
+        help="Enforce manifest valid_from_ts/valid_to_ts against current wall-clock Unix time",
+    )
     return p
 
 
@@ -9774,6 +10273,23 @@ def main(argv: Optional[List[str]] = None) -> None:
         "secondary_backend_name": args.secondary_backend_name,
         "secondary_backend_model": args.secondary_backend_model,
         "engine_has_0079": args.engine_has_0079,
+        "mongrel_kv_dirs": tuple(args.mongrel_kv_dirs) if args.mongrel_kv_dirs else None,
+        "mongrel_kv_allow_inline": True if args.mongrel_kv_allow_inline else None,
+        "mongrel_kv_arch": args.mongrel_kv_arch,
+        "mongrel_kv_hmac_key_file": args.mongrel_kv_hmac_key_file,
+        "mongrel_kv_base_fingerprint": args.mongrel_kv_base_fingerprint,
+        "mongrel_kv_is_oscar_rv_folded": (
+            (args.mongrel_kv_is_oscar_rv_folded == "1")
+            if args.mongrel_kv_is_oscar_rv_folded is not None
+            else None
+        ),
+        "mongrel_kv_system_prompt_sha256": args.mongrel_kv_system_prompt_sha256,
+        "mongrel_kv_model_fingerprint": args.mongrel_kv_model_fingerprint,
+        "mongrel_kv_tokenizer_fingerprint": args.mongrel_kv_tokenizer_fingerprint,
+        "mongrel_kv_adapter_fingerprint": args.mongrel_kv_adapter_fingerprint,
+        "mongrel_kv_mtp_active": True if args.mongrel_kv_mtp_active else None,
+        "mongrel_kv_drafter_active": True if args.mongrel_kv_drafter_active else None,
+        "mongrel_kv_enforce_validity_window": True if args.mongrel_kv_enforce_validity_window else None,
     }
     if args.minimal_mode:
         overrides["proxy_minimal_mode"] = True
