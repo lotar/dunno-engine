@@ -28,6 +28,10 @@ if _THIS_DIR not in sys.path:
 
 import dunno_proxy as dp
 
+# Single-source release version (root VERSION) shared by every version assertion below.
+with open(os.path.join(_THIS_DIR, os.pardir, "VERSION"), encoding="utf-8") as _vf:
+    EXPECTED_RELEASE = _vf.read().strip()
+
 
 # ---------------------------------------------------------------------------
 # Mock Upstream Helpers (SSE & JSON, Ephemeral Local Ports)
@@ -298,8 +302,8 @@ class TestEndpointsAndAuth(unittest.TestCase):
             self.assertEqual(h1["brand"], "DUNNO")
             self.assertEqual(h1["full_name"], "Deep Unified Neural Network Optimizer")
             self.assertEqual(h1["based_on"], "tensorfold")
-            self.assertEqual(h1["release"], "1.0.2")
-            self.assertEqual(h1["version"], "dunno-proxy/1.0.2")
+            self.assertEqual(h1["release"], EXPECTED_RELEASE)
+            self.assertEqual(h1["version"], f"dunno-proxy/{EXPECTED_RELEASE}")
             self.assertEqual(h1["profile"], "5090")
             self.assertTrue(h1["engine_has_0079"])
             self.assertFalse(h1["dual_checkpoint_enabled"])
@@ -307,7 +311,7 @@ class TestEndpointsAndAuth(unittest.TestCase):
 
             st2, h2 = p6000.get_json("/health")
             self.assertEqual(st2, 200)
-            self.assertEqual(h2["version"], "dunno-proxy/1.0.2")
+            self.assertEqual(h2["version"], f"dunno-proxy/{EXPECTED_RELEASE}")
             self.assertEqual(h2["profile"], "6000")
             self.assertFalse(h2["engine_has_0079"])
             self.assertTrue(h2["dual_checkpoint_enabled"])
@@ -597,6 +601,122 @@ class TestKVPrefixInvariance(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual([t["function"]["name"] for t in canon["tools"]], ["a_tool", "z_tool"])
         self.assertEqual(canon["messages"][0]["tool_calls"][0]["function"]["arguments"], '{"a":1,"b":2}')
+
+    def test_151_canonicalize_tools_key_order_when_list_order_matches(self):
+        raw_body = {
+            "model": "Inkling",
+            "tools": [
+                {"type": "function", "function": {"name": "a_tool", "parameters": {"b": 1, "a": 2}}},
+                {"type": "function", "function": {"name": "z_tool", "parameters": {"y": 1, "x": 2}}},
+            ],
+        }
+        canon, changed = dp.canonicalize_request(raw_body)
+        self.assertFalse(changed)
+        self.assertEqual([t["function"]["name"] for t in canon["tools"]], ["a_tool", "z_tool"])
+        self.assertEqual(list(canon["tools"][0]["function"]["parameters"].keys()), ["a", "b"])
+        self.assertEqual(list(canon["tools"][1]["function"]["parameters"].keys()), ["x", "y"])
+        self.assertEqual(json.dumps(canon["tools"][0]["function"]["parameters"]), '{"a": 2, "b": 1}')
+        self.assertEqual(json.dumps(canon["tools"][1]["function"]["parameters"]), '{"x": 2, "y": 1}')
+
+    def test_152_detect_bash_tool_schema_prefers_required_string_after_canonicalization(self):
+        raw_body = {
+            "model": "Inkling",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "cwd": {"type": "string"},
+                                "timeout": {"type": "integer"},
+                            },
+                            "required": ["timeout", "text"],
+                        },
+                    },
+                },
+                {"type": "function", "function": {"name": "submit", "parameters": {"type": "object", "properties": {}}}},
+            ],
+        }
+        canon, _ = dp.canonicalize_request(raw_body)
+        # Canonicalization sorts properties alphabetically ("cwd" before "text"),
+        # so schema detection must prefer the required string parameter ("text").
+        self.assertEqual(list(canon["tools"][0]["function"]["parameters"]["properties"].keys()), ["cwd", "text", "timeout"])
+        self.assertEqual(dp._detect_bash_tool_schema(canon["tools"]), ("shell", "text"))
+        # Standard command key still wins over required order.
+        std_tools = [{
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cwd": {"type": "string"}, "command": {"type": "string"}},
+                    "required": ["cwd", "command"],
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(std_tools), ("bash", "command"))
+        # Required integer must NOT beat an available string parameter.
+        req_int_tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"timeout": {"type": "integer"}, "text": {"type": "string"}},
+                    "required": ["timeout"],
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(req_int_tools), ("shell", "text"))
+        # Explicitly typed string beats an earlier untyped required property (required or optional).
+        untyped_first_tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"zmeta": {}, "text": {"type": ["null", "string"]}},
+                    "required": ["zmeta"],
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(untyped_first_tools), ("shell", "text"))
+        # Non-string standard command aliases must not bypass type validation (bash and fallback paths).
+        non_str_alias_tools = [{
+            "type": "function",
+            "function": {
+                "name": "shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "integer"}, "text": {"type": "string"}},
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(non_str_alias_tools), ("shell", "text"))
+        fallback_non_str_tools = [{
+            "type": "function",
+            "function": {
+                "name": "runner",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"cmd": {"type": "boolean"}, "script": {"type": "string"}},
+                },
+            },
+        }]
+        self.assertEqual(dp._detect_bash_tool_schema(fallback_non_str_tools), ("runner", "script"))
+        # Malformed non-dict function/parameters/properties must not raise in either helper.
+        malformed_tools = [
+            {"type": "function", "function": "bad"},
+            {"type": "function", "function": {"parameters": {"properties": {"command": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "tool_x", "parameters": "bad"}},
+            {"type": "function", "function": {"name": "tool_y", "parameters": {"properties": ["command"]}}},
+            {"type": "function", "function": {"name": "runner", "parameters": {"properties": {"cmd": {"type": "string"}}}}},
+        ]
+        canon_mal, _ = dp.canonicalize_request({"model": "Inkling", "tools": malformed_tools})
+        self.assertEqual(dp._detect_bash_tool_schema(canon_mal["tools"]), ("runner", "cmd"))
 
 
 # ---------------------------------------------------------------------------
@@ -1375,7 +1495,7 @@ class TestV62Upgrades(unittest.TestCase):
             self.assertEqual(st, 200)
             # ZERO arbiter call (strictly 3 upstream calls!)
             self.assertEqual(len(b1.requests), 3)
-            self.assertEqual(resp["dunno_meta"]["version"], "1.0.2")
+            self.assertEqual(resp["dunno_meta"]["version"], EXPECTED_RELEASE)
             self.assertEqual(resp["dunno_meta"]["vote"], "weighted:1/3")
             args = json.loads(resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
             self.assertEqual(args["command"], "git diff src/core.py")
@@ -1819,7 +1939,7 @@ class TestV63ZeroBenchmaxUpgrades(unittest.TestCase):
         try:
             st, h = proxy.get_json("/health")
             self.assertEqual(st, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
+            self.assertEqual(h["version"], f"dunno-proxy/{EXPECTED_RELEASE}")
             self.assertTrue(h["presubmit_spec_critique"])
             self.assertAlmostEqual(h["thinking_min_p"], 0.03)
             self.assertEqual(h["adaptive_floors"]["explore"], 2048)
@@ -3550,7 +3670,7 @@ class TestV64SyncedForensicBugFixes(unittest.TestCase):
         try:
             st_h, h = p_i.get_json("/health")
             self.assertEqual(st_h, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
+            self.assertEqual(h["version"], f"dunno-proxy/{EXPECTED_RELEASE}")
             self.assertEqual(h["nontool_longctx_min_budget"], 4096)
             self.assertTrue(h["capabilities"]["supports_adaptive_min_budget"])
 
@@ -4025,7 +4145,7 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
         try:
             st_h, h = proxy.get_json("/health")
             self.assertEqual(st_h, 200)
-            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
+            self.assertEqual(h["version"], f"dunno-proxy/{EXPECTED_RELEASE}")
             self.assertFalse(h["presubmit_spec_critique"])
             self.assertFalse(h["presubmit_audit_enable"])
             self.assertEqual(h["bg_detach_penalty"], 0.0)
@@ -4772,7 +4892,9 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             dp.build_arg_parser().parse_args(["--minimal-mode", "--consensus-mode"])
 
     def test_128_v100_release_health_probe_auth_unlatched_rebuild_and_first_nonempty_user(self):
-        # 1. /health exposes single-source SemVer "release": "1.0.2" + optional "git_sha"
+        # 1. /health exposes single-source SemVer "release" (root VERSION) + optional "git_sha"
+        self.assertEqual(EXPECTED_RELEASE, "1.1.0")
+        self.assertEqual(dp.RELEASE_VERSION, EXPECTED_RELEASE)
         b1 = MockBackend(handler=lambda body, i: make_completion(content="ok"))
         p1 = RunningProxy(dp.DunnoProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))
         try:
@@ -4782,8 +4904,8 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
             self.assertEqual(h["brand"], "DUNNO")
             self.assertEqual(h["full_name"], "Deep Unified Neural Network Optimizer")
             self.assertEqual(h["based_on"], "tensorfold")
-            self.assertEqual(h["release"], "1.0.2")
-            self.assertEqual(h["version"], "dunno-proxy/1.0.2")
+            self.assertEqual(h["release"], EXPECTED_RELEASE)
+            self.assertEqual(h["version"], f"dunno-proxy/{EXPECTED_RELEASE}")
             self.assertIn("git_sha", h)
         finally:
             p1.close()

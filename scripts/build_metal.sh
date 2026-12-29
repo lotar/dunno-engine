@@ -5,10 +5,12 @@
 # Reproducibly builds the native macOS arm64 `dunno` Metal binary from scratch:
 #   1. Clones pinned upstream ashhart/TensorFold @ 40c4595f9ee24e8da9daaad814eddf4c75c4ae85
 #   2. Verifies SHA-256 checksums of patches/metal/SHA256SUMS.txt
-#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0004, incl. 0003 speed/KV-safety & 0004 Qwen4 chip-aware projection) cleanly in order
+#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0006, incl. 0003 speed/KV-safety, 0004 Qwen4 chip-aware projection,
+#      0005 [T127] prompt-cache vtable lifetime & 0006 [T128] --vision + --idle-unload UAF fix) cleanly in order
 #   4. Builds `zig build native -Doptimize=ReleaseFast -Dversion=<VERSION>`
 #   5. Verifies `dunno --version` and installs `dunno` + compat symlink `tensorfold-native`
-#      into `mac-metal/bin/` (auto-discovered by `mac-metal/serve_metal.sh`)
+#      into `mac-metal/bin/` (auto-discovered by `mac-metal/serve_metal.sh`), plus DUNNO + upstream TensorFold
+#      license/notice files into `<install-dir>/share/doc/dunno/` (build fails if any required notice is missing)
 #
 # Zero inference SSD writes (`--prompt-cache-disk` remains OFF by default).
 # Usage:
@@ -26,7 +28,7 @@ PATCH_DIR="${REPO_ROOT}/patches/metal"
 if [[ -f "${REPO_ROOT}/VERSION" ]]; then
   RELEASE_VERSION="$(tr -d ' \t\r\n' < "${REPO_ROOT}/VERSION")"
 else
-  RELEASE_VERSION="1.0.2"
+  RELEASE_VERSION="1.1.0"
 fi
 
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/ashhart/TensorFold.git}"
@@ -45,8 +47,9 @@ Usage: $0 [options]
 Options:
   --install-dir DIR    Where to install \`dunno\` + \`tensorfold-native\` symlink (default: mac-metal/bin)
   --zig PATH           Explicit path to Zig 0.17.x binary (auto-detects PATH and ~/.local/opt/zig-0.17.*)
-  --work-dir DIR       Build working directory (default: temp dir, cleaned on exit unless --keep-work-dir)
-  --keep-work-dir      Keep the patched build source directory after finishing
+  --work-dir DIR       Caller-owned build directory; never deleted, and must not already contain tensorfold-src
+                       (default: temp dir, cleaned on exit unless --keep-work-dir)
+  --keep-work-dir      Keep the temp build directory after finishing
   --dry-run-patches    Clone pinned upstream, verify SHA-256, apply patches, then exit without compiling
   -h, --help           Show this help message
 EOF
@@ -56,7 +59,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --zig) ZIG_BIN="$2"; shift 2 ;;
-    --work-dir) WORK_DIR="$2"; KEEP_WORK_DIR=1; shift 2 ;;
+    --work-dir) WORK_DIR="$2"; shift 2 ;;
     --keep-work-dir) KEEP_WORK_DIR=1; shift ;;
     --dry-run-patches) DRY_RUN_PATCHES=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -73,6 +76,16 @@ fi
 for cmd in git shasum xcrun; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "[build_metal] ERROR: Required tool '$cmd' not found (install Xcode Command Line Tools: xcode-select --install)." >&2
+    exit 1
+  fi
+done
+
+# Required license/notice files: DUNNO's are checked now; both lists are verified again after install (step 8)
+DUNNO_DOCS=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION)
+UPSTREAM_REQ_DOCS=(LICENSE NOTICE LICENSES/MIT.txt THIRD_PARTY_NOTICES.md credits.md)
+for doc in "${DUNNO_DOCS[@]}"; do
+  if [[ ! -s "${REPO_ROOT}/${doc}" ]]; then
+    echo "[build_metal] ERROR: Missing required license/notice file ${REPO_ROOT}/${doc}" >&2
     exit 1
   fi
 done
@@ -120,18 +133,24 @@ echo "[build_metal] Verifying patches/metal/SHA256SUMS.txt..."
 (cd "${PATCH_DIR}" && shasum -a 256 -c SHA256SUMS.txt)
 
 # 4. Prepare working directory & clone pinned upstream TensorFold
+# Only a temp dir created here is ever deleted; a caller-supplied WORK_DIR is never removed.
+CREATED_WORK_DIR=0
 if [[ -z "$WORK_DIR" ]]; then
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dunno-metal-build.XXXXXX")"
+  CREATED_WORK_DIR=1
 fi
 cleanup() {
-  if [[ "$KEEP_WORK_DIR" -eq 0 && -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+  if [[ "$CREATED_WORK_DIR" -eq 1 && "$KEEP_WORK_DIR" -eq 0 && -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR"
   fi
 }
 trap cleanup EXIT
 
 SRC_DIR="${WORK_DIR}/tensorfold-src"
-rm -rf "$SRC_DIR"
+if [[ -e "$SRC_DIR" ]]; then
+  echo "[build_metal] ERROR: Refusing to overwrite existing ${SRC_DIR}; pass an empty --work-dir or remove it manually" >&2
+  exit 1
+fi
 mkdir -p "$SRC_DIR"
 
 echo "[build_metal] Fetching pinned upstream TensorFold (${UPSTREAM_REF:0:12})..."
@@ -146,7 +165,7 @@ if [[ "$ACTUAL_REF" != "$UPSTREAM_REF" ]]; then
   exit 1
 fi
 
-# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0004 for v1.0.2+)
+# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0004 for v1.0.2, 0001..0006 for v1.1.0+)
 METAL_PATCH_ORDER="${PATCH_DIR}/PATCH_ORDER.txt"
 if [[ ! -f "$METAL_PATCH_ORDER" ]]; then
   echo "[build_metal] ERROR: Missing ${METAL_PATCH_ORDER}" >&2
@@ -172,6 +191,16 @@ if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
     exit 1
   fi
 fi
+case "$RELEASE_VERSION" in
+  1.0.0|1.0.1|1.0.2) ;;
+  *)
+    for req in 0005-dunno-v110-t127-metal-vtable-lifetime.patch 0006-dunno-v110-t128-idle-unload-vision-uaf.patch; do
+      if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "$req"; then
+        echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires ${req} in ${METAL_PATCH_ORDER}." >&2
+        exit 1
+      fi
+    done ;;
+esac
 for pname in "${METAL_PATCHES[@]}"; do
   p="${PATCH_DIR}/${pname}"
   if [[ ! -f "$p" ]]; then
@@ -226,8 +255,25 @@ if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
   done
 fi
 
-# 8. Install binary, compat symlink, and upstream notices
-mkdir -p "$INSTALL_DIR"
+# 8. Install binary, compat symlink, and DUNNO + upstream TensorFold license/notice files (all required)
+DOC_DIR="${INSTALL_DIR}/share/doc/dunno"
+UPSTREAM_DOC_DIR="${DOC_DIR}/upstream-tensorfold"
+rm -rf "${UPSTREAM_DOC_DIR:?}"
+mkdir -p "$INSTALL_DIR" "$UPSTREAM_DOC_DIR"
+for doc in "${DUNNO_DOCS[@]}"; do
+  cp -f "${REPO_ROOT}/${doc}" "${DOC_DIR}/${doc}"
+done
+for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md docs/credits.md; do
+  if [[ -e "${SRC_DIR}/${f}" ]]; then
+    cp -Rf "${SRC_DIR}/${f}" "${UPSTREAM_DOC_DIR}/"
+  fi
+done
+for f in "${DUNNO_DOCS[@]/#/${DOC_DIR}/}" "${UPSTREAM_REQ_DOCS[@]/#/${UPSTREAM_DOC_DIR}/}"; do
+  if [[ ! -s "$f" ]]; then
+    echo "[build_metal] ERROR: Installed notice ${f} is missing or empty" >&2
+    exit 1
+  fi
+done
 cp -f "$BUILT_BIN" "${INSTALL_DIR}/dunno"
 chmod +x "${INSTALL_DIR}/dunno"
 ln -sf "dunno" "${INSTALL_DIR}/tensorfold-native"
@@ -242,4 +288,5 @@ done
 echo "[build_metal] Installed:"
 echo "  Binary:         ${INSTALL_DIR}/dunno"
 echo "  Compat symlink: ${INSTALL_DIR}/tensorfold-native -> dunno"
+echo "  Notices:        ${DOC_DIR}"
 echo "  Next step:      MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked"

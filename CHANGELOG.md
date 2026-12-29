@@ -2,6 +2,32 @@
 
 All notable changes to **DUNNO** (**Deep Unified Neural Network Optimizer**) are documented in this file.
 
+## [1.1.0] — 2026-12-28
+
+Minor feature release (`VERSION=1.1.0`) adding the RTX 5090 `opt-c41` CUDA SM120 stack (`patches/0086`–`0087`), two Apple Silicon Metal 4 stability fixes (`patches/metal/0005`–`0006`), and a full 2-lane audited attribution, legal notice & distribution-compliance pass. Default exact serving is unchanged (`ATTN_FP8=0`, `PREFILL_TC=0`, `FOUROVERSIX=0`, `--prompt-cache-disk` OFF, `0 B` inference SSD writes).
+
+### Added — CUDA SM120 (`patches/0086`–`0087`)
+- **`0086-v110-cuda-base-moe-override-and-gumbel-clamp.patch`:** shared host-prefix VMM, boot VRAM packer, Gumbel clamp, and opt-in default-OFF test-time MoE active-expert override (`DUNNO_MOE_TOP_K`) with [Watch Your Norms](https://arxiv.org/abs/2612.13386) Eq. 4 denominator rescale (`DUNNO_MOE_EQ4_RESCALE`; Ebing & Glavaš, EMNLP 2026), cited inline in `mini_moe_override.zig`, `ops.zig`, and `ops.cu`.
+- **`0087-v110-inkling2-5090-opt-c41.patch`:** RTX 5090 `opt-c41` two-tier SM120 optimization stack (111 engine files, all `<= 600` lines; `0` early PDL reads; `0 B` spills on target kernels): BF16X trunk projections, evict-first NVFP4/MXFP8 MoE, FP8 `w16` decode GEMM, PDL/DFlash2 tensor-core ring attention, GPU parallel BootPack, and the 32K Basalt DFlash2 hot vocabulary default ON (`TF_INKLING2_DFLASH2_HOTVOCAB_32K=0` restores 64K).
+  - **Tier 1 (default exact BF16):** `29/29` vs upstream TensorFold `48f873a12`, `29/29` vs fork baseline `93eb47e` (`1,005/1,005` exact greedy tokens, `0.000000000` `mean_|d_sgPPL|`), `24/29` vs `jesdga95/basalt@2fefceb` BF16.
+  - **Tier 2 (opt-in `DUNNO_INKLING2_ATTN_FP8=1 DUNNO_INKLING2_ATTN_FP8_TC=1 DUNNO_INKLING2_PREFILL_TC=2`):** `28/28` (`losses=[]`) vs Basalt `2fefceb` Q8_0. Full tables in [`BENCHMARKS.md`](BENCHMARKS.md) §0.
+
+### Fixed — Apple Silicon Metal 4 (`patches/metal/0005`–`0006`)
+- **`0005` `[T127]`:** the prompt-cache snapshot vtable now lives in static comptime memory (fixes a dangling stack vtable that segfaulted on cold wake from `--idle-unload`).
+- **`0006` `[T128]`:** holds & wakes the engine for token-route renders, uses a single drain count, and rebinds the audio locator on reload — eliminating the `--vision + --idle-unload` use-after-free.
+- Published `0001`–`0004` are unchanged. Apple Silicon M5 `O(1)` KV compression (`--kv-compress` / `--horizon-kv`) is deferred to `v1.2.0`.
+
+### Upstream TensorFold Contributions
+- Merged upstream: [`ashhart/TensorFold#12301`](https://github.com/ashhart/TensorFold/pull/12301) (*"pdl: cover the router and qmmf kernels in the SASS fixtures"*) and [`ashhart/TensorFold#12302`](https://github.com/ashhart/TensorFold/pull/12302) (*"qmmf: pack BF16 weights tile by tile across host threads"*).
+
+### Attribution, Legal Notices & Distribution Compliance (2-Lane Audited)
+- **`NOTICE`:** exact Apache-2.0 / MIT / `MITNC-1.0` license boundary (pre-December 19, 2026 work and community PRs stay Apache-2.0; third-party MIT components, quoted upstream context, and inherited portions of mixed helpers are excluded from `MITNC-1.0`) plus 7 verbatim MIT copyright & permission notices (TensorFold pre-`0.6.0`, `jesdga95/basalt`, `knapcio`, `tonyd2wild` — corrected from the old Apache-2.0 label — `blaesus` / `pico`, `mini-swe-agent`, Scale AI).
+- **`CREDITS.md`:** reconciled license statement, corrected/expanded upstream credits (Basalt, `knapcio`, `tonyd2wild`, `blaesus`, `@jschmied`, `@pmeenan`, `@kckylechen1`, `@ashhart`, `@spavlenko`, `@ZReich`, `@jmpijll`), a new DUNNO Community Contributors section, and primary-source research citations.
+- **Community PRs & feedback credited:** Terrell A Lancaster (`@Blackfrost-AI`) PRs `#1` / `#2`, James Arslan (`@jamesarslan`) PRs `#7` / `#9`, Gumbii Digital (`@GumbiiDigital`) PR `#4`.
+- **`scripts/build_cuda.sh` & `scripts/build_metal.sh`:** both builds now require and ship `LICENSE`, `LICENSE-MITNC`, `NOTICE`, `CREDITS.md`, and `VERSION` (failing the build if any is missing), preserve upstream TensorFold notices (Metal now installs them too), verify them in the CUDA image and tarball, and declare OCI `licenses="Apache-2.0 AND MIT AND LicenseRef-MITNC-1.0"`.
+- **Inline headers:** restored `tonyd2wild` (MIT) attribution across the `0087` DFlash2 refactor, full Basalt MIT notice + `SPDX-License-Identifier: MIT` in `mini_hotvocab32.zig` (plus `LICENSES/basalt-MIT.txt`), Watch Your Norms citations, and `swebench/mini_local.yaml` mini-swe-agent provenance header — comment-only, `0` executable changes.
+- **Checksums:** `patches/SHA256SUMS.txt` now covers foundation `0054`–`0061`, ordered `0062`–`0087`, and `PATCH_ORDER.txt`.
+
 ## [1.0.2] — 2026-12-12
 
 Strict bugfix, numerics-parity, and upstream-Metal-sync patch release (`VERSION=1.0.2`) bundling KL-proven Blackwell defaults (`rtx5090/`, `rtx6000/`, `colab/`), hardened KL & SWE-bench/proxy hygiene (`proxy/`, `swebench/`, `benchmarks/`), and the Apple Silicon Metal 4 upstream sync + chip-aware Qwen4 Metal projection fix (`patches/metal/0001`–`0004` on `ashhart/TensorFold@40c4595f9`) — preserving `0 B` default inference SSD writes (`--prompt-cache-disk` OFF) and full TensorFold/MiaAI upstream attribution.
@@ -9,7 +35,7 @@ Strict bugfix, numerics-parity, and upstream-Metal-sync patch release (`VERSION=
 ### Fixed & Hardened
 - **KL-Proven Blackwell Precision Defaults (`rtx5090/`, `rtx6000/`, `colab/dunno_colab_g4.sh`, `BENCHMARKS.md`, `RECOMMENDED_ENV.md`):**
   - Backed by a hardened **8-config Blackwell `sm_120` KL matrix** (16 prompts spanning `46–28,696` prompt tokens, `160–190` ordered `reasoning_content + content` logprob steps/prompt) and a **300-run 5-seed [`pi20-bench`](https://github.com/jamesarslan/pi20-bench)** audit (`100` attempts/config across seeds `113, 227, 349, 461, 577`; thanking **James Arslan** for the `pi20-bench` feedback!):
-  - **RTX 5090 (32 GB) Exact Default → `B_ring` (`RING_KV_BF16=1`, rest `0`):** `#1` KL (`2.94e-4` Med KL0, `0.046` Max MKL, `16/16` P16), `#1` 5-seed `pi20-bench` (`97/100` clean, `5/5` `#09` Atomic Ledger, `0` timeouts, `1,853.79s` wall), and `+2.70 GiB` 262K boot margin (40/48 attention visits in BF16; resolves PR `#4` Windows WDDM boot tightness).
+  - **RTX 5090 (32 GB) Exact Default → `B_ring` (`RING_KV_BF16=1`, rest `0`):** `#1` KL (`2.94e-4` Med KL0, `0.046` Max MKL, `16/16` P16), `#1` 5-seed `pi20-bench` (`97/100` clean, `5/5` `#09` Atomic Ledger, `0` timeouts, `1,853.79s` wall), and `+2.70 GiB` 262K boot margin (40/48 attention visits in BF16; resolves PR `#4` (`@GumbiiDigital`) Windows WDDM boot tightness).
   - **RTX 5090 Opt-In `FAST_FP8` Preset (`C_ring`: `RING_KV_BF16=1, ATTN_FP8=1, ATTN_FP8_TC=1, PREFILL_TC=1, FOUROVERSIX=0`):** Documented explicitly alongside `B_ring` (`22,014 tok/s` cold 20K prefill `+60.8%` vs `B_ring`, `297.5 tok/s` `c=1` `+12.4%`, `494.3 tok/s` `c=4` `+11.2%`, `+3.31 GiB` WDDM-safe 262K boot margin).
   - **RTX PRO 6000 (96 GB) & Colab G4 Default → `R` / `B_both` (`FULL_KV_BF16=1`, `RING_KV_BF16=1`, rest `0`):** Exact `0.000e+00` KL reference across all 48 attention visits with `>55 GiB` VRAM headroom.
   - **`DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0`:** Kept OFF after live RTX 5090 `sm_120` testing showed it regressed both cold prefill speed (`-6.0%` to `-9.1%`) and KL (`Med KL0` `1.02e-3 → 3.95e-3`).

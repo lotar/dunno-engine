@@ -99,7 +99,7 @@ def _read_release_version() -> str:
                     return val
         except Exception:
             pass
-    return "1.0.2"
+    return "1.1.0"
 
 
 def _read_git_sha() -> Optional[str]:
@@ -2230,11 +2230,13 @@ def canonicalize_request(body: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
     if isinstance(tools, list) and tools:
         canon_tools = [_canon_obj(t) for t in tools]
         canon_tools.sort(
-            key=lambda t: str((t.get("function") or {}).get("name") if isinstance(t, dict) else "")
+            key=lambda t: str(t["function"].get("name") or "")
+            if isinstance(t, dict) and isinstance(t.get("function"), dict)
+            else ""
         )
+        body = dict(body)
+        body["tools"] = canon_tools
         if canon_tools != tools:
-            body = dict(body)
-            body["tools"] = canon_tools
             changed = True
 
     msgs = body.get("messages")
@@ -6750,30 +6752,58 @@ def _select_agent_winner(
 
 def _detect_bash_tool_schema(tools: Any) -> Tuple[str, str]:
     """Inspect caller's `tools` list to find the exact bash/shell tool name and command parameter key."""
-    if isinstance(tools, list):
-        for t in tools:
-            if not isinstance(t, dict):
-                continue
-            fn = t.get("function") or {}
-            name = str(fn.get("name") or "").strip()
-            params = fn.get("parameters") or {}
-            props = params.get("properties") or {}
-            if name.lower() in ("bash", "shell", "sh", "run_command", "exec", "terminal"):
-                for k in ("command", "cmd", "script", "bash", "input"):
-                    if k in props:
-                        return name, k
-                if props:
-                    return name, next(iter(props.keys()))
-                return name, "command"
-        # Fallback to first tool if it has a command-like property
-        for t in tools:
-            if not isinstance(t, dict):
-                continue
-            fn = t.get("function") or {}
-            name = str(fn.get("name") or "").strip()
-            props = (fn.get("parameters") or {}).get("properties") or {}
+    if not isinstance(tools, list):
+        return "bash", "command"
+    parsed: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters")
+        if not isinstance(params, dict):
+            params = {}
+        props = params.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+        parsed.append((name, params, props))
+
+    def _string_kind(spec: Any) -> int:
+        if not isinstance(spec, dict) or spec.get("type") is None:
+            return 1
+        ptype = spec.get("type")
+        if ptype == "string" or (isinstance(ptype, list) and "string" in ptype):
+            return 2
+        return 0
+
+    def _pick_key(groups: Tuple[Any, ...], props: Dict[str, Any]) -> Optional[str]:
+        for target_kind in (2, 1):
+            for keys in groups:
+                for k in keys:
+                    if isinstance(k, str) and k in props and _string_kind(props[k]) == target_kind:
+                        return k
+        return None
+
+    for name, params, props in parsed:
+        if name.lower() in ("bash", "shell", "sh", "run_command", "exec", "terminal"):
+            picked = _pick_key((("command", "cmd", "script", "bash", "input"),), props)
+            if picked is not None:
+                return name, picked
+            req = params.get("required")
+            req_keys = req if isinstance(req, list) else ()
+            picked = _pick_key((req_keys, props.keys()), props)
+            if picked is not None:
+                return name, picked
+            return name, "command"
+    # Fallback to first tool with a string-compatible command-like property
+    for target_kind in (2, 1):
+        for name, _params, props in parsed:
             for k in ("command", "cmd", "script"):
-                if k in props:
+                if k in props and _string_kind(props[k]) == target_kind:
                     return name, k
     return "bash", "command"
 

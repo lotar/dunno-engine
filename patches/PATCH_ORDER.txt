@@ -25,3 +25,5 @@
 21  0083-exact-ring-bf16-and-fouroversix.patch  Decoupled BF16 sliding rings (+86 MB/slot) & checkpoint fouroversix_mae scaling
 22  0084-pgmd-and-answer-loop-guard.patch       Answer-phase loop guard, think_arm panic fix, min_p BV warning & opt-in DUNNO_PGMD=1
 23  0085-v101-eviction-anchor-and-env-hygiene.patch  Dual-fit same-turn KV anchor pinning (keepDecoded) & dunno_env.zig prefix cleanup
+24  0086-v110-cuda-base-moe-override-and-gumbel-clamp.patch  v1.1.0 base: shared host-prefix VMM, boot VRAM packer, Gumbel clamp & opt-in DUNNO_MOE_TOP_K / DUNNO_MOE_EQ4_RESCALE (Watch Your Norms Eq. 4; default OFF)
+25  0087-v110-inkling2-5090-opt-c41.patch                    v1.1.0 RTX 5090 opt-c41 SM120 stack: BF16X trunk, FP8 w16 GEMM, PDL/DFlash2 TC ring attention, GPU BootPack, 32K Basalt hot-vocab (MIT, LICENSES/basalt-MIT.txt)

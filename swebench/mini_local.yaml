@@ -1,3 +1,6 @@
+# Derived from SWE-agent/mini-swe-agent v2.4.6 (src/minisweagent/config/mini.yaml)
+# Copyright (c) 2025 Kilian A. Lieret and Carlos E. Jimenez — MIT License
+# See repository NOTICE for full MIT license text; DUNNO hygiene rules added on top.
 agent:
   system_template: 'You are a helpful assistant that can interact with a computer.
 

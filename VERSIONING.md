@@ -6,17 +6,17 @@
 
 ## Single Source of Truth
 
-The root [`VERSION`](./VERSION) file contains the exact release version on a single line (e.g., `1.0.2`) and is the **only** place where the release number is authoritatively defined. Every shipped artifact derives from `VERSION`:
+The root [`VERSION`](./VERSION) file contains the exact release version on a single line (e.g., `1.1.0`) and is the **only** place where the release number is authoritatively defined. Every shipped artifact derives from `VERSION`:
 
-| Artifact | Derived Format | Example (`VERSION=1.0.2`) |
+| Artifact | Derived Format | Example (`VERSION=1.1.0`) |
 |---|---|---|
-| **Git release tag** | `vX.Y.Z` | `v1.0.2` |
-| **CUDA Docker image** (`scripts/build_cuda.sh`, `rtx5090/`, `rtx6000/`) | `dunno-engine:X.Y.Z` | `dunno-engine:1.0.2` |
-| **Portable Colab / bare-metal tarball** (`scripts/build_cuda.sh`, `colab/`) | `dunno-engine-sm120-X.Y.Z.tar.gz` | `dunno-engine-sm120-1.0.2.tar.gz` |
-| **Proxy `/health` endpoint** (`proxy/dunno_proxy.py`) | `"release": "X.Y.Z"`, `"version": "dunno-proxy/X.Y.Z"`, `"git_sha"` | `"release": "1.0.2"`, `"version": "dunno-proxy/1.0.2"` |
-| **Changelog heading** (`CHANGELOG.md`) | `## [X.Y.Z] — YYYY-MM-DD` | `## [1.0.2] — 2026-12-12` |
+| **Git release tag** | `vX.Y.Z` | `v1.1.0` |
+| **CUDA Docker image** (`scripts/build_cuda.sh`, `rtx5090/`, `rtx6000/`) | `dunno-engine:X.Y.Z` | `dunno-engine:1.1.0` |
+| **Portable Colab / bare-metal tarball** (`scripts/build_cuda.sh`, `colab/`) | `dunno-engine-sm120-X.Y.Z.tar.gz` | `dunno-engine-sm120-1.1.0.tar.gz` |
+| **Proxy `/health` endpoint** (`proxy/dunno_proxy.py`) | `"release": "X.Y.Z"`, `"version": "dunno-proxy/X.Y.Z"`, `"git_sha"` | `"release": "1.1.0"`, `"version": "dunno-proxy/1.1.0"` |
+| **Changelog heading** (`CHANGELOG.md`) | `## [X.Y.Z] — YYYY-MM-DD` | `## [1.1.0] — 2026-12-28` |
 
-> **Internal patch sequence numbers vs. release versions:** Files under `patches/` (`0054`–`0085`, excluding `0064`, atop upstream MiaAI-Lab `0001`–`0050`) and `patches/metal/` (`0001`–`0004`) keep monotonic 4-digit patch numbers strictly for upstream TensorFold build lineage and deterministic `git apply` ordering. They are **not** user-facing release versions.
+> **Internal patch sequence numbers vs. release versions:** Files under `patches/` (`0054`–`0087`, excluding `0064`, atop upstream MiaAI-Lab `0001`–`0050`) and `patches/metal/` (`0001`–`0006`) keep monotonic 4-digit patch numbers strictly for upstream TensorFold build lineage and deterministic `git apply` ordering. They are **not** user-facing release versions.
 
 ---
 

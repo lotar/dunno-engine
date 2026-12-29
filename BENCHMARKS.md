@@ -1,8 +1,119 @@
-# DUNNO Engine `1.0.2` — Verified Benchmarks
+# DUNNO Engine `1.1.0` — Verified Benchmarks
 
-Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **DUNNO Engine `1.0.2`** (CUDA SM120 patches `0054`–`0085`, excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0004` on `ashhart/TensorFold@40c4595f9`; and **`proxy/dunno_proxy.py`** in default **DUNNO Minimal `max`, `210K`** mode), alongside `1.0.1`, historical `1.0.0`, development, and upstream baselines.
+Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **DUNNO Engine `1.1.0`** (CUDA SM120 patches `0054`–`0087`, excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0006` on `ashhart/TensorFold@40c4595f9`; and **`proxy/dunno_proxy.py`** in default **DUNNO Minimal `max`, `210K`** mode), alongside `1.0.2`, `1.0.1`, historical `1.0.0`, development, and upstream baselines.
 
 Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, **reasoning effort**, and **harness disclosure** (e.g., `command_timeout=300s` vs. stock `60s`). All evaluations below are complete and verified.
+
+---
+
+## 0. Release 1.1.0 RTX 5090 (sm_120) `opt-c41` Verification (`0086`–`0087`)
+
+`1× NVIDIA GeForce RTX 5090 (32 GB, sm_120)`, `Inkling-2-Mini`, unmodified `ink_bench.py`. Engine = `0086` + `0087` applied on `0054`–`0085`: executable code identical to the silicon-verified `59f3d96` tree (`sm_120` ReleaseFast binary `SHA256 = 68c6cb3440a7faaeda08fbf41e576f46ccc63ffc50e92396472c1c50d4b13cc6`); the release patches add only comment attribution headers + `LICENSES/basalt-MIT.txt` (`0` executable changes, verified by `git apply` + comment-only diff). Comparators: upstream TensorFold `48f873a12`, DUNNO `v1.1.0-rc0` / fork baseline `93eb47e`, and `jesdga95/basalt@2fefceb` (BF16 & Q8_0).
+
+- **Tier 1 (default exact BF16 trunk, no extra precision flags):** `29/29` vs TF `48f873a12`, `29/29` vs `93eb47e`, `24/29` vs Basalt BF16.
+- **Tier 2 (opt-in `DUNNO_INKLING2_ATTN_FP8=1 DUNNO_INKLING2_ATTN_FP8_TC=1 DUNNO_INKLING2_PREFILL_TC=2`):** `28/28` (`losses=[]`) vs Basalt Q8_0.
+
+**Measured launch configuration (both tiers — a dedicated native `ink_bench.py` run, not the Compose recipe):**
+- Direct native `dunno serve` (no proxy hop), target `Inkling-2-Mini-Derisked` + drafter `Inkling-2-Mini-DFlash2`: `dunno serve <target> --context 262144 --parallel 8 --max-tokens 65536 --temperature 1.0 --top-p 1.0 --top-k 0 --thinking --reasoning-effort max --loop-guard --drafter <DFlash2> --kv-cache fp8`, with `--vision` OFF.
+- `B_ring` KV precision `mixed(SWA-BF16,full-FP8)`: `DUNNO_INKLING2_RING_KV_BF16=1`, `DUNNO_INKLING2_FULL_KV_BF16=0`, `DUNNO_INKLING2_KV_HOST_GIB=38`.
+- `DUNNO_INKLING2_PACK_VRAM=1` (engine default ON) and `DUNNO_INKLING2_SHARE_HOST_PREFIX=1` (opt-in; engine default OFF).
+- Automatic SM120 cost profiles (`DUNNO_INKLING2_SHARED_COSTS=1`, `DUNNO_INKLING2_HOLD_COSTS=1`; `DUNNO_INKLING2_COST_PROFILE` and custom `*_COSTS_SPEC` unset) and automatic PDL selection (`DUNNO_INKLING2_PDL` unset).
+- Tier 1 runs `DUNNO_INKLING2_ATTN_FP8=0 DUNNO_INKLING2_ATTN_FP8_TC=0 DUNNO_INKLING2_PREFILL_TC=0 DUNNO_INKLING2_PREFILL_TC_FOUROVERSIX=0`; Tier 2 changes only `DUNNO_INKLING2_ATTN_FP8=1 DUNNO_INKLING2_ATTN_FP8_TC=1 DUNNO_INKLING2_PREFILL_TC=2`. Both keep `DUNNO_MOE_TOP_K=0` and `DUNNO_MOE_EQ4_RESCALE=0`.
+- **How this differs from the default [`rtx5090/docker-compose.yml`](rtx5090/docker-compose.yml) Proxy Mode recipe:** Compose serves `--parallel 4` (`PARALLEL=4`) behind the `dunno-proxy` hop with `--vision` ON. It pins `DUNNO_INKLING2_SHARED_COSTS_SPEC` / `DUNNO_INKLING2_HOLD_COSTS_SPEC` and `DUNNO_INKLING2_PDL=0`, leaves `DUNNO_INKLING2_SHARE_HOST_PREFIX` unset (OFF), and passes no engine `--loop-guard` (the proxy applies `LOOP_GUARD=1`). This table does not measure the Compose recipe.
+
+### 0.1 Six-Configuration Comparison Table
+
+| Metric | Upstream TF (`48f873a12`) | DUNNO v1.1.0-rc0 / fork baseline (`93eb47e`) | Basalt BF16 (`2fefceb`, Q8_0 prefill) | Basalt Q8_0 (`2fefceb`) | **DUNNO v1.1.0 Tier 1 (exact BF16, default)** | **DUNNO v1.1.0 Tier 2 (FP8 Attn + TC2, opt-in)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **Boot cold / warm (s)** | `9.54 / 9.53` | `29.58 / 30.36` | `5.29 / 3.45` | `null / 4.98` | **`3.35 / 2.14`** | **`3.58 / 1.98`** |
+| **VRAM idle / peak (MiB)** | `23,652 / 31,178` | `23,710 / 24,936` | `20,176 / 30,030` | `19,134 / 24,626` | **`19,082 / 23,838`** | **`18,746 / 23,466`** |
+| **Prefix cache TTFT speedup** | `9.81×` | `14.34×` | `10.26×` | `14.08×` | **`19.99×`** | **`17.26×`** |
+| **C=1 short decode (tok/s)** | `146.21` | `246.70` | `306.37` | `380.66` | **`337.75`** | **`397.34`** (`+16.68`) |
+| **C=1 1K decode (tok/s)** | `147.77` | `225.24` | `315.09` | `346.75` | **`319.82`** | **`387.67`** (`+40.92`) |
+| **C=1 4K decode (tok/s)** | `138.95` | `208.77` | `298.13` | `359.42` | **`309.81`** | **`371.29`** (`+11.87`) |
+| **C=1 16K decode (tok/s)** | `141.20` | `206.44` | `293.55` | `344.69` | **`301.75`** | **`369.83`** (`+25.14`) |
+| **C=1 32K decode (tok/s)** | `143.26` | `228.26` | `288.30` | `348.12` | **`312.61`** | **`369.03`** (`+20.92`†) |
+| **C=1 64K decode (tok/s)** | `133.84` | `191.64` | `267.76` | `336.46` | **`283.44`** | **`348.76`** (`+12.31`†) |
+| **C=1 think decode (tok/s)** | `245.18` | `433.50` | `495.52` | `660.77` | **`604.43`** | **`727.44`** (`+66.67`) |
+| **Prefill 1K (tok/s)** | `4,934.13` | `8,610.23` | `14,065.23` | `14,696.03` | **`10,470.38`** | **`15,000.28`** (`+304`) |
+| **Prefill 4K (tok/s)** | `6,088.28` | `12,283.39` | `19,405.43` | `19,842.97` | **`14,183.79`** | **`22,087.91`** (`+2,245`) |
+| **Prefill 16K (tok/s)** | `6,453.82` | `13,962.43` | `22,667.60` | `22,756.78` | **`15,167.24`** | **`22,977.81`** (`+221`) |
+| **Prefill 32K (tok/s)** | `6,289.95` | `13,602.42` | `20,814.88` | `20,826.71` | **`14,491.66`** | **`21,453.01`** (`+626`) |
+| **Prefill 64K (tok/s)** | `5,684.61` | `12,567.52` | `17,371.69` | `17,361.09` | **`13,198.59`** | **`18,779.80`** (`+1,419`) |
+| **Multi short C=2 agg / per** | `196.59 / 99.60` | `407.61 / 208.22` | `381.59 / 198.65` | `484.36 / 248.98` | **`544.26 / 272.58`** | **`589.82 / 297.33`** |
+| **Multi short C=4 agg / per** | `319.80 / 80.62` | `651.85 / 167.34` | `396.77 / 100.99` | `726.42 / 187.60` | **`798.81 / 203.41`** | **`851.96 / 216.47`** |
+| **Multi short C=8 agg / per** | `485.19 / 61.59` | `954.85 / 121.92` | `624.05 / 81.42` | `1,024.17 / 132.17` | **`1,265.77 / 162.95`** | **`1,332.85 / 170.45`** |
+| **Multi 4K C=2 agg / per** | `146.50 / 85.62` | `288.92 / 164.93` | `339.48 / 186.08` | `394.71 / 219.18` | **`369.40 / 217.15`** | **`442.23 / 250.75`** |
+| **Multi 4K C=4 agg / per** | `177.39 / 61.34` | `334.19 / 114.11` | `301.47 / 86.70` | `491.79 / 152.88` | **`422.12 / 147.30`** | **`518.71 / 167.21`** |
+| **Multi 4K C=8 agg / per** | `207.99 / 44.67` | `387.04 / 78.69` | `398.29 / 63.33` | `554.52 / 94.16` | **`498.88 / 110.84`** | **`583.94 / 115.03`** |
+| **Scorecard vs target** | — | — | — | — | **29/29 vs TF `48f873a12`, 29/29 vs `93eb47e`, 24/29 vs Basalt BF16** | **28/28 vs Basalt Q8_0 (`losses=[]`)** |
+
+Parenthesized deltas are Tier 2 minus Basalt Q8_0.
+
+**Rounding:**
+- The table shows exact 2-decimal values. Where 1 decimal is used elsewhere: `1,332.85` is `1,332.8` (raw `1332.847152`), and Basalt Q8_0 1K `346.75` is `346.7` (raw `346.746796`).
+- † These deltas are computed from the unrounded JSON values: `369.032 - 348.117 = +20.915 → +20.92` and `348.765 - 336.455 = +12.310 → +12.31`. Subtracting the displayed columns gives `+20.91` and `+12.30`.
+
+### 0.2 Parity & Quality Verification (vs fork baseline `93eb47e` benchmark JSON)
+
+| Candidate | Matched Prefix (of 1,005) | Exact Token Matches (of 1,005) | Token-ID SHA (of 5) | Text SHA (of 5) | `mean_\|d_sgPPL\|` (rounded / exact re-exp) | `compat` | `needle_16k` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **DUNNO v1.1.0 Tier 1 (Default BF16)** | **`1,005 / 1,005`** | **`1,005 / 1,005`** | **`5 / 5`** | **`5 / 5`** | **`0.000000000` / `0.000000000`** | `6/6` | `PASS` |
+| **DUNNO v1.1.0 Tier 2 (FP8 Attn + TC2, opt-in)** | **`292 / 1,005`** | `316 / 1,005` | `0 / 5` | `2 / 5` | **`0.033107000` / `0.033107344`** | `6/6` | `PASS` |
+| Basalt Q8_0 (`2fefceb`) | `277 / 1,005` | `362 / 1,005` | `N/A` *(null token hashes in Basalt JSON)* | `3 / 5` | `0.064412000` / `0.064412165` | `6/6` | `PASS` |
+
+- Upstream TensorFold `48f873a12` matches `341/1,005` prefix tokens vs `93eb47e`.
+- Tier 1 parity is `1,005/1,005` exact greedy tokens and `0.000000000` mean/max `|d_sgPPL|` vs fork baseline `93eb47e` only.
+- Bitwise equality of the full raw logit tensors vs upstream `9fe873d52` is unmeasured.
+
+### 0.3 Static, SASS/PDL & Live Self-Check Receipts (vs rc0 base `f67b726`)
+
+- **Static & Host Gates:**
+  - All 111 changed files are `<= 600` lines (`OVER_600 = 0`). `zig fmt --check` PASS.
+  - `tools/pr_check.py` vs the fork base: `0 error(s), 0 new lean` (`lean 912 vs 1183`).
+  - `tools/zig/check_cuda_sources.py` (`sm_80 / sm_90 / sm_120`): `60/60` PASS across all 20 changed `.cu` files. `cuda_fragment_check.py`: `0` misses. `cuda_common_check.py`: `0` violations in touched files vs the fork base (upstream `ashhart/TensorFold@main`'s stricter checker reports `6` duplicate warp/block reduction helpers).
+  - These all PASS:
+    - All 9 Zig host unit test suites: `test-inkling2-host`, `test-inkling2-glue-fast-host`, `test-inkling2-scratch-plan-host`, `test-inkling2-shared-prefix-host`, `test-inkling2-moe-override-host`, `test-inkling2-pack-vram-host`, `test-inkling2-boot-pack-host`, `test-experts-host`, `check-native-cuda-host`.
+    - Standalone `qmmf_w16` (`5/5`) and `qmmf_test` (`95/95`).
+    - `zig build native -Dtarget=x86_64-linux-gnu`.
+- **RTX 5090 (`sm_120`) SASS, PDL & Live Self-Check Gates (`59f3d96`, `SHA256 = 68c6cb3440a7faaeda08fbf41e576f46ccc63ffc50e92396472c1c50d4b13cc6`):**
+  - `check-pdl-loads`: **`0 early read(s)` in 538 functions of 23 images**. Linux `test_pdl_early_loads.py`: **`32/32 OK`**.
+  - `odd_desc`: `qmmf = 0/5754 (127 entries)`, `decode_prefetch = 0/136 (8)`, `dflash_pdl = 0/573 (11)`.
+  - `ptxas -v`: **`0 B` spills** on all target FP8 W16, `decode_prefetch` and `dflash_pdl` kernels (`select_lse` 40r / 1,092 B SMEM; `fp8_w16_b8_swiglu` 56r / 14,080 B SMEM; `attn_merge_32_pdl` 48r / 256 B SMEM).
+  - **`480` live GPU self-check records across 12 tags** (`467` `calls=` + `13` singular `call` attention records; `0` mismatches, `0` NaNs, `0` `bad_over_5e2`):
+    - `QMMF_W16_CHECK`: `1,920` T1 / `8,192` T2 calls, `max_rel <= 1.792e-2`.
+    - `DFLASH_ATTN_TC_CHECK`: `301` T1 / `301` T2 calls, `max_abs <= 3.125e-2`.
+    - `ATTN_FAST_CHECK`: `3,500` calls including `33.2K >= 24,576`, `0` differing.
+    - `MIX_768_CHECK`: `10,880` calls, `max_f32=0`, `max_bf_ulp=1`.
+    - Other tags (calls): `DOWN_COMB_CHECK` (`3,800`), `GLUE_FAST_CHECK` (`12,500`), `LOOP_CHECK` (`3,000`), `CK8_64_CHECK` (`192`), `PREP_CONV_PROMPT_CHECK` (`384`), `MIX_INV_FAST_CHECK` (`1,000`), `GATE_TC_SMALL_CHECK` (`600`), `MIX_COEF_ALL_CHECK` (`1`).
+  - `T2_BUCKET_STRESS`: `p1 == p2 == p3`, `5/5` identical across `{short, 1K, 4K, 16K, 64K}`.
+  - `BootPack 0 freed during boot`. `profile: stable; registered overrides: none`.
+
+### 0.4 Disclosures & Methodology Notes
+
+1. **Baseline separation:**
+   - Upstream `ashhart/TensorFold@main` `48f873a12` was measured with `p1_64k` for C=1, prefill, VRAM and boot, and with `p8_16k` for multi-stream. It is reported separately from fork baseline `93eb47e`.
+   - Tier 1 beats both `29/29`. Its parity claim is against `93eb47e` only.
+   - `f67b726` (rebase base) and `93eb47e` (benchmark baseline) are historical fork references. Neither is upstream `48f873a12` (benchmarked) or `9fe873d52` (later live upstream `main`).
+2. **Basalt `--trunk bf16` prefill precision:**
+   - Source reading of `jesdga95/basalt@2fefceb`: `--trunk bf16` uses BF16 trunk weights for decode and **Q8_0 projections for prefill** (`model.cpp:313-345`, `prompt_layer.cpp:36-55`).
+   - This is an architectural observation, not a controlled causal ablation. It is consistent with Tier 1 BF16 prefill trailing Basalt BF16 and with Tier 2 (`PREFILL_TC=2`) winning all 5 prefill lengths.
+3. **28 vs 29 cells vs Basalt Q8_0:** The Basalt Q8_0 baseline JSON records `startup.cold_s: null`. The Tier 2 vs Q8_0 comparison therefore covers the 28 populated cells (Tier 2 `cold_s = 3.58s`, `warm_s = 1.98s` vs Q8_0 `4.98s`).
+4. **Benchmark runner metadata & measurement details:**
+   - Candidate benchmark JSONs carry the harness CLI label `meta.drafter="DFlash2(7+nvfp4-64k)"`. `59f3d96` actually runs the 32,768-token shortlist (`mini_hotvocab32.zig`) by default (`-50 MiB` BootPack; `TF_INKLING2_DFLASH2_HOTVOCAB_32K=0` selects 64K).
+   - Each benchmark cell runs 2 repetitions (`r0`, `r1`):
+     - `4K` and `think` per-rep ranges partly overlap with Basalt Q8_0.
+     - Tier 2 `64K` beats Basalt Q8_0 on **both** reps (`351.62 / 345.91` vs `331.61 / 341.30 tok/s`; `6.828` vs `7.213 ms/r`).
+   - `think` (`reasoning_effort=medium`) hits the 256-token completion cap while still reasoning.
+   - `startup.warm_s` measures `/health` readiness (`2.14s` T1 / `1.98s` T2). First warmup request TTFT is `5.239s` (T1) / `4.668s` (T2).
+   - 4 existing generic QMMF prompt variants keep `40 B` register spills. All target FP8 W16, `decode_prefetch` and `dflash_pdl` kernels compile with `0 B` spills.
+   - The Basalt BF16 baseline JSON has an empty `bin_sha256` field.
+5. **Tier 1 drafter precision:**
+   - Tier 1 keeps the **target trunk** in BF16 (`1,005/1,005` exact greedy tokens and `0.000000000` `mean_|d_sgPPL|` vs `93eb47e`).
+   - The DFlash2 draft layers and ingest are repacked to per-tensor FP8, with an NVFP4 draft head, the 32K shortlist and TC attention (`mini_dflash.zig`). Drafted tokens are verified by the BF16 target, which kept the parity figures above.
+6. **Third-party attribution:**
+   - `zig/src/families/inkling2/mini_hotvocab32.zig` is derived from `jesdga95/basalt` `data/draft-vocab/inkling2-dflash2.txt` (MIT License, Copyright (c) 2026 Jesús Gulfo). The inline attribution header is preserved.
+   - The full MIT notice is reproduced in [`NOTICE`](NOTICE) §8.1 and shipped as `LICENSES/basalt-MIT.txt`.
 
 ---
 
@@ -46,7 +157,7 @@ Every `v1.0.1` improvement below passed independent machine-measured throughput/
 
 ## 1C. Blackwell RTX 5090 8-Config KL Matrix + 300-Run 5-Seed `pi20-bench` (`v1.0.2` Defaults)
 
-Motivated by community feedback from **James Arslan's [`pi20-bench`](https://github.com/jamesarslan/pi20-bench)** (`b831441`) and PR `#4` Windows WDDM boot reports, we ran a hardened **8-config Blackwell `sm_120` KL matrix** (16 prompts spanning `46–28,696` prompt tokens, `160–190` ordered `logprobs.reasoning_content + logprobs.content` steps per prompt, `>= 64` step hard assertion) followed by a **300-run 5-seed `pi20-bench` head-to-head** (`100` attempts/config across seeds `113, 227, 349, 461, 577`, Pi `1.8.0`, `reasoning_effort=medium`, `T=1.0`, `max_completion_tokens=32768`) on 1× NVIDIA GeForce RTX 5090 (`32,607 MiB`, `Inkling-2-Mini-Derisked` + `DFlash2`, `--parallel 8 --context 262144 --max-tokens 65536 --thinking --reasoning-effort max --loop-guard --vision --kv-cache fp8`, `KV_HOST_GIB=38`, `0 B` SSD spill).
+Motivated by community feedback from **James Arslan's [`pi20-bench`](https://github.com/jamesarslan/pi20-bench)** (`b831441`) and PR `#4` (`@GumbiiDigital`) Windows WDDM boot reports, we ran a hardened **8-config Blackwell `sm_120` KL matrix** (16 prompts spanning `46–28,696` prompt tokens, `160–190` ordered `logprobs.reasoning_content + logprobs.content` steps per prompt, `>= 64` step hard assertion) followed by a **300-run 5-seed `pi20-bench` head-to-head** (`100` attempts/config across seeds `113, 227, 349, 461, 577`, Pi `1.8.0`, `reasoning_effort=medium`, `T=1.0`, `max_completion_tokens=32768`) on 1× NVIDIA GeForce RTX 5090 (`32,607 MiB`, `Inkling-2-Mini-Derisked` + `DFlash2`, `--parallel 8 --context 262144 --max-tokens 65536 --thinking --reasoning-effort max --loop-guard --vision --kv-cache fp8`, `KV_HOST_GIB=38`, `0 B` SSD spill).
 
 ### Exact (`B_ring`) vs. Opt-In `FAST_FP8` (`C_ring` / `V100`) Side-by-Side (RTX 5090, 32 GB)
 

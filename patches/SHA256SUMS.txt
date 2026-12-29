@@ -1,3 +1,11 @@
+21d7cfbab3c298b52d10151893b285d0cc1bb41a7911ae87db6fe746e4a11ad7  0054-shared-kv-stack-on-v35-think-guard.patch
+85e14515344b3281c52b422b1e20278a4326b2f6453a0807a9071718455a6c8c  0055-v6e-two-stage-think.patch
+f894228d134197f4cc6117341514b2a96cff4c16501ddf709b7fb31e110a78f6  0056-v6f-kv-warn-logprobs.patch
+02c18bdbde833f25c636fedc136799bada036183e4d14c3384f0a9183d976918  0057-v6g-paged-host-kv-decode-snap-v2.patch
+d767f414ac006873bf36192a8b633871e04cf8eb02cafff7eee5d2cd1969175b  0058-v6h-mixed-kv-full-bf16.patch
+86f7cd7d77cda6eaec0cbfe996547f40c2ef42a2dd503cf4e21a479c65bb27c0  0059-v6h-async-dma-hot-slot-kv.patch
+92b942faab5d26cc88c7b84bf4481864e7ed55a096c2c9ac5251c013086a7bb1  0060-v6h-decode-graph-lru-and-sm120-zcap.patch
+c48c85148629a6b1257ac275e89856302a3204a3d496f6f68b8aa29375d8a6da  0061-v6h-dflash2-sm120-cost-profiles.patch
 dae00b5592e8bac0e0b10c1d445657dbf8a5866d60dd91db1e4269b3b01763d7  0062-v6i-suffix-lookup-spec.patch
 167801cd18672a94b0bd7d1420ded4a9ddc94690364496ee1fccade70c5c7952  0063-v6i-nvme-kv-cache.patch
 2336a6d13208b95c90cd584ee2d064d79075d8b6ad0ab4f5fe582005abd4dc63  0065-v6j-sm120-op-profiler.patch
@@ -21,4 +29,6 @@ e97dde8f9352d0af75bc6e931925ca7d946f3dda10ee95eac8dd779bfb912b0e  0082-dunno-reb
 88d6c78268cc55be9d76f1a332c2915e0d0a3ad3d33e5ee3bdd7054d35eb8661  0083-exact-ring-bf16-and-fouroversix.patch
 9c60f9bab64988f9f65c22a3189d44a4d871391441f7c7230c1dea080f34677c  0084-pgmd-and-answer-loop-guard.patch
 4ab9d4acc2cee418cfd33939ea0bba0c9d8b27c5804a079f58a467205f6cdd44  0085-v101-eviction-anchor-and-env-hygiene.patch
-77281bc8de45b196df44e4eeb0d8262922dcdc5e91bb2c36a5725791287ef362  PATCH_ORDER.txt
+c6df42bb5f2554c5f01c3af227bb0b0a7799deef880412df1e7a1c40760294ca  0086-v110-cuda-base-moe-override-and-gumbel-clamp.patch
+07444afc7bb62e699ca07af5a32725cbefe3d3ca08808f996240b019c306f521  0087-v110-inkling2-5090-opt-c41.patch
+f949ebcfd0950738419e66a0b1052cbbd60599cee19492da1a343eea5af948dc  PATCH_ORDER.txt

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bare-metal DUNNO 1.0.2 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
+# Bare-metal DUNNO 1.1.0 (Deep Unified Neural Network Optimizer — CUDA SM120 + DUNNO Proxy Minimal 210K)
 # for Google Colab G4 (RTX PRO 6000 Blackwell, sm_120).
 # Defaults: DUNNO Minimal (max, 210K) — Blackfrost-AI/Inkling-2-Mini-Derisked, 8 concurrent streams x 256k context,
 # --reasoning-effort max, uniform T=1.0, KL-proven All-BF16 reference (`R` / `B_both`: FULL_KV_BF16=1, RING_KV_BF16=1,
@@ -8,7 +8,7 @@
 #
 # Prerequisites:
 #   Build the portable x86_64_v3 DUNNO tarball once using scripts/build_cuda.sh:
-#     ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.0.2.tar.gz
+#     ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.1.0.tar.gz
 #
 # Usage:
 #   bash dunno_colab_g4.sh setup    # restore DUNNO binary tarball, fetch + SHA-256 verify weights
@@ -19,7 +19,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${RELEASE_VERSION:-}" ]]; then
-  RELEASE_VERSION="1.0.2"
+  RELEASE_VERSION="1.1.0"
   if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
     _v="$(tr -d '[:space:]' < "$SCRIPT_DIR/VERSION")"
     [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
@@ -58,6 +58,8 @@ CACHE_DIR="${CACHE_DIR:-$WORK_ROOT/cache}"
 LOG_FILE="$WORK_ROOT/server.log"
 PID_FILE="$WORK_ROOT/server.pid"
 PREFIX="/opt/dunno"
+PRE_110=0
+case "$RELEASE_VERSION" in 1.0.0|1.0.1|1.0.2) PRE_110=1 ;; esac
 PREBUILT_TAR="${PREBUILT_TAR:-$WORK_ROOT/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz}"
 DRIVE_CACHE_DIR="${DRIVE_CACHE_DIR:-}"
 
@@ -134,22 +136,83 @@ check_gpu() {
   log "GPU: $info"
 }
 
-verify_dunno_binary() {
-  local bin="$PREFIX/native/bin/dunno"
-  [[ -x "$bin" ]] || die "Missing executable $bin"
-  [[ -s "$PREFIX/native/lib/libtfgrammar.so" ]] || die "Missing $PREFIX/native/lib/libtfgrammar.so"
-  if ! grep -a -qF "or the next tool call" "$bin"; then
-    die "$bin does not appear to be a current DUNNO build (missing 0081 symbol). Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
+# Prepend the CUDA 13.3 runtime dir (when present) to LD_LIBRARY_PATH, never adding an empty ':' entry.
+export_cuda_ld_path() {
+  local d="/usr/local/cuda-13.3/lib64"
+  [[ -d "$d" ]] || return 0
+  case ":${LD_LIBRARY_PATH:-}:" in *":$d:"*) return 0 ;; esac
+  export LD_LIBRARY_PATH="${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+}
+
+# Returns 0 iff root (default $PREFIX) holds exactly DUNNO $RELEASE_VERSION: binary + markers, libtfgrammar,
+# version, VERSION file and all required license/notice files. Otherwise sets MISMATCH_REASON and returns 1.
+installed_dunno_matches_release() {
+  local root="${1:-$PREFIX}"
+  local bin="$root/native/bin/dunno" doc="$root/share/doc/dunno" ver f sym
+  local markers=("or the next tool call")
+  [[ "$PRE_110" == 1 ]] || markers+=(DUNNO_MOE_TOP_K TF_INKLING2_DFLASH2_HOTVOCAB_32K)
+  local docs=(LICENSE LICENSE-MITNC NOTICE CREDITS.md VERSION upstream-tensorfold/LICENSE upstream-tensorfold/NOTICE
+    upstream-tensorfold/LICENSES/MIT.txt upstream-tensorfold/THIRD_PARTY_NOTICES.md upstream-tensorfold/credits.md)
+  [[ "$PRE_110" == 1 ]] || docs+=(upstream-tensorfold/LICENSES/basalt-MIT.txt upstream-tensorfold/LICENSES/pico-MIT.txt)
+  MISMATCH_REASON=""
+  [[ -f "$bin" && -x "$bin" ]] || { MISMATCH_REASON="missing executable file $bin"; return 1; }
+  [[ -f "$root/native/lib/libtfgrammar.so" && -s "$root/native/lib/libtfgrammar.so" ]] || \
+    { MISMATCH_REASON="missing $root/native/lib/libtfgrammar.so"; return 1; }
+  if ! ver="$(export_cuda_ld_path; "$bin" --version 2>&1)"; then
+    MISMATCH_REASON="'$bin --version' exited non-zero: ${ver}"
+    return 1
   fi
+  # Exact banner from 0082: "dunno <VERSION> (based on TensorFold)" on a single line.
+  [[ "$ver" == "dunno ${RELEASE_VERSION} "* && "$ver" != *$'\n'* ]] || {
+    MISMATCH_REASON="'dunno --version' reports '${ver}', expected prefix 'dunno ${RELEASE_VERSION} '"
+    return 1
+  }
+  [[ -f "$doc/VERSION" && -s "$doc/VERSION" && "$(tr -d '[:space:]' < "$doc/VERSION")" == "$RELEASE_VERSION" ]] || \
+    { MISMATCH_REASON="$doc/VERSION does not equal ${RELEASE_VERSION}"; return 1; }
+  for f in "${docs[@]}"; do
+    [[ -f "$doc/$f" && -s "$doc/$f" ]] || { MISMATCH_REASON="missing license/notice file $doc/$f"; return 1; }
+  done
+  for sym in "${markers[@]}"; do
+    grep -a -qF "$sym" "$bin" || { MISMATCH_REASON="$bin is missing the DUNNO ${RELEASE_VERSION} marker '${sym}' (0081/0086/0087)"; return 1; }
+  done
+}
+
+REBUILD_HINT="Rebuild with: ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm${SM}-${RELEASE_VERSION}.tar.gz"
+
+verify_dunno_binary() {
+  local root="${1:-$PREFIX}"
+  installed_dunno_matches_release "$root" || die "DUNNO at $root does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON}. ${REBUILD_HINT}"
+}
+
+# Swap state shared with _rollback_and_die (also run from the INT/TERM trap during a restore).
+SWAP_STAGE="" SWAP_BACKUP="" SWAP_MOVED=0
+
+# Undo a restore in progress: drop the stage dir and any unverified new $PREFIX, move the previous
+# install back, then die with msg plus the honest rollback outcome.
+_rollback_and_die() {
+  local msg="$1"
+  trap - INT TERM
+  [[ -z "$SWAP_STAGE" ]] || rm -rf -- "$SWAP_STAGE"
+  [[ "$SWAP_MOVED" != 1 ]] || rm -rf -- "${PREFIX:?}"
+  if [[ -n "$SWAP_BACKUP" && -e "$SWAP_BACKUP" ]]; then
+    if [[ ! -e "$PREFIX" ]] && mv "$SWAP_BACKUP" "$PREFIX"; then
+      die "${msg} (previous install restored)"
+    fi
+    die "${msg} (ROLLBACK FAILED: previous install remains at ${SWAP_BACKUP})"
+  fi
+  die "$msg"
 }
 
 build_or_restore_engine() {
   mkdir -p "$WORK_ROOT" "$CACHE_DIR/nv"
 
-  if [[ -x "$PREFIX/native/bin/dunno" && -s "$PREFIX/native/lib/libtfgrammar.so" ]]; then
+  if installed_dunno_matches_release; then
     verify_dunno_binary
     log "DUNNO ${RELEASE_VERSION} already installed at $PREFIX"
     return 0
+  fi
+  if [[ -e "$PREFIX" ]]; then
+    log "Existing install at $PREFIX does not match release ${RELEASE_VERSION} (${MISMATCH_REASON}); replacing it from the ${RELEASE_VERSION} tarball"
   fi
 
   local cache_tar=""
@@ -171,15 +234,41 @@ Then upload it (or pass PREBUILT_TAR=/path/to/dunno-engine-sm${SM}-${RELEASE_VER
   fi
 
   log "Restoring prebuilt DUNNO ${RELEASE_VERSION} binary from: $restore_from"
+  tar -tzf "$restore_from" >/dev/null 2>&1 || die "Corrupt or unreadable DUNNO tarball: $restore_from (existing $PREFIX left untouched)"
   ensure_cuda_runtime_libs
-  mkdir -p "$PREFIX"
-  tar -xzf "$restore_from" -C /
-  verify_dunno_binary
-  ln -sf "$PREFIX/native/bin/dunno" /usr/local/bin/dunno
-  ln -sf /usr/local/bin/dunno /usr/local/bin/tensorfold-native
-  if [[ -d /usr/local/cuda-13.3/lib64 ]]; then
-    export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
+
+  # Stage beside $PREFIX, verify fully, then swap. The previous install is kept as $SWAP_BACKUP until the
+  # new one is moved in, linked and re-verified; any failure or INT/TERM before that rolls back.
+  local parent
+  parent="$(dirname "$PREFIX")"
+  mkdir -p "$parent"
+  SWAP_STAGE="" SWAP_BACKUP="" SWAP_MOVED=0
+  SWAP_STAGE="$(mktemp -d "$parent/.dunno-stage.XXXXXX")" || die "Cannot create a staging directory in $parent"
+  trap '_rollback_and_die "Interrupted while installing DUNNO ${RELEASE_VERSION} into $PREFIX"' INT TERM
+  if ! tar -xzf "$restore_from" -C "$SWAP_STAGE" --strip-components=2 2>/dev/null; then
+    _rollback_and_die "Failed to extract $restore_from (existing $PREFIX left untouched)"
   fi
+  if ! installed_dunno_matches_release "$SWAP_STAGE"; then
+    _rollback_and_die "DUNNO tarball $restore_from does not match release ${RELEASE_VERSION}: ${MISMATCH_REASON} (existing $PREFIX left untouched). ${REBUILD_HINT}"
+  fi
+  if [[ -e "$PREFIX" ]]; then
+    rm -rf -- "${PREFIX}.bak.$$"
+    mv "$PREFIX" "${PREFIX}.bak.$$" || _rollback_and_die "Cannot move existing $PREFIX aside (left untouched)"
+    SWAP_BACKUP="${PREFIX}.bak.$$"
+  fi
+  mv "$SWAP_STAGE" "$PREFIX" || _rollback_and_die "Failed to install staged DUNNO ${RELEASE_VERSION} into $PREFIX"
+  SWAP_STAGE="" SWAP_MOVED=1
+  if ! ln -sf "$PREFIX/native/bin/dunno" /usr/local/bin/dunno || ! ln -sf /usr/local/bin/dunno /usr/local/bin/tensorfold-native; then
+    _rollback_and_die "Failed to link /usr/local/bin/dunno to $PREFIX"
+  fi
+  if ! installed_dunno_matches_release "$PREFIX"; then
+    _rollback_and_die "Installed DUNNO at $PREFIX failed post-swap verification: ${MISMATCH_REASON}"
+  fi
+  trap - INT TERM
+  [[ -z "$SWAP_BACKUP" ]] || rm -rf -- "$SWAP_BACKUP"
+  SWAP_BACKUP="" SWAP_MOVED=0
+
+  export_cuda_ld_path
   log "Restored DUNNO (release $RELEASE_VERSION): $(dunno --version)"
 }
 
@@ -292,9 +381,7 @@ start_server() {
     die "START_PROXY=1 requires dunno_proxy.py (checked PROXY_PY=$PROXY_PY). Upload proxy/dunno_proxy.py or pass START_PROXY=0 for direct engine mode."
   fi
 
-  if [[ -d /usr/local/cuda-13.3/lib64 ]]; then
-    export LD_LIBRARY_PATH="/usr/local/cuda-13.3/lib64:${LD_LIBRARY_PATH:-}"
-  fi
+  export_cuda_ld_path
 
   # Verified DUNNO RTX PRO 6000 (sm_120) tuning — KL-proven All-BF16 Reference (`R` / `B_both`) defaults:
   # FULL_KV_BF16=1 + RING_KV_BF16=1 (0.000e+00 reference KL across all 48 attention visits, >55 GiB headroom),
