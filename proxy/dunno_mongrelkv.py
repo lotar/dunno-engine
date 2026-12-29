@@ -1051,6 +1051,10 @@ def _validate_arch_format_match(mk: Any, page: Any, arch: str, policy: MongrelKV
             raise DunnoMongrelKVError(
                 f"CHSP hybrid state page is incompatible with architecture {arch!r} (requires 'nemotron')"
             )
+        if int(page.header.rope_dim) != 0:
+            raise DunnoMongrelKVError(
+                f"CHSP Cascade 3 / Nemotron-H requires pure-NoPE rope_dim == 0 (got {page.header.rope_dim})"
+            )
         if policy.mtp_active or policy.drafter_active:
             raise DunnoMongrelKVError(
                 "Speculative/MTP drafting is active; fail-closed rollback safety requires disabling "
@@ -1894,7 +1898,7 @@ class StagedNemotronChsp:
 def stage_chsp_for_nemotron(
     loaded_page: Any,
     *,
-    expected_rope_dim: Optional[int] = None,
+    expected_rope_dim: Optional[int] = 0,
 ) -> StagedNemotronChsp:
     """Two-phase Nemotron-H / Cascade `CHSP` v1/v2 staging via canonical `mongrelkv` decoders."""
     mk = import_canonical_mongrelkv()

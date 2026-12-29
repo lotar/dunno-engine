@@ -1232,11 +1232,21 @@ class TestLiveProxyAdversarialAndEndToEnd(unittest.TestCase):
         chsp_lp = self.mk.load_mongrelkv_page(
             "chsp_v2_int8_g32.chsp", allowed_dir=self.cdir / "positive"
         )
-        staged_c3 = dmk.stage_chsp_for_nemotron(chsp_lp, expected_rope_dim=chsp_lp.page.header.rope_dim)
+        staged_c3 = dmk.stage_chsp_for_nemotron(chsp_lp)
         self.assertEqual(staged_c3.n_mamba, chsp_lp.page.header.n_mamba)
         self.assertEqual(staged_c3.n_attn, chsp_lp.page.header.n_attn)
         with self.assertRaises(dmk.DunnoMongrelKVError):
             dmk.stage_chsp_for_nemotron(chsp_lp, expected_rope_dim=chsp_lp.page.header.rope_dim + 1)
+
+        # Pure-NoPE Cascade 3 / Nemotron-H MUST reject legacy non-zero rope_dim (e.g., 84) fail-closed!
+        import dataclasses
+        bad_chsp_hdr = dataclasses.replace(chsp_lp.page.header, rope_dim=84)
+        bad_chsp_page = dataclasses.replace(chsp_lp.page, header=bad_chsp_hdr)
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            dmk.stage_chsp_for_nemotron(bad_chsp_page)
+        nem_policy = dmk.MongrelKVPolicy.build(allow_inline=True, arch="nemotron")
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            dmk._validate_arch_format_match(self.mk, bad_chsp_page, "nemotron", nem_policy)
 
         # 2. Live HTTP /props + POST /v1/mongrelkv/pages (binary & JSON) + page_handle + DELETE!
         with tempfile.TemporaryDirectory() as td:
