@@ -10047,6 +10047,7 @@ def make_handler_class(state: RuntimeState):
                             model_suffix=suffix_mk,
                             endpoint="/v1/chat/completions",
                             page_cache=state.mongrel_kv_page_cache,
+                            header_tenant_id=self.headers.get("X-Tenant-Id"),
                         )
                     except Exception as e:
                         state.metrics.inc("mongrel_kv_rejected", 1)

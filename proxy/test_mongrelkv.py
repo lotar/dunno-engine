@@ -221,14 +221,19 @@ class LiveProxyHarness:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def post_raw(self, path: str, raw_bytes: bytes) -> Tuple[int, str, bytes]:
+    def post_raw(
+        self, path: str, raw_bytes: bytes, extra_headers: Optional[Dict[str, str]] = None
+    ) -> Tuple[int, str, bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10.0)
         try:
+            hdrs = {"Content-Type": "application/json", "Content-Length": str(len(raw_bytes))}
+            if extra_headers:
+                hdrs.update(extra_headers)
             conn.request(
                 "POST",
                 path,
                 body=raw_bytes,
-                headers={"Content-Type": "application/json", "Content-Length": str(len(raw_bytes))},
+                headers=hdrs,
             )
             resp = conn.getresponse()
             ctype = resp.getheader("Content-Type") or ""
@@ -237,9 +242,11 @@ class LiveProxyHarness:
         finally:
             conn.close()
 
-    def post_json(self, path: str, obj: Any) -> Tuple[int, str, Any]:
+    def post_json(
+        self, path: str, obj: Any, headers: Optional[Dict[str, str]] = None
+    ) -> Tuple[int, str, Any]:
         raw = json.dumps(obj).encode("utf-8")
-        st, ctype, body = self.post_raw(path, raw)
+        st, ctype, body = self.post_raw(path, raw, extra_headers=headers)
         if "application/json" in ctype:
             return st, ctype, json.loads(body)
         return st, ctype, body.decode("utf-8", "replace")
@@ -1248,16 +1255,48 @@ class TestLiveProxyAdversarialAndEndToEnd(unittest.TestCase):
         with self.assertRaises(dmk.DunnoMongrelKVError):
             dmk._validate_arch_format_match(self.mk, bad_chsp_page, "nemotron", nem_policy)
 
-        # 2. Live HTTP /props + POST /v1/mongrelkv/pages (binary & JSON) + page_handle + DELETE!
+        # 2. Live HTTP /props + POST /v1/mongrelkv/pages (opt-in allow_inline gate, binary & JSON, tenant binding, DELETE)!
         with tempfile.TemporaryDirectory() as td:
             pages = Path(td)
             g4_bytes = (self.cdir / "positive" / "mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
             up_g4 = MockUpstreamServer(served_model="Gemma-4-E4B")
+
+            # 2a. Disk-dir-only mode (mongrel_kv_allow_inline=False) MUST reject /v1/mongrelkv/pages uploads
+            #     and truthfully advertise supports_mongrel_kv_page_cache=False!
+            px_disk_only = LiveProxyHarness(
+                dp.DunnoProxyConfig(
+                    profile="5090",
+                    backend=up_g4.url,
+                    mongrel_kv_dirs=(str(pages),),
+                    mongrel_kv_allow_inline=False,
+                    mongrel_kv_arch="gemma4",
+                )
+            )
+            try:
+                st_p0, props0 = px_disk_only.get_json("/props")
+                self.assertEqual(st_p0, 200)
+                self.assertTrue(props0["supports_mongrel_kv"])
+                self.assertFalse(props0["supports_mongrel_kv_page_cache"])
+                self.assertFalse(props0["supports_mongrel_kv_binary_put"])
+
+                st_deny, _, _ = px_disk_only.post_json(
+                    "/v1/mongrelkv/pages",
+                    {
+                        "page_handle": "h-bypass",
+                        "mongrel_kv_v2_b64": base64.b64encode(g4_bytes).decode("ascii"),
+                    },
+                )
+                self.assertEqual(st_deny, 400)
+            finally:
+                px_disk_only.close()
+
+            # 2b. With mongrel_kv_allow_inline=True, /v1/mongrelkv/pages + tenant binding work end-to-end
             px = LiveProxyHarness(
                 dp.DunnoProxyConfig(
                     profile="5090",
                     backend=up_g4.url,
                     mongrel_kv_dirs=(str(pages),),
+                    mongrel_kv_allow_inline=True,
                     mongrel_kv_arch="gemma4",
                 )
             )
@@ -1311,6 +1350,30 @@ class TestLiveProxyAdversarialAndEndToEnd(unittest.TestCase):
                     },
                 )
                 self.assertEqual(st_cross, 400)
+
+                # Conflicting X-Tenant-Id header vs mongrel_kv.tenant_id MUST fail closed HTTP 400!
+                st_hdr_conflict, _, _ = px.post_json(
+                    "/v1/chat/completions",
+                    {
+                        "model": "Gemma-4-E4B",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv": {"page_handle": "h-bin", "tenant_id": "tenant-a"},
+                    },
+                    headers={"X-Tenant-Id": "tenant-b"},
+                )
+                self.assertEqual(st_hdr_conflict, 400)
+
+                # JSON PUT with conflicting X-Tenant-Id header vs JSON tenant_id MUST fail closed HTTP 400!
+                st_put_conflict, _, _ = px.post_json(
+                    "/v1/mongrelkv/pages",
+                    {
+                        "page_handle": "h-conflict",
+                        "tenant_id": "tenant-b",
+                        "mongrel_kv_v2_b64": base64.b64encode(g4_bytes).decode("ascii"),
+                    },
+                    headers={"X-Tenant-Id": "tenant-a"},
+                )
+                self.assertEqual(st_put_conflict, 400)
 
                 # JSON PUT under tenant-b
                 st_jput, _, jput = px.post_json(

@@ -1158,6 +1158,7 @@ def prepare_mongrel_kv_chat_request(
     model_suffix: Optional[str],
     endpoint: str = "/v1/chat/completions",
     page_cache: Optional["MongrelKVPageCache"] = None,
+    header_tenant_id: Optional[str] = None,
 ) -> PreparedMongrelKVRequest:
     """Strictly parse, authenticate, verify, and isolate a MongrelKV chat request pre-stream."""
     if not policy.enabled:
@@ -1215,12 +1216,18 @@ def prepare_mongrel_kv_chat_request(
         raise DunnoMongrelKVError(f"mongrel_kv.pos_offset must be uint32, got {raw_pos_offset!r}")
     pos_offset = int(raw_pos_offset)
 
-    raw_tenant = mk_req.get("tenant_id", "")
-    if raw_tenant is None:
-        raw_tenant = ""
-    if not isinstance(raw_tenant, str) or "\x00" in raw_tenant:
+    raw_tenant = mk_req.get("tenant_id")
+    if raw_tenant is not None and (not isinstance(raw_tenant, str) or "\x00" in raw_tenant):
         raise DunnoMongrelKVError("mongrel_kv.tenant_id must be a string without NUL bytes")
-    tenant_id = raw_tenant
+    if header_tenant_id is not None and (not isinstance(header_tenant_id, str) or "\x00" in header_tenant_id):
+        raise DunnoMongrelKVError("X-Tenant-Id header must be a string without NUL bytes")
+    hdr_t = (header_tenant_id or "").strip()
+    body_t = (raw_tenant or "").strip() if raw_tenant is not None else ""
+    if hdr_t and body_t and hdr_t != body_t:
+        raise DunnoMongrelKVError(
+            "X-Tenant-Id header conflicts with mongrel_kv.tenant_id"
+        )
+    tenant_id = hdr_t if hdr_t else body_t
 
     # Policy precedence (never allow request downgrade!)
     exp_sys = _merge_policy_digest(policy.expected_system_prompt_sha256, mk_req.get("system_prompt_sha256"), "system_prompt_sha256")
@@ -2091,16 +2098,17 @@ def build_props_payload(
     fmt_map = {"gemma4": "mkkv", "qwen4": "mhsp", "nemotron": "chsp"}
     fmt = fmt_map.get(arch, "none")
     active = fmt != "none"
+    can_upload_cache = active and policy.allow_inline and page_cache is not None
     return {
         "supports_mongrel_kv": active,
         "supports_mongrel_kv_v2": active,
         "supports_mongrel_kv_hybrid": active and fmt in ("mhsp", "chsp"),
-        "supports_mongrel_kv_page_cache": active and page_cache is not None,
-        "supports_mongrel_kv_binary_put": active and page_cache is not None,
+        "supports_mongrel_kv_page_cache": can_upload_cache,
+        "supports_mongrel_kv_binary_put": can_upload_cache,
         "supports_mongrel_kv_kv_min_pos": active and fmt == "mkkv",
         "mongrel_kv_format": fmt,
         "arch": arch,
-        "cached_pages": len(page_cache) if page_cache is not None else 0,
+        "cached_pages": len(page_cache) if can_upload_cache else 0,
     }
 
 
@@ -2132,12 +2140,17 @@ def handle_put_page_request(
                 "type": "mongrel_kv_error",
             }
         }
+    if not policy.allow_inline:
+        return 400, {
+            "error": {
+                "message": "Client MongrelKV page upload via /v1/mongrelkv/pages requires --mongrel-kv-allow-inline",
+                "type": "mongrel_kv_error",
+            }
+        }
     mk = import_canonical_mongrelkv()
     max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
     hdr_tenant = _header_ci(headers, "x-tenant-id")
-    hdr_handle = _header_ci(
-        headers, "x-mongrelkv-handle", "x-tripi-mkkv-handle", "x-mongrelkv-page-id"
-    )
+    hdr_handle = _header_ci(headers, "x-mongrelkv-handle", "x-mongrelkv-page-id")
     ct = (content_type or "").split(";", 1)[0].strip().lower()
     try:
         if ct == "application/octet-stream":
@@ -2164,12 +2177,26 @@ def handle_put_page_request(
                     "Expected exactly one of mongrel_kv_v2_b64, mongrelkv_v2_b64, or page_b64"
                 )
             blob = _decode_inline_b64(obj[b64_keys[0]], max_blob, b64_keys[0])
-            tenant = _normalize_cache_label(
-                obj.get("tenant_id") if obj.get("tenant_id") is not None else hdr_tenant,
-                "tenant_id",
-                allow_default=True,
-            )
-            req_handle = obj.get("page_handle") if obj.get("page_handle") is not None else hdr_handle
+            body_tenant_raw = obj.get("tenant_id")
+            if body_tenant_raw is not None:
+                body_tenant = _normalize_cache_label(body_tenant_raw, "tenant_id", allow_default=True)
+                if hdr_tenant is not None:
+                    hdr_tenant_norm = _normalize_cache_label(hdr_tenant, "tenant_id", allow_default=True)
+                    if body_tenant != hdr_tenant_norm:
+                        raise DunnoMongrelKVError("X-Tenant-Id header conflicts with JSON tenant_id")
+                tenant = body_tenant
+            else:
+                tenant = _normalize_cache_label(hdr_tenant, "tenant_id", allow_default=True)
+            body_handle_raw = obj.get("page_handle")
+            if body_handle_raw is not None:
+                body_handle = _normalize_cache_label(body_handle_raw, "page_handle", allow_default=False)
+                if hdr_handle is not None:
+                    hdr_handle_norm = _normalize_cache_label(hdr_handle, "page_handle", allow_default=False)
+                    if body_handle != hdr_handle_norm:
+                        raise DunnoMongrelKVError("X-MongrelKV-Handle header conflicts with JSON page_handle")
+                req_handle = body_handle
+            else:
+                req_handle = hdr_handle
 
         arch = resolve_effective_arch(
             policy,
@@ -2221,6 +2248,13 @@ def handle_delete_page_request(
         return 400, {
             "error": {
                 "message": "MongrelKV is disabled on this server",
+                "type": "mongrel_kv_error",
+            }
+        }
+    if not policy.allow_inline:
+        return 400, {
+            "error": {
+                "message": "Client MongrelKV page cache requires --mongrel-kv-allow-inline",
                 "type": "mongrel_kv_error",
             }
         }
