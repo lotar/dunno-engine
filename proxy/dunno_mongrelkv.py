@@ -32,7 +32,7 @@ import stat
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 MONGRELKV_SALT_PREFIX = "mongrelkv:"
 STANDARD_SALT_ESCAPE_PREFIX = "standard:"
@@ -256,8 +256,12 @@ def _posix_open_regular_nofollow(path: Path, max_bytes: int, label: str, *, requ
                 if exc.errno == errno.ELOOP:
                     raise DunnoMongrelKVError(f"Refusing symlink component in {label}") from exc
                 raise DunnoMongrelKVError(f"Cannot traverse {label}: {exc}") from exc
-            os.close(dir_fd)
+            old_fd = dir_fd
             dir_fd = next_fd
+            try:
+                os.close(old_fd)
+            except OSError:
+                pass
 
         try:
             leaf_fd = os.open(comps[-1], leaf_flags, dir_fd=dir_fd)
@@ -284,9 +288,15 @@ def _posix_open_regular_nofollow(path: Path, max_bytes: int, label: str, *, requ
         return data
     finally:
         if leaf_fd >= 0:
-            os.close(leaf_fd)
+            try:
+                os.close(leaf_fd)
+            except OSError:
+                pass
         if dir_fd >= 0:
-            os.close(dir_fd)
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
 def load_hmac_key_file(path: str) -> bytes:
@@ -1309,7 +1319,7 @@ def prepare_mongrel_kv_chat_request(
             elif "page_handle" in entry and entry["page_handle"] is not None:
                 if page_cache is None:
                     raise DunnoMongrelKVError("MongrelKV page cache is not enabled on this server")
-                cached_raw = page_cache.get(tenant_id or "default", str(entry["page_handle"]))
+                cached_raw = page_cache.get(tenant_id, str(entry["page_handle"]))
                 page_obj = mk.parse_mongrelkv_page(cached_raw)
                 blob_sha, blob_crc = mk.verify_page_security(
                     cached_raw,
@@ -1968,14 +1978,14 @@ _MAX_HANDLE_LEN = 128
 def _normalize_cache_label(raw: Any, field: str, allow_default: bool = False) -> str:
     if raw is None:
         if allow_default:
-            return "default"
+            return ""
         raise DunnoMongrelKVError(f"{field} must be a non-empty string")
     if not isinstance(raw, str):
         raise DunnoMongrelKVError(f"{field} must be a string")
     s = raw.strip()
     if not s:
         if allow_default:
-            return "default"
+            return ""
         raise DunnoMongrelKVError(f"{field} must not be empty")
     if (
         len(s) > _MAX_HANDLE_LEN
@@ -2001,6 +2011,7 @@ class MongrelKVPageCache:
         self._max_total_bytes = max(1, int(max_total_bytes))
         self._lock = threading.Lock()
         self._entries: Dict[Tuple[str, str], bytes] = {}
+        self._explicit_keys: Set[Tuple[str, str]] = set()
         self._order: List[Tuple[str, str]] = []
         self._total_bytes = 0
 
@@ -2012,6 +2023,17 @@ class MongrelKVPageCache:
     def total_bytes(self) -> int:
         with self._lock:
             return self._total_bytes
+
+    def _evict_for_locked(self, nbytes: int) -> None:
+        while self._order and (
+            len(self._entries) >= self._max_entries
+            or self._total_bytes + nbytes > self._max_total_bytes
+        ):
+            oldest = self._order.pop(0)
+            removed = self._entries.pop(oldest, None)
+            self._explicit_keys.discard(oldest)
+            if removed is not None:
+                self._total_bytes -= len(removed)
 
     def put(self, tenant_id: str, handle: str, raw_bytes: bytes) -> None:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
@@ -2027,17 +2049,45 @@ class MongrelKVPageCache:
             if prev is not None:
                 self._total_bytes -= len(prev)
                 self._order = [k for k in self._order if k != key]
-            while self._order and (
-                len(self._entries) >= self._max_entries
-                or self._total_bytes + nbytes > self._max_total_bytes
-            ):
-                oldest = self._order.pop(0)
-                removed = self._entries.pop(oldest, None)
-                if removed is not None:
-                    self._total_bytes -= len(removed)
+            self._evict_for_locked(nbytes)
             self._entries[key] = raw_bytes
+            self._explicit_keys.add(key)
             self._order.append(key)
             self._total_bytes += nbytes
+
+    def put_auto(self, tenant_id: str, base_handle: str, raw_bytes: bytes) -> str:
+        """Atomically store under an auto-generated handle without overwriting or aliasing explicit handles."""
+        tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
+        clean_base = _normalize_cache_label(base_handle, "page_handle", allow_default=False)
+        nbytes = len(raw_bytes)
+        if nbytes == 0 or nbytes > self._max_total_bytes:
+            raise DunnoMongrelKVError(
+                f"Page size {nbytes} outside cache budget [1, {self._max_total_bytes}]"
+            )
+        with self._lock:
+            cand = clean_base
+            suffix = 0
+            while True:
+                key = (tenant, cand)
+                existing = self._entries.get(key)
+                if existing is None:
+                    break
+                if key not in self._explicit_keys and existing == raw_bytes:
+                    return cand
+                suffix += 1
+                suf_str = f"_{suffix}"
+                if len(clean_base) + len(suf_str) > _MAX_HANDLE_LEN:
+                    raise DunnoMongrelKVError(
+                        "Unable to allocate collision-free auto page_handle within length limit"
+                    )
+                cand = f"{clean_base}{suf_str}"
+            self._evict_for_locked(nbytes)
+            key = (tenant, cand)
+            self._entries[key] = raw_bytes
+            self._explicit_keys.discard(key)
+            self._order.append(key)
+            self._total_bytes += nbytes
+            return cand
 
     def get(self, tenant_id: str, handle: str) -> bytes:
         tenant = _normalize_cache_label(tenant_id, "tenant_id", allow_default=True)
@@ -2059,6 +2109,7 @@ class MongrelKVPageCache:
             removed = self._entries.pop(key, None)
             if removed is None:
                 return False
+            self._explicit_keys.discard(key)
             self._total_bytes -= len(removed)
             self._order = [k for k in self._order if k != key]
             return True
@@ -2112,13 +2163,35 @@ def build_props_payload(
     }
 
 
+def extract_single_header(headers: Mapping[str, Any], *names: str) -> Optional[str]:
+    """Extract a single case-insensitive HTTP header value; fail closed on conflicting duplicates."""
+    want = {n.lower() for n in names}
+    values: List[str] = []
+    if hasattr(headers, "get_all"):
+        seen_names: Set[str] = set()
+        for n in names:
+            nl = n.lower()
+            if nl in seen_names:
+                continue
+            seen_names.add(nl)
+            for v in headers.get_all(n) or ():
+                if v is not None:
+                    values.append(str(v).strip())
+    else:
+        for k, v in headers.items():
+            if str(k).lower() in want and v is not None:
+                values.append(str(v).strip())
+    if not values:
+        return None
+    if len(set(values)) > 1:
+        raise DunnoMongrelKVError(
+            f"Conflicting duplicate HTTP header values for {'/'.join(names)}"
+        )
+    return values[0] if values[0] else None
+
+
 def _header_ci(headers: Mapping[str, Any], *names: str) -> Optional[str]:
-    lower_map = {str(k).lower(): str(v).strip() for k, v in headers.items() if v is not None}
-    for n in names:
-        val = lower_map.get(n.lower())
-        if val:
-            return val
-    return None
+    return extract_single_header(headers, *names)
 
 
 def handle_put_page_request(
@@ -2149,10 +2222,10 @@ def handle_put_page_request(
         }
     mk = import_canonical_mongrelkv()
     max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
-    hdr_tenant = _header_ci(headers, "x-tenant-id")
-    hdr_handle = _header_ci(headers, "x-mongrelkv-handle", "x-mongrelkv-page-id")
     ct = (content_type or "").split(";", 1)[0].strip().lower()
     try:
+        hdr_tenant = _header_ci(headers, "x-tenant-id")
+        hdr_handle = _header_ci(headers, "x-mongrelkv-handle", "x-mongrelkv-page-id")
         if ct == "application/octet-stream":
             if not raw_body or len(raw_body) > max_blob:
                 raise DunnoMongrelKVError(f"Binary page size {len(raw_body)} outside [1, {max_blob}]")
@@ -2208,11 +2281,6 @@ def handle_put_page_request(
         page_obj = mk.parse_mongrelkv_page(blob)
         fmt_name = _validate_arch_format_match(mk, page_obj, arch, policy)
         sha = hashlib.sha256(blob).hexdigest()
-        handle = (
-            _normalize_cache_label(req_handle, "page_handle", allow_default=False)
-            if req_handle is not None
-            else f"mk_{sha[:24]}"
-        )
         if fmt_name == "MKKV":
             n_tokens = int(page_obj.n_tokens)
             n_layers = len(page_obj.layers)
@@ -2222,7 +2290,11 @@ def handle_put_page_request(
         else:
             n_tokens = int(page_obj.envelope.n_pos)
             n_layers = len(page_obj.mamba_layers) + len(page_obj.attn_layers)
-        page_cache.put(tenant, handle, blob)
+        if req_handle is not None:
+            handle = _normalize_cache_label(req_handle, "page_handle", allow_default=False)
+            page_cache.put(tenant, handle, blob)
+        else:
+            handle = page_cache.put_auto(tenant, f"mk_{sha[:24]}", blob)
         return 200, {
             "stored": True,
             "page_handle": handle,
@@ -2258,8 +2330,8 @@ def handle_delete_page_request(
                 "type": "mongrel_kv_error",
             }
         }
-    hdr_tenant = _header_ci(headers, "x-tenant-id")
     try:
+        hdr_tenant = _header_ci(headers, "x-tenant-id")
         tenant = _normalize_cache_label(hdr_tenant, "tenant_id", allow_default=True)
         deleted = page_cache.delete(tenant, handle)
     except DunnoMongrelKVError as exc:

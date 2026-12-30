@@ -44,6 +44,13 @@ def _find_conformance_dir() -> Path:
     raise unittest.SkipTest("Canonical mongrelkv conformance fixtures not found (set MONGRELKV_CONFORMANCE_DIR)")
 
 
+def _require_canonical_mongrelkv() -> Any:
+    try:
+        return dmk.import_canonical_mongrelkv()
+    except dmk.DunnoMongrelKVError as exc:
+        raise unittest.SkipTest(str(exc)) from exc
+
+
 def _make_canonical_manifest(
     *,
     content_hash: str = "",
@@ -289,13 +296,12 @@ class TestZeroOverheadAndStartupPolicy(unittest.TestCase):
         )
         self.assertEqual(proc.stdout.strip(), "OK")
 
-    def test_startup_policy_fail_closed_checks(self) -> None:
+    def test_startup_policy_disabled_and_contradictory_checks_offline(self) -> None:
+        """Startup policy checks that require zero external `mongrelkv` dependency run on clean checkouts."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pages_dir = root / "pages"
             pages_dir.mkdir()
-            sym_dir = root / "sym_pages"
-            os.symlink(pages_dir, sym_dir)
 
             # Policy flags while disabled -> fail closed
             with self.assertRaises(dmk.DunnoMongrelKVError):
@@ -304,6 +310,25 @@ class TestZeroOverheadAndStartupPolicy(unittest.TestCase):
                 dmk.MongrelKVPolicy.build(arch="gemma4")
             with self.assertRaises(dmk.DunnoMongrelKVError):
                 dmk.MongrelKVPolicy.build(system_prompt_sha256="a" * 64)
+
+            # Contradictory model_profile + mongrel_kv_arch -> fail closed at startup (before importing mongrelkv)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.MongrelKVPolicy.build(
+                    allowed_dirs=[str(pages_dir)], arch="qwen4", model_profile="inkling2"
+                )
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.MongrelKVPolicy.build(
+                    allowed_dirs=[str(pages_dir)], arch="gemma4", model_profile="qwen4_moe"
+                )
+
+    def test_startup_policy_fail_closed_checks(self) -> None:
+        _require_canonical_mongrelkv()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pages_dir = root / "pages"
+            pages_dir.mkdir()
+            sym_dir = root / "sym_pages"
+            os.symlink(pages_dir, sym_dir)
 
             # Symlinked allowlist dir -> fail closed
             with self.assertRaises(dmk.DunnoMongrelKVError):
@@ -342,16 +367,6 @@ class TestZeroOverheadAndStartupPolicy(unittest.TestCase):
                     allowed_dirs=[str(pages_dir)], arch="gemma4", hmac_key_file=str(sym_key)
                 )
 
-            # Contradictory model_profile + mongrel_kv_arch -> fail closed at startup
-            with self.assertRaises(dmk.DunnoMongrelKVError):
-                dmk.MongrelKVPolicy.build(
-                    allowed_dirs=[str(pages_dir)], arch="qwen4", model_profile="inkling2"
-                )
-            with self.assertRaises(dmk.DunnoMongrelKVError):
-                dmk.MongrelKVPolicy.build(
-                    allowed_dirs=[str(pages_dir)], arch="gemma4", model_profile="qwen4_moe"
-                )
-
             # Strict boolean check on base_fingerprint.json
             bad_bfp = root / "bad_bfp.json"
             bad_bfp.write_text(
@@ -373,13 +388,141 @@ class TestZeroOverheadAndStartupPolicy(unittest.TestCase):
                     allowed_dirs=[str(pages_dir)], arch="gemma4", system_prompt_sha256="not-hex"
                 )
 
+    def test_serve_metal_draft_mode_none_disables_qwen4_mtp_only(self) -> None:
+        """DRAFT_MODE=none MUST pass `--mtp-drafts 0` for qwen4_moe (and omit it for inkling2)."""
+        serve_sh = REPO_ROOT / "mac-metal" / "serve_metal.sh"
+        if not serve_sh.is_file():
+            raise unittest.SkipTest("mac-metal/serve_metal.sh not present in isolated proxy checkout")
+        for mp, expect_mtp0 in (("qwen4_moe", True), ("inkling2", False)):
+            with self.subTest(model_profile=mp):
+                cmd = (
+                    "set -euo pipefail; "
+                    f"source <(sed '/^CMD=\"/,$d' {serve_sh!s}); "
+                    "MODEL_DIR=/tmp SERVED_NAME=test BIND=127.0.0.1 ENGINE_PORT=8890 "
+                    "CONTEXT=131072 PARALLEL=2 MAX_TOKENS=65536 "
+                    f"MODEL_PROFILE={mp} DRAFT_MODE=none; "
+                    "build_engine_cmd /bin/true; "
+                    'printf "%s\\n" "${ENGINE_CMD[@]}"'
+                )
+                proc = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=True)
+                args = proc.stdout.splitlines()
+                if expect_mtp0:
+                    idx = args.index("--mtp-drafts")
+                    self.assertEqual(args[idx + 1], "0")
+                else:
+                    self.assertNotIn("--mtp-drafts", args)
+
+    def test_posix_open_teardown_never_masks_exception_or_leaks_dir_fd(self) -> None:
+        """If os.close(leaf_fd) raises OSError during cleanup, dir_fd is still closed and primary error propagates."""
+        with tempfile.TemporaryDirectory() as td:
+            key_path = _make_hmac_key_file(Path(td), b"secret", mode=0o644, name="bad.key")
+            real_close = os.close
+            closed_fds: List[int] = []
+            first_finally_close = [True]
+
+            def flaky_close(fd: int) -> None:
+                closed_fds.append(fd)
+                if first_finally_close[0] and len(closed_fds) >= len(Path(key_path).parts) - 1:
+                    first_finally_close[0] = False
+                    real_close(fd)
+                    raise OSError(5, "simulated close failure")
+                real_close(fd)
+
+            orig_close = dmk.os.close
+            dmk.os.close = flaky_close  # type: ignore[assignment]
+            try:
+                with self.assertRaises(dmk.DunnoMongrelKVError) as ctx:
+                    dmk.load_hmac_key_file(str(key_path))
+                self.assertIn("too permissive", str(ctx.exception))
+            finally:
+                dmk.os.close = orig_close  # type: ignore[assignment]
+            # Must have closed BOTH leaf_fd AND dir_fd (at least 2 closes after reaching leaf)
+            self.assertGreaterEqual(len(closed_fds), len(Path(key_path).parts))
+
+    def test_streaming_tick_thread_stopped_on_exception(self) -> None:
+        """Streaming handler MUST set stop_tick in finally even if request execution raises."""
+        up = MockUpstreamServer(served_model="Inkling-2-Mini-Derisked")
+        px = LiveProxyHarness(
+            dp.DunnoProxyConfig(
+                profile="5090",
+                backend=up.url,
+                proxy_minimal_mode=True,
+                sse_early_headers_sec=0.05,
+            )
+        )
+        orig_run = dp.run_chat_resilient
+        orig_event_cls = dp.threading.Event
+        created_events: List[threading.Event] = []
+
+        def tracked_event() -> threading.Event:
+            ev = orig_event_cls()
+            created_events.append(ev)
+            return ev
+
+        def boom(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("simulated handler crash")
+
+        try:
+            px.server.handle_error = lambda *a, **k: None  # type: ignore[method-assign]
+            dp.threading.Event = tracked_event  # type: ignore[assignment]
+            dp.run_chat_resilient = boom  # type: ignore[assignment]
+            try:
+                px.post_json(
+                    "/v1/chat/completions",
+                    {
+                        "model": "Inkling-2-Mini-Derisked",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+            except Exception:
+                pass
+            self.assertTrue(created_events)
+            self.assertTrue(created_events[-1].is_set())
+        finally:
+            dp.run_chat_resilient = orig_run  # type: ignore[assignment]
+            dp.threading.Event = orig_event_cls  # type: ignore[assignment]
+            px.close()
+            up.close()
+
+    def test_page_cache_auto_handle_never_overwrites_or_aliases_explicit(self) -> None:
+        """Auto-generated handles must never overwrite or alias explicitly registered handles in the same tenant."""
+        cache = dmk.MongrelKVPageCache(max_entries=16, max_total_bytes=1024 * 1024)
+        blob_a = b"page-blob-A"
+        blob_b = b"page-blob-B"
+        base_b = f"mk_{hashlib.sha256(blob_b).hexdigest()[:24]}"
+        base_a = f"mk_{hashlib.sha256(blob_a).hexdigest()[:24]}"
+
+        # 1. Explicit registration under base_b with blob_A, then auto-store of blob_B -> must NOT overwrite!
+        cache.put("t1", base_b, blob_a)
+        h_auto_b = cache.put_auto("t1", base_b, blob_b)
+        self.assertEqual(h_auto_b, f"{base_b}_1")
+        self.assertEqual(cache.get("t1", base_b), blob_a)
+        self.assertEqual(cache.get("t1", h_auto_b), blob_b)
+        # Repeated auto-store of identical blob_B deduplicates to the existing auto handle
+        self.assertEqual(cache.put_auto("t1", base_b, blob_b), h_auto_b)
+
+        # 2. Explicit registration under base_a with blob_A, then auto-store of identical blob_A -> must NOT alias!
+        cache.put("t1", base_a, blob_a)
+        h_auto_a = cache.put_auto("t1", base_a, blob_a)
+        self.assertEqual(h_auto_a, f"{base_a}_1")
+        self.assertTrue(cache.delete("t1", h_auto_a))
+        self.assertEqual(cache.get("t1", base_a), blob_a)
+
+        # 3. Anonymous tenant ("") is strictly isolated from literal tenant "default"!
+        cache.put("default", "h-shared", blob_a)
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            cache.get("", "h-shared")
+        self.assertFalse(cache.delete("", "h-shared"))
+        self.assertEqual(cache.get("default", "h-shared"), blob_a)
+
 
 class TestOfficialConformanceSuite(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cdir = _find_conformance_dir()
         cls.vectors = json.loads((cls.cdir / "vectors.json").read_text(encoding="utf-8"))
-        cls.mk = dmk.import_canonical_mongrelkv()
+        cls.mk = _require_canonical_mongrelkv()
 
     def test_all_11_positive_fixtures_and_exact_dequant_sha256(self) -> None:
         import numpy as np
@@ -650,7 +793,7 @@ class TestHydrationEmptySwaAndRollback(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cdir = _find_conformance_dir()
-        cls.mk = dmk.import_canonical_mongrelkv()
+        cls.mk = _require_canonical_mongrelkv()
 
     def test_gemma4_coverage_v_only_and_rope_rebase(self) -> None:
         import numpy as np
@@ -796,7 +939,7 @@ class TestLiveProxyAdversarialAndEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.cdir = _find_conformance_dir()
-        cls.mk = dmk.import_canonical_mongrelkv()
+        cls.mk = _require_canonical_mongrelkv()
 
     def test_live_http_adversarial_security_and_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1395,7 +1538,10 @@ class TestLiveProxyAdversarialAndEndToEnd(unittest.TestCase):
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_err:
                     urllib.request.urlopen(req_del_bad, timeout=10)
-                self.assertEqual(ctx_err.exception.code, 404)
+                try:
+                    self.assertEqual(ctx_err.exception.code, 404)
+                finally:
+                    ctx_err.exception.close()
 
                 req_del_ok = urllib.request.Request(
                     f"http://127.0.0.1:{px.port}" + "/v1/mongrelkv/pages/h-bin",
@@ -1406,9 +1552,135 @@ class TestLiveProxyAdversarialAndEndToEnd(unittest.TestCase):
                     self.assertEqual(resp_del.status, 200)
                     del_j = json.loads(resp_del.read().decode("utf-8"))
                 self.assertTrue(del_j["deleted"])
+
+                # 2c. Literal tenant "default" is strictly isolated from anonymous (omitted X-Tenant-Id)
+                st_def_put, _, _ = px.post_json(
+                    "/v1/mongrelkv/pages",
+                    {
+                        "page_handle": "h-default-only",
+                        "mongrel_kv_v2_b64": base64.b64encode(g4_bytes).decode("ascii"),
+                    },
+                    headers={"X-Tenant-Id": "default"},
+                )
+                self.assertEqual(st_def_put, 200)
+                # Omitting X-Tenant-Id and tenant_id MUST NOT read or delete tenant "default"'s page!
+                st_anon_get, _, _ = px.post_json(
+                    "/v1/chat/completions",
+                    {
+                        "model": "Gemma-4-E4B",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv": {"page_handle": "h-default-only"},
+                    },
+                )
+                self.assertEqual(st_anon_get, 400)
+                req_anon_del = urllib.request.Request(
+                    f"http://127.0.0.1:{px.port}/v1/mongrelkv/pages/h-default-only",
+                    method="DELETE",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_anon_del:
+                    urllib.request.urlopen(req_anon_del, timeout=10)
+                try:
+                    self.assertEqual(ctx_anon_del.exception.code, 404)
+                finally:
+                    ctx_anon_del.exception.close()
+
+                # 2d. Auto-generated handle on POST /v1/mongrelkv/pages must NEVER overwrite explicit handle
+                g4_alt_bytes = (self.cdir / "positive" / "mkkv_v1_bf16.mkkv").read_bytes()
+                target_auto_name = f"mk_{hashlib.sha256(g4_bytes).hexdigest()[:24]}"
+                st_exp, _, r_exp = px.post_json(
+                    "/v1/mongrelkv/pages",
+                    {
+                        "page_handle": target_auto_name,
+                        "tenant_id": "t-coll",
+                        "mongrel_kv_v2_b64": base64.b64encode(g4_alt_bytes).decode("ascii"),
+                    },
+                )
+                self.assertEqual(st_exp, 200)
+                self.assertEqual(r_exp["page_handle"], target_auto_name)
+                st_auto, _, r_auto = px.post_json(
+                    "/v1/mongrelkv/pages",
+                    {
+                        "tenant_id": "t-coll",
+                        "mongrel_kv_v2_b64": base64.b64encode(g4_bytes).decode("ascii"),
+                    },
+                )
+                self.assertEqual(st_auto, 200)
+                self.assertEqual(r_auto["page_handle"], f"{target_auto_name}_1")
+                self.assertEqual(px.state.mongrel_kv_page_cache.get("t-coll", target_auto_name), g4_alt_bytes)
+                self.assertEqual(px.state.mongrel_kv_page_cache.get("t-coll", r_auto["page_handle"]), g4_bytes)
+
+                # 2e. Conflicting duplicate X-Tenant-Id HTTP headers MUST fail closed HTTP 400 on ALL 3 endpoints!
+                def _raw_dup_tenant_req(method: str, path: str, body_bytes: bytes, ctype: str = "application/json") -> int:
+                    conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=10.0)
+                    try:
+                        conn.putrequest(method, path)
+                        conn.putheader("Content-Type", ctype)
+                        conn.putheader("Content-Length", str(len(body_bytes)))
+                        conn.putheader("X-Tenant-Id", "tenant-a")
+                        conn.putheader("X-Tenant-Id", "tenant-b")
+                        conn.endheaders(body_bytes)
+                        resp = conn.getresponse()
+                        resp.read()
+                        return resp.status
+                    finally:
+                        conn.close()
+
+                self.assertEqual(
+                    _raw_dup_tenant_req("POST", "/v1/mongrelkv/pages", g4_bytes, ctype="application/octet-stream"),
+                    400,
+                )
+                self.assertEqual(
+                    _raw_dup_tenant_req("DELETE", "/v1/mongrelkv/pages/h-json", b""),
+                    400,
+                )
+                chat_raw = json.dumps({
+                    "model": "Gemma-4-E4B",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mongrel_kv": {"page_handle": "h-json"},
+                }).encode("utf-8")
+                self.assertEqual(
+                    _raw_dup_tenant_req("POST", "/v1/chat/completions", chat_raw),
+                    400,
+                )
             finally:
                 px.close()
                 up_g4.close()
+
+            # 3. Prior standard request with spoofed Qwen4 model MUST NOT poison MongrelKV arch gating on Inkling-2!
+            shutil.copy2(self.cdir / "positive" / "mhsp_v2_int8_g32.mhsp", pages / "q4_poison.mhsp")
+            up_ink_poison = MockUpstreamServer(served_model="Inkling-2-Mini-Derisked")
+            px_ink_poison = LiveProxyHarness(
+                dp.DunnoProxyConfig(
+                    profile="5090",
+                    backend=up_ink_poison.url,
+                    backend_name="my-local-gpu",
+                    mongrel_kv_dirs=(str(pages),),
+                    mongrel_kv_arch="auto",
+                )
+            )
+            try:
+                st_std, _, _ = px_ink_poison.post_json(
+                    "/v1/chat/completions",
+                    {
+                        "model": "Qwen4-35B-A3B",
+                        "messages": [{"role": "user", "content": "standard turn"}],
+                    },
+                )
+                self.assertEqual(st_std, 200)
+                calls_before_mk = len(up_ink_poison.requests)
+                st_mk_poison, _, _ = px_ink_poison.post_json(
+                    "/v1/chat/completions",
+                    {
+                        "model": "my-local-gpu",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv": {"page_path": "q4_poison.mhsp"},
+                    },
+                )
+                self.assertEqual(st_mk_poison, 400)
+                self.assertEqual(len(up_ink_poison.requests), calls_before_mk)
+            finally:
+                px_ink_poison.close()
+                up_ink_poison.close()
 
 
 if __name__ == "__main__":

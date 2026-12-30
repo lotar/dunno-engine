@@ -268,6 +268,11 @@ build_engine_cmd() {
       ENGINE_CMD+=(--mtp-drafts "$mtp_n")
       ;;
     none|"")
+      # Qwen4 native Metal host drafts with the pack's MTP head by default unless --mtp-drafts 0 is passed.
+      # Inkling-2 explicitly refuses --mtp-drafts, so only pass --mtp-drafts 0 for qwen4_moe.
+      if [ "${MODEL_PROFILE:-}" = "qwen4_moe" ]; then
+        ENGINE_CMD+=(--mtp-drafts 0)
+      fi
       ;;
     *)
       echo "[dunno-metal] ERROR: invalid DRAFT_MODE '${DRAFT_MODE}' (use none|mtp|drafter)" >&2

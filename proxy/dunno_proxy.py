@@ -1694,6 +1694,10 @@ class RuntimeState:
             else:
                 initial_mp = "inkling2"
 
+        # Trusted backend profile for MongrelKV arch gating (NEVER populated from untrusted client request_model!)
+        self._trusted_probed_profile = self._probed_profile
+        self._trusted_model_profile = initial_mp
+
         # Validate opt-in MongrelKV security policy fail-closed at startup (zero import when disabled)
         self.mongrel_kv_policy: Optional[Any] = None
         self.mongrel_kv_page_cache: Optional[Any] = None
@@ -1783,6 +1787,9 @@ class RuntimeState:
                 health_0079, health_mp = self._probe_backend_metadata()
 
             with self._cap_lock:
+                if health_mp is not None and not self._trusted_probed_profile:
+                    self._trusted_model_profile = health_mp
+                    self._trusted_probed_profile = True
                 cur_mp = self.caps.model_profile
                 final_mp = detected_mp or health_mp or cur_mp
                 resolved_profile_now = (detected_mp is not None) or (health_mp is not None) or bool(request_model)
@@ -1820,6 +1827,22 @@ class RuntimeState:
                         f"thinking_budget={int(self.caps.supports_thinking_budget)} cpt={self.caps.chars_per_token}"
                     )
                 return self.caps
+
+    def trusted_model_profile(self) -> str:
+        """Resolve backend model profile strictly from trusted config/probe metadata (never client request_model)."""
+        with self._cap_lock:
+            if self._trusted_probed_profile:
+                return self._trusted_model_profile
+        with self._probe_lock:
+            with self._cap_lock:
+                if self._trusted_probed_profile:
+                    return self._trusted_model_profile
+            _, health_mp = self._probe_backend_metadata()
+            with self._cap_lock:
+                if health_mp is not None:
+                    self._trusted_model_profile = health_mp
+                self._trusted_probed_profile = True
+                return self._trusted_model_profile
 
     def engine_has_0079(self) -> bool:
         caps = self.ensure_capabilities()
@@ -9896,13 +9919,13 @@ def make_handler_class(state: RuntimeState):
                             "cached_pages": 0,
                         },
                     )
-                caps = state.ensure_capabilities(request_model="")
+                trusted_mp = state.trusted_model_profile()
                 dm = _load_dunno_mongrelkv()
                 return self.send_json(
                     200,
                     dm.build_props_payload(
                         policy=state.mongrel_kv_policy,
-                        effective_model_profile=caps.model_profile,
+                        effective_model_profile=trusted_mp,
                         backend_model=state.cfg.backend_model,
                         backend_name=state.cfg.backend_name,
                         page_cache=state.mongrel_kv_page_cache,
@@ -9968,7 +9991,7 @@ def make_handler_class(state: RuntimeState):
                         {"error": {"message": "MongrelKV is disabled on this server", "type": "mongrel_kv_error"}},
                     )
                 raw_payload = self.rfile.read(clen)
-                caps_put = state.ensure_capabilities(request_model="")
+                trusted_mp_put = state.trusted_model_profile()
                 dm = _load_dunno_mongrelkv()
                 code, resp_obj = dm.handle_put_page_request(
                     raw_payload,
@@ -9976,7 +9999,7 @@ def make_handler_class(state: RuntimeState):
                     headers=self.headers,
                     policy=state.mongrel_kv_policy,
                     page_cache=state.mongrel_kv_page_cache,
-                    effective_model_profile=caps_put.model_profile,
+                    effective_model_profile=trusted_mp_put,
                     backend_model=state.cfg.backend_model,
                     backend_name=state.cfg.backend_name,
                 )
@@ -10032,14 +10055,16 @@ def make_handler_class(state: RuntimeState):
                         )
                     req_model_str = str(strict_body.get("model") or "")
                     base_model_mk, suffix_mk = _base_model_name(req_model_str)
-                    # Probe trusted backend capabilities ONLY (request_model="" prevents client-spoofed model bypass!)
+                    # Probe trusted backend profile ONLY (immune to client-spoofed model poisoning!)
                     caps_mk = state.ensure_capabilities(request_model="")
+                    trusted_mp_mk = state.trusted_model_profile()
                     try:
                         dm = _load_dunno_mongrelkv()
+                        hdr_tenant_mk = dm.extract_single_header(self.headers, "X-Tenant-Id")
                         prepared_mk = dm.prepare_mongrel_kv_chat_request(
                             data,
                             policy=state.mongrel_kv_policy,
-                            effective_model_profile=caps_mk.model_profile,
+                            effective_model_profile=trusted_mp_mk,
                             backend_model=state.cfg.backend_model,
                             backend_name=state.cfg.backend_name,
                             supported_efforts=caps_mk.supported_efforts,
@@ -10047,7 +10072,7 @@ def make_handler_class(state: RuntimeState):
                             model_suffix=suffix_mk,
                             endpoint="/v1/chat/completions",
                             page_cache=state.mongrel_kv_page_cache,
-                            header_tenant_id=self.headers.get("X-Tenant-Id"),
+                            header_tenant_id=hdr_tenant_mk,
                         )
                     except Exception as e:
                         state.metrics.inc("mongrel_kv_rejected", 1)
@@ -10143,11 +10168,13 @@ def make_handler_class(state: RuntimeState):
                             return
 
             threading.Thread(target=tick, daemon=True).start()
-            if prepared_mk is not None:
-                code, j = handle_mongrel_kv_request(prepared_mk, body, auth, state, attempt_id=attempt_id)
-            else:
-                code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
-            stop_tick.set()
+            try:
+                if prepared_mk is not None:
+                    code, j = handle_mongrel_kv_request(prepared_mk, body, auth, state, attempt_id=attempt_id)
+                else:
+                    code, j = run_chat_resilient(body, auth, state, attempt_id=attempt_id)
+            finally:
+                stop_tick.set()
 
             if code != 200:
                 with lock:
