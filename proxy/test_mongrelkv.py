@@ -1683,5 +1683,596 @@ class TestLiveProxyAdversarialAndEndToEnd(unittest.TestCase):
                 up_ink_poison.close()
 
 
+class TestFastValidationAndCacheReuse(unittest.TestCase):
+    """Verify fast zero-materialization validation parity and zero-reparse/rehash page_handle cache hits."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cdir = _find_conformance_dir()
+        cls.vectors = json.loads((cls.cdir / "vectors.json").read_text(encoding="utf-8"))
+        cls.mk = _require_canonical_mongrelkv()
+
+    def test_fast_validator_parity_all_conformance_vectors(self) -> None:
+        # 1. All 11 official positive fixtures: metadata matches canonical parse_mongrelkv_page 100%
+        for v in self.vectors["positive"]:
+            with self.subTest(positive=v["id"]):
+                blob = (self.cdir / v["path"]).read_bytes()
+                canonical = self.mk.parse_mongrelkv_page(blob)
+                fast = dmk.validate_mongrelkv_page_fast(blob, mk=self.mk)
+                # Also accept sliced memoryview cleanly
+                padded = b"\xAA\xBB" + blob + b"\xCC"
+                fast_mv = dmk.validate_mongrelkv_page_fast(
+                    memoryview(padded)[2 : 2 + len(blob)], mk=self.mk
+                )
+                self.assertEqual(fast, fast_mv)
+                self.assertEqual(fast.format_name, v["format"])
+                if v["format"] == "MKKV":
+                    self.assertEqual(fast.version, canonical.version)
+                    self.assertEqual(fast.is_mixed_v2, canonical.is_mixed_v2)
+                    self.assertEqual(fast.scope, canonical.scope)
+                    self.assertEqual(fast.page_quant, canonical.page_quant)
+                    self.assertEqual(fast.group_size, canonical.group_size)
+                    self.assertEqual(fast.n_kv_heads, canonical.n_kv_heads)
+                    self.assertEqual(fast.n_tokens, canonical.n_tokens)
+                    self.assertEqual(fast.n_layers, len(canonical.layers))
+                    self.assertEqual(fast.layer_ids, canonical.layer_ids)
+                    self.assertEqual(fast.has_local_layers, canonical.has_local_layers)
+                elif v["format"] == "MHSP":
+                    self.assertEqual(fast.n_tokens, canonical.envelope.n_pos)
+                    self.assertEqual(fast.n_layers, len(canonical.layers))
+                    self.assertEqual(fast.has_mtp, canonical.header.has_mtp)
+                    self.assertEqual(fast.envelope, canonical.envelope)
+                else:
+                    self.assertEqual(fast.n_tokens, canonical.envelope.n_pos)
+                    self.assertEqual(
+                        fast.n_layers, len(canonical.mamba_layers) + len(canonical.attn_layers)
+                    )
+                    self.assertEqual(fast.rope_dim, canonical.header.rope_dim)
+                    self.assertEqual(fast.envelope, canonical.envelope)
+
+        # 2. All 33 official negative fixtures: MUST fail closed with MongrelKVValidationError
+        for v in self.vectors["negative"]:
+            with self.subTest(negative=v["id"]):
+                blob = (self.cdir / v["path"]).read_bytes()
+                with self.assertRaises(self.mk.MongrelKVValidationError):
+                    dmk.validate_mongrelkv_page_fast(blob, mk=self.mk)
+
+    def test_fast_raw_byte_finiteness_all_quant_formats_and_structural_negatives(self) -> None:
+        import struct as _st
+        import numpy as np
+
+        mk = self.mk
+
+        # --- Direct raw-byte finiteness checks: FP32, FP16, BF16 ---
+        # FP32 finite (0.0, -0.0, subnormal, max finite) vs +Inf, -Inf, qNaN, -qNaN, sNaN, bad align
+        good_f32 = _st.pack("<4I", 0x00000000, 0x80000000, 0x00000001, 0x7F7FFFFF)
+        dmk._validate_f32_bytes_finite(memoryview(good_f32), "f32", mk)
+        for bad_bits in (0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001):
+            with self.assertRaises(mk.MongrelKVValidationError):
+                dmk._validate_f32_bytes_finite(memoryview(_st.pack("<2I", 0x3F800000, bad_bits)), "f32", mk)
+        with self.assertRaises(mk.MongrelKVValidationError):
+            dmk._validate_f32_bytes_finite(memoryview(b"\x00\x00\x00"), "f32", mk)
+
+        # FP16 finite vs +Inf, -Inf, qNaN, sNaN, -NaN, bad align
+        good_f16 = _st.pack("<4H", 0x0000, 0x8000, 0x0001, 0x7BFF)
+        dmk._validate_f16_bytes_finite(memoryview(good_f16), "f16", mk)
+        for bad_bits in (0x7C00, 0xFC00, 0x7E00, 0x7C01, 0xFFFF):
+            with self.assertRaises(mk.MongrelKVValidationError):
+                dmk._validate_f16_bytes_finite(memoryview(_st.pack("<2H", 0x3C00, bad_bits)), "f16", mk)
+        with self.assertRaises(mk.MongrelKVValidationError):
+            dmk._validate_f16_bytes_finite(memoryview(b"\x00"), "f16", mk)
+
+        # BF16 finite vs +Inf, -Inf, qNaN, sNaN, -NaN, bad align
+        good_bf16 = _st.pack("<4H", 0x0000, 0x8000, 0x0001, 0x7F7F)
+        dmk._validate_bf16_bytes_finite(memoryview(good_bf16), "bf16", mk)
+        for bad_bits in (0x7F80, 0xFF80, 0x7FC0, 0x7F81, 0xFFFF):
+            with self.assertRaises(mk.MongrelKVValidationError):
+                dmk._validate_bf16_bytes_finite(memoryview(_st.pack("<2H", 0x3F80, bad_bits)), "bf16", mk)
+        with self.assertRaises(mk.MongrelKVValidationError):
+            dmk._validate_bf16_bytes_finite(memoryview(b"\x00"), "bf16", mk)
+
+        # --- Hybrid Q8_0 (34-byte blocks) and Int8Group32 recurrent (with tail group) ---
+        arr_q8 = np.linspace(-1.0, 1.0, 64, dtype=np.float32).reshape(1, 2, 32)
+        q8_raw = mk.encode_hybrid_kv_tensor(arr_q8, mk.Qwen4KvType.Q8_0)
+        dmk._validate_hybrid_kv_raw(memoryview(q8_raw), mk.Qwen4KvType.Q8_0, (1, 2, 32), "q8", mk)
+        for bad_bits in (0x7C00, 0xFC00, 0x7E00):
+            corrupt = bytearray(q8_raw)
+            _st.pack_into("<H", corrupt, 34, bad_bits)  # 2nd block scale
+            with self.assertRaises(mk.MongrelKVValidationError):
+                dmk._validate_hybrid_kv_raw(memoryview(corrupt), mk.Qwen4KvType.Q8_0, (1, 2, 32), "q8", mk)
+        with self.assertRaises(mk.MongrelKVValidationError):
+            dmk._validate_hybrid_kv_raw(memoryview(q8_raw[:-1]), mk.Qwen4KvType.Q8_0, (1, 2, 32), "q8", mk)
+
+        # Recurrent Int8Group32 with tail (32 + 5 = 37 elems)
+        rec_arr = np.linspace(-2.0, 2.0, 37, dtype=np.float32)
+        rec_raw = mk.quantize_recurrent_state(rec_arr, mk.HybridRecurrentQuant.INT8_G32)
+        dmk._validate_recurrent_state_raw(memoryview(rec_raw), 37, mk.HybridRecurrentQuant.INT8_G32, "rec", mk)
+        # Tail NaN scale, negative scale, -128 element, zero-scale non-zero element
+        tail_off = 34
+        for mut_fn in (
+            lambda b: _st.pack_into("<H", b, tail_off, 0x7E00),
+            lambda b: _st.pack_into("<H", b, tail_off, 0xBC00),
+            lambda b: b.__setitem__(tail_off + 2, 0x80),
+            lambda b: (_st.pack_into("<H", b, tail_off, 0x0000), b.__setitem__(tail_off + 2, 0x01)),
+        ):
+            bad_rec = bytearray(rec_raw)
+            mut_fn(bad_rec)
+            with self.assertRaises(mk.MongrelKVValidationError):
+                dmk._validate_recurrent_state_raw(
+                    memoryview(bad_rec), 37, mk.HybridRecurrentQuant.INT8_G32, "rec", mk
+                )
+
+        # --- Full MKKV v1 (BF16, INT8_G32, INT4_G32) and MKKV v2 (mixed) positive & negative parity ---
+        rng = np.random.default_rng(77)
+        layers_kv = {
+            lid: (
+                rng.standard_normal((2, 2, 64), dtype=np.float32) * 0.5,
+                rng.standard_normal((2, 2, 64), dtype=np.float32) * 0.5,
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        b_bf16 = mk.encode_mkkv_v1(scope="fa_5_11_17_23", quant=mk.KvQuantKind.BF16, n_tokens=2, layers_kv=layers_kv, n_kv_heads=2)
+        b_i8 = mk.encode_mkkv_v1(scope="fa_5_11_17_23", quant=mk.KvQuantKind.INT8_G32, n_tokens=2, layers_kv=layers_kv, n_kv_heads=2)
+        b_i4 = mk.encode_mkkv_v1(scope="fa_5_11_17_23", quant=mk.KvQuantKind.INT4_G32, n_tokens=2, layers_kv=layers_kv, n_kv_heads=2)
+        b_v2 = mk.encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=2,
+            layers_kv=layers_kv,
+            layer_quants={5: mk.KvQuantKind.BF16, 11: mk.KvQuantKind.INT4_G32, 17: mk.KvQuantKind.INT4_G32, 23: mk.KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        for valid_blob in (b_bf16, b_i8, b_i4, b_v2):
+            m = dmk.validate_mongrelkv_page_fast(valid_blob, mk=mk)
+            self.assertEqual(m.format_name, "MKKV")
+            self.assertEqual(m.n_tokens, 2)
+            self.assertEqual(m.n_layers, 4)
+
+        # Negative MKKV mutations: every single one MUST fail identically in fast AND canonical validators!
+        def _corrupt(base: bytes, mutator: Any) -> bytes:
+            ba = bytearray(base)
+            mutator(ba)
+            return bytes(ba)
+
+        # Offsets in v1 layer[0]: header=20, desc=22 -> payload starts at 42
+        # For BF16 (2*2*64 = 256 elems -> k_len=512, v_len=512, scales=0): V starts at 42+512=554
+        # For INT8_G32 (k_len=256, v_len=256, ks_len=16, vs_len=16): K at 42, V at 298, KS at 554, VS at 570
+        # For INT4_G32 (k_len=128, v_len=128, ks_len=16, vs_len=16): K at 42, V at 170, KS at 298, VS at 314
+        neg_cases: List[Tuple[str, bytes]] = [
+            ("empty", b""),
+            ("short_magic", b"MK"),
+            ("bad_magic", b"NOPE" + b_bf16[4:]),
+            ("trunc_header", b_bf16[:19]),
+            ("trunc_desc", b_bf16[:30]),
+            ("trunc_payload", b_bf16[:-1]),
+            ("trailing_byte", b_bf16 + b"\x00"),
+            ("bad_version", _corrupt(b_bf16, lambda b: _st.pack_into("<H", b, 4, 3))),
+            ("bad_scope", _corrupt(b_bf16, lambda b: b.__setitem__(6, 99))),
+            ("v1_bad_quant", _corrupt(b_bf16, lambda b: b.__setitem__(7, 3))),
+            ("v1_bad_group_size", _corrupt(b_i8, lambda b: _st.pack_into("<H", b, 8, 16))),
+            ("zero_heads", _corrupt(b_bf16, lambda b: _st.pack_into("<H", b, 10, 0))),
+            ("zero_tokens", _corrupt(b_bf16, lambda b: _st.pack_into("<I", b, 12, 0))),
+            ("bad_n_layers", _corrupt(b_bf16, lambda b: _st.pack_into("<H", b, 16, 3))),
+            ("nonzero_flags", _corrupt(b_bf16, lambda b: _st.pack_into("<H", b, 18, 1))),
+            ("v1_bad_is_global_val", _corrupt(b_bf16, lambda b: b.__setitem__(24, 2))),
+            ("v1_nonzero_res", _corrupt(b_bf16, lambda b: b.__setitem__(25, 1))),
+            ("v1_oob_k_len", _corrupt(b_bf16, lambda b: _st.pack_into("<I", b, 26, 0xFFFFFFFF))),
+            ("v1_mismatched_v_len", _corrupt(b_bf16, lambda b: _st.pack_into("<I", b, 30, 510))),
+            ("v1_mismatched_ks_len", _corrupt(b_i8, lambda b: _st.pack_into("<I", b, 34, 8))),
+            ("bf16_v_nan", _corrupt(b_bf16, lambda b: _st.pack_into("<H", b, 554, 0x7FC0))),
+            ("bf16_v_neg_inf", _corrupt(b_bf16, lambda b: _st.pack_into("<H", b, 556, 0xFF80))),
+            ("i8_vs_nan", _corrupt(b_i8, lambda b: _st.pack_into("<H", b, 570, 0x7E00))),
+            ("i8_vs_inf", _corrupt(b_i8, lambda b: _st.pack_into("<H", b, 570, 0x7C00))),
+            ("i8_vs_neg", _corrupt(b_i8, lambda b: _st.pack_into("<H", b, 570, 0xBC00))),
+            ("i8_vs_neg_zero", _corrupt(b_i8, lambda b: _st.pack_into("<H", b, 570, 0x8000))),
+            ("i8_v_min_i8", _corrupt(b_i8, lambda b: b.__setitem__(298, 0x80))),
+            ("i8_zero_scale_nonzero_v", _corrupt(b_i8, lambda b: (_st.pack_into("<H", b, 570, 0x0000), b.__setitem__(298, 0x01)))),
+            ("i4_ks_nan", _corrupt(b_i4, lambda b: _st.pack_into("<H", b, 298, 0x7E00))),
+            ("i4_vs_inf", _corrupt(b_i4, lambda b: _st.pack_into("<H", b, 314, 0x7C00))),
+            ("i4_vs_neg_inf", _corrupt(b_i4, lambda b: _st.pack_into("<H", b, 314, 0xFC00))),
+            ("v2_bad_hdr_quant", _corrupt(b_v2, lambda b: b.__setitem__(7, 0x01))),
+            ("v2_bad_hdr_gsize", _corrupt(b_v2, lambda b: _st.pack_into("<H", b, 8, 32))),
+            ("v2_layer_quant_0", _corrupt(b_v2, lambda b: b.__setitem__(24, 0))),
+            ("v2_layer_quant_4", _corrupt(b_v2, lambda b: b.__setitem__(24, 4))),
+            ("v2_layer_bad_gsize", _corrupt(b_v2, lambda b: b.__setitem__(25, 32))),  # layer 5 is bf16 -> gs must be 0
+            ("v2_layer_res0", _corrupt(b_v2, lambda b: b.__setitem__(26, 1))),
+            ("v2_layer_res1", _corrupt(b_v2, lambda b: b.__setitem__(27, 1))),
+        ]
+        for label, bad_blob in neg_cases:
+            with self.subTest(neg=label):
+                with self.assertRaises(mk.MongrelKVValidationError):
+                    mk.parse_mongrelkv_page(bad_blob)
+                with self.assertRaises(mk.MongrelKVValidationError):
+                    dmk.validate_mongrelkv_page_fast(bad_blob, mk=mk)
+
+        # Also verify malformed blob fails closed through handle_put_page_request (HTTP 400)
+        pol = dmk.MongrelKVPolicy.build(allow_inline=True, arch="gemma4")
+        cache = dmk.MongrelKVPageCache(max_entries=8, max_total_bytes=16 * 1024 * 1024)
+        for label in ("bf16_v_nan", "i8_vs_neg", "i4_vs_inf", "v1_oob_k_len", "v2_layer_quant_0"):
+            bad_blob = dict(neg_cases)[label]
+            code, body = dmk.handle_put_page_request(
+                bad_blob,
+                content_type="application/octet-stream",
+                headers={"X-Tenant-Id": "t1", "X-MongrelKV-Handle": f"bad_{label}"},
+                policy=pol,
+                page_cache=cache,
+                effective_model_profile="generic",
+                backend_model="Gemma-4-E4B",
+                backend_name="Gemma-4-E4B",
+            )
+            self.assertEqual(code, 400, f"{label} must return HTTP 400: {body}")
+        self.assertEqual(len(cache), 0)
+
+    def test_page_handle_cache_hit_skips_reparse_and_rehash_while_enforcing_security(self) -> None:
+        mk = self.mk
+        g4_bytes = (self.cdir / "positive" / "mkkv_v2_mixed_l23q8_restq4.mkkv").read_bytes()
+        g4_alt_bytes = (self.cdir / "positive" / "mkkv_v1_bf16.mkkv").read_bytes()
+        mhsp_bytes = (self.cdir / "positive" / "mhsp_v2_int8_g32.mhsp").read_bytes()
+        chsp_bytes = (self.cdir / "positive" / "chsp_v2_int8_g32.chsp").read_bytes()
+
+        exp_sha = hashlib.sha256(g4_bytes).hexdigest()
+        exp_crc = mk.compute_crc32(g4_bytes)
+
+        pol_g4 = dmk.MongrelKVPolicy.build(allow_inline=True, arch="gemma4")
+        cache = dmk.MongrelKVPageCache(max_entries=8, max_total_bytes=64 * 1024 * 1024)
+
+        # 1. Populate via handle_put_page_request (validates & hashes ONCE on PUT)
+        code, put_resp = dmk.handle_put_page_request(
+            g4_bytes,
+            content_type="application/octet-stream",
+            headers={"X-Tenant-Id": "tenant-a", "X-MongrelKV-Handle": "h-cached"},
+            policy=pol_g4,
+            page_cache=cache,
+            effective_model_profile="generic",
+            backend_model="Gemma-4-E4B",
+            backend_name="Gemma-4-E4B",
+        )
+        self.assertEqual(code, 200, put_resp)
+        entry = cache.get_entry("tenant-a", "h-cached")
+        self.assertTrue(entry.is_validated)
+        self.assertEqual(entry.format_name, "MKKV")
+        self.assertEqual(entry.sha256, exp_sha)
+        self.assertEqual(entry.crc32, exp_crc)
+        self.assertIsNotNone(entry.metadata)
+
+        # Also store same bytes under tenant-b to verify cross-tenant salt isolation
+        code_b, _ = dmk.handle_put_page_request(
+            g4_bytes,
+            content_type="application/octet-stream",
+            headers={"X-Tenant-Id": "tenant-b", "X-MongrelKV-Handle": "h-cached"},
+            policy=pol_g4,
+            page_cache=cache,
+            effective_model_profile="generic",
+            backend_model="Gemma-4-E4B",
+            backend_name="Gemma-4-E4B",
+        )
+        self.assertEqual(code_b, 200)
+
+        # 2. Spy on EVERY parse and page-hash entry point!
+        counts: Dict[str, int] = {
+            "mk_parse": 0,
+            "mk_parse_mkkv": 0,
+            "mk_verify_sec": 0,
+            "mk_sha256": 0,
+            "mk_crc32": 0,
+            "fast_val": 0,
+            "fast_val_mkkv": 0,
+            "digests": 0,
+            "zlib_crc32": 0,
+        }
+        orig_mk_parse = mk.parse_mongrelkv_page
+        orig_mk_parse_mkkv = mk.parse_mkkv
+        orig_mk_verify_sec = mk.verify_page_security
+        orig_mk_sha256 = mk.compute_sha256_hex
+        orig_mk_crc32 = mk.compute_crc32
+        orig_fast_val = dmk.validate_mongrelkv_page_fast
+        orig_fast_val_mkkv = dmk.validate_mkkv_page_fast
+        orig_digests = dmk._compute_page_digests
+        orig_zlib_crc32 = dmk.zlib.crc32
+
+        def _spy(key: str, fn: Any) -> Any:
+            def _wrapped(*a: Any, **kw: Any) -> Any:
+                counts[key] += 1
+                return fn(*a, **kw)
+            return _wrapped
+
+        mk.parse_mongrelkv_page = _spy("mk_parse", orig_mk_parse)
+        mk.parse_mkkv = _spy("mk_parse_mkkv", orig_mk_parse_mkkv)
+        mk.verify_page_security = _spy("mk_verify_sec", orig_mk_verify_sec)
+        mk.compute_sha256_hex = _spy("mk_sha256", orig_mk_sha256)
+        mk.compute_crc32 = _spy("mk_crc32", orig_mk_crc32)
+        dmk.validate_mongrelkv_page_fast = _spy("fast_val", orig_fast_val)
+        dmk.validate_mkkv_page_fast = _spy("fast_val_mkkv", orig_fast_val_mkkv)
+        dmk._compute_page_digests = _spy("digests", orig_digests)
+        dmk.zlib.crc32 = _spy("zlib_crc32", orig_zlib_crc32)
+
+        try:
+            def _prep(mk_obj: Dict[str, Any], *, policy: dmk.MongrelKVPolicy = pol_g4, arch_model: str = "Gemma-4-E4B", hdr_tenant: Optional[str] = None) -> dmk.PreparedMongrelKVRequest:
+                raw_req = json.dumps({
+                    "model": arch_model,
+                    "messages": [{"role": "user", "content": "recall"}],
+                    "mongrel_kv": mk_obj,
+                }).encode("utf-8")
+                return dmk.prepare_mongrel_kv_chat_request(
+                    raw_req,
+                    policy=policy,
+                    effective_model_profile="generic",
+                    backend_model=arch_model,
+                    backend_name=arch_model,
+                    supported_efforts=("none",),
+                    base_model=arch_model,
+                    model_suffix=None,
+                    page_cache=cache,
+                    header_tenant_id=hdr_tenant,
+                )
+
+            # Warm cache hits (with & without expected_sha256 / expected_crc32)
+            prep1 = _prep({
+                "page_handle": "h-cached",
+                "tenant_id": "tenant-a",
+                "expected_sha256": exp_sha,
+                "expected_crc32": exp_crc,
+                "pos_offset": 0,
+            })
+            prep2 = _prep({
+                "page_handle": "h-cached",
+                "tenant_id": "tenant-a",
+                "pos_offset": 16,
+            })
+            prep_b = _prep({
+                "page_handle": "h-cached",
+                "tenant_id": "tenant-b",
+                "pos_offset": 0,
+            })
+
+            self.assertEqual(prep1.format_name, "MKKV")
+            self.assertEqual(prep1.page_sha256s, (exp_sha,))
+            self.assertEqual(prep1.page_crc32s, (exp_crc,))
+            self.assertEqual(prep1.swa_skip_span, dmk.SwaSkipSpan(0, 4))
+            self.assertEqual(prep2.swa_skip_span, dmk.SwaSkipSpan(16, 20))
+            # Normative §5 cache_salt isolation across pos_offset and tenant_id!
+            self.assertNotEqual(prep1.cache_salt, prep2.cache_salt)
+            self.assertNotEqual(prep1.cache_salt, prep_b.cache_salt)
+            self.assertEqual(
+                prep1.cache_salt,
+                mk.compute_prefix_cache_isolation_salt("tenant-a", (exp_sha,), pos_offset=0),
+            )
+
+            # Security checks enforced on warm cache hits with ZERO re-parse/re-hash:
+            # (a) Cross-tenant isolation
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-other"})
+            # (b) Header/body tenant conflict
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-a"}, hdr_tenant="tenant-b")
+            # (c) Digest mismatch (SHA-256 and CRC32)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-a", "expected_sha256": "0" * 64})
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-a", "expected_crc32": exp_crc ^ 1})
+            # (d) Manifest-requiring policies fail closed on manifest-less cached handles
+            pol_bfp = dmk.MongrelKVPolicy.build(allow_inline=True, arch="gemma4", base_fingerprint="a" * 64)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-a"}, policy=pol_bfp)
+            pol_sys = dmk.MongrelKVPolicy.build(allow_inline=True, arch="gemma4", system_prompt_sha256="b" * 64)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-a"}, policy=pol_sys)
+            with tempfile.TemporaryDirectory() as td_hmac:
+                kf = _make_hmac_key_file(Path(td_hmac), b"cache-test-hmac-key")
+                pol_hmac = dmk.MongrelKVPolicy.build(
+                    allow_inline=True, arch="gemma4", hmac_key_file=str(kf)
+                )
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _prep({"page_handle": "h-cached", "tenant_id": "tenant-a"}, policy=pol_hmac)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-a", "model_fingerprint": "c" * 64})
+            # (e) Cross-architecture rejection on cached MKKV handle
+            pol_q4 = dmk.MongrelKVPolicy.build(allow_inline=True, arch="qwen4")
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-cached", "tenant_id": "tenant-a"}, policy=pol_q4, arch_model="Qwen4-35B-A3B")
+
+            # Assert ZERO parse and ZERO hash calls across ALL warm cache hits & security rejections!
+            self.assertEqual(
+                counts,
+                {k: 0 for k in counts},
+                f"Warm page_handle hits must perform ZERO parse/hash calls, got {counts}",
+            )
+
+            # 3. Direct raw cache.put (unvalidated) validates & hashes ONCE lazily, then 0 on subsequent hits!
+            cache.put("tenant-a", "h-lazy", g4_bytes)
+            prep_lazy1 = _prep({"page_handle": "h-lazy", "tenant_id": "tenant-a"})
+            self.assertEqual(prep_lazy1.page_sha256s, (exp_sha,))
+            self.assertEqual(counts["fast_val"], 1)
+            self.assertEqual(counts["digests"], 1)
+            self.assertEqual(counts["mk_parse"], 0)
+            self.assertEqual(counts["mk_verify_sec"], 0)
+
+            prep_lazy2 = _prep({"page_handle": "h-lazy", "tenant_id": "tenant-a", "expected_sha256": exp_sha})
+            self.assertEqual(prep_lazy2.page_sha256s, (exp_sha,))
+            self.assertEqual(counts["fast_val"], 1)  # unchanged!
+            self.assertEqual(counts["digests"], 1)  # unchanged!
+
+            # Overwriting handle invalidates previous cached metadata/digests!
+            alt_sha = hashlib.sha256(g4_alt_bytes).hexdigest()
+            cache.put("tenant-a", "h-lazy", g4_alt_bytes)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _prep({"page_handle": "h-lazy", "tenant_id": "tenant-a", "expected_sha256": exp_sha})
+            prep_alt = _prep({"page_handle": "h-lazy", "tenant_id": "tenant-a", "expected_sha256": alt_sha})
+            self.assertEqual(prep_alt.page_sha256s, (alt_sha,))
+        finally:
+            mk.parse_mongrelkv_page = orig_mk_parse
+            mk.parse_mkkv = orig_mk_parse_mkkv
+            mk.verify_page_security = orig_mk_verify_sec
+            mk.compute_sha256_hex = orig_mk_sha256
+            mk.compute_crc32 = orig_mk_crc32
+            dmk.validate_mongrelkv_page_fast = orig_fast_val
+            dmk.validate_mkkv_page_fast = orig_fast_val_mkkv
+            dmk._compute_page_digests = orig_digests
+            dmk.zlib.crc32 = orig_zlib_crc32
+
+        # 4. Hybrid MHSP & CHSP cached handles preserve envelope fingerprint binding and MTP gating with ZERO re-parse/re-hash
+        pol_q4 = dmk.MongrelKVPolicy.build(allow_inline=True, arch="qwen4", mtp_active=False)
+        pol_q4_mtp = dmk.MongrelKVPolicy.build(allow_inline=True, arch="qwen4", mtp_active=True)
+        pol_nem = dmk.MongrelKVPolicy.build(allow_inline=True, arch="nemotron")
+
+        c_q4, _ = dmk.handle_put_page_request(
+            mhsp_bytes,
+            content_type="application/octet-stream",
+            headers={"X-Tenant-Id": "t-hyb", "X-MongrelKV-Handle": "h-mhsp"},
+            policy=pol_q4,
+            page_cache=cache,
+            effective_model_profile="qwen4_moe",
+            backend_model="Qwen4-35B-A3B",
+            backend_name="Qwen4-35B-A3B",
+        )
+        self.assertEqual(c_q4, 200)
+        c_nem, _ = dmk.handle_put_page_request(
+            chsp_bytes,
+            content_type="application/octet-stream",
+            headers={"X-Tenant-Id": "t-hyb", "X-MongrelKV-Handle": "h-chsp"},
+            policy=pol_nem,
+            page_cache=cache,
+            effective_model_profile="generic",
+            backend_model="Nemotron-H-30B",
+            backend_name="Nemotron-H-30B",
+        )
+        self.assertEqual(c_nem, 200)
+
+        mhsp_env = cache.get_entry("t-hyb", "h-mhsp").metadata.envelope
+        chsp_env = cache.get_entry("t-hyb", "h-chsp").metadata.envelope
+        assert mhsp_env is not None and chsp_env is not None
+
+        hyb_calls = [0]
+        dmk.validate_mongrelkv_page_fast = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected re-parse"))
+        dmk._compute_page_digests = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected re-hash"))
+        try:
+            # Matching envelope fingerprints succeed on warm MHSP & CHSP cache hits
+            prep_mhsp = dmk.prepare_mongrel_kv_chat_request(
+                json.dumps({
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mongrel_kv": {
+                        "page_handle": "h-mhsp",
+                        "tenant_id": "t-hyb",
+                        "model_fingerprint": mhsp_env.model_fingerprint.hex(),
+                        "tokenizer_fingerprint": mhsp_env.tokenizer_fingerprint.hex(),
+                        "adapter_fingerprint": mhsp_env.adapter_fingerprint.hex(),
+                        "prefix_token_sha256": mhsp_env.prefix_token_sha256.hex(),
+                    },
+                }).encode("utf-8"),
+                policy=pol_q4,
+                effective_model_profile="qwen4_moe",
+                backend_model="Qwen4-35B-A3B",
+                backend_name="Qwen4-35B-A3B",
+                supported_efforts=("none",),
+                base_model="Qwen4-35B-A3B",
+                model_suffix=None,
+                page_cache=cache,
+            )
+            self.assertEqual(prep_mhsp.format_name, "MHSP")
+            hyb_calls[0] += 1
+
+            # Mismatched model_fingerprint on cached MHSP -> fail closed!
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    json.dumps({
+                        "model": "Qwen4-35B-A3B",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv": {
+                            "page_handle": "h-mhsp",
+                            "tenant_id": "t-hyb",
+                            "model_fingerprint": "f" * 64,
+                        },
+                    }).encode("utf-8"),
+                    policy=pol_q4,
+                    effective_model_profile="qwen4_moe",
+                    backend_model="Qwen4-35B-A3B",
+                    backend_name="Qwen4-35B-A3B",
+                    supported_efforts=("none",),
+                    base_model="Qwen4-35B-A3B",
+                    model_suffix=None,
+                    page_cache=cache,
+                )
+
+            # MTP active policy on cached MHSP (has_mtp=0) -> fail closed!
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    json.dumps({
+                        "model": "Qwen4-35B-A3B",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv": {"page_handle": "h-mhsp", "tenant_id": "t-hyb"},
+                    }).encode("utf-8"),
+                    policy=pol_q4_mtp,
+                    effective_model_profile="qwen4_moe",
+                    backend_model="Qwen4-35B-A3B",
+                    backend_name="Qwen4-35B-A3B",
+                    supported_efforts=("none",),
+                    base_model="Qwen4-35B-A3B",
+                    model_suffix=None,
+                    page_cache=cache,
+                )
+
+            # Warm CHSP hit with matching envelope fingerprints succeeds; mismatch fails closed
+            prep_chsp = dmk.prepare_mongrel_kv_chat_request(
+                json.dumps({
+                    "model": "Nemotron-H-30B",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mongrel_kv": {
+                        "page_handle": "h-chsp",
+                        "tenant_id": "t-hyb",
+                        "model_fingerprint": chsp_env.model_fingerprint.hex(),
+                        "prefix_token_sha256": chsp_env.prefix_token_sha256.hex(),
+                    },
+                }).encode("utf-8"),
+                policy=pol_nem,
+                effective_model_profile="generic",
+                backend_model="Nemotron-H-30B",
+                backend_name="Nemotron-H-30B",
+                supported_efforts=("none",),
+                base_model="Nemotron-H-30B",
+                model_suffix=None,
+                page_cache=cache,
+            )
+            self.assertEqual(prep_chsp.format_name, "CHSP")
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    json.dumps({
+                        "model": "Nemotron-H-30B",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "mongrel_kv": {
+                            "page_handle": "h-chsp",
+                            "tenant_id": "t-hyb",
+                            "prefix_token_sha256": "0" * 64,
+                        },
+                    }).encode("utf-8"),
+                    policy=pol_nem,
+                    effective_model_profile="generic",
+                    backend_model="Nemotron-H-30B",
+                    backend_name="Nemotron-H-30B",
+                    supported_efforts=("none",),
+                    base_model="Nemotron-H-30B",
+                    model_suffix=None,
+                    page_cache=cache,
+                )
+            self.assertEqual(hyb_calls[0], 1)
+        finally:
+            dmk.validate_mongrelkv_page_fast = orig_fast_val
+            dmk._compute_page_digests = orig_digests
+
+        # 5. Cache eviction by max_entries & max_total_bytes maintains accurate total_bytes
+        small_cache = dmk.MongrelKVPageCache(max_entries=2, max_total_bytes=len(g4_bytes) * 2)
+        meta_g4 = dmk.validate_mongrelkv_page_fast(g4_bytes, mk=mk)
+        small_cache.put("t1", "h1", g4_bytes, metadata=meta_g4, sha256=exp_sha, crc32=exp_crc)
+        small_cache.put("t1", "h2", g4_bytes, metadata=meta_g4, sha256=exp_sha, crc32=exp_crc)
+        self.assertEqual(len(small_cache), 2)
+        self.assertEqual(small_cache.total_bytes, len(g4_bytes) * 2)
+        small_cache.put("t1", "h3", g4_bytes, metadata=meta_g4, sha256=exp_sha, crc32=exp_crc)
+        self.assertEqual(len(small_cache), 2)
+        self.assertEqual(small_cache.total_bytes, len(g4_bytes) * 2)
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            small_cache.get_entry("t1", "h1")
+        self.assertTrue(small_cache.get_entry("t1", "h2").is_validated)
+        self.assertTrue(small_cache.get_entry("t1", "h3").is_validated)
+
+
 if __name__ == "__main__":
     unittest.main()
