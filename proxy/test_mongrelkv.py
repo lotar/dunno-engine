@@ -2273,6 +2273,60 @@ class TestFastValidationAndCacheReuse(unittest.TestCase):
         self.assertTrue(small_cache.get_entry("t1", "h2").is_validated)
         self.assertTrue(small_cache.get_entry("t1", "h3").is_validated)
 
+    def test_gemma4_30l_60l_e2b_scope8_generic_global_and_24l_fail_closed(self) -> None:
+        import struct
+
+        mk = dmk.import_canonical_mongrelkv()
+
+        def _mk_scope8(ver: int, nkv: int, ntok: int, lids: list[int], hd: int, v1_glob: int = 1) -> bytes:
+            out = bytearray()
+            out.extend(struct.pack("<4sHBBHHIHH", b"MKKV", ver, 8, 0 if ver == 1 else 0xFF, 0, nkv, ntok, len(lids), 0))
+            dlen = ntok * nkv * hd * 2
+            payload = b"\x80\x3f" * (dlen // 2)
+            for lid in lids:
+                if ver == 1:
+                    out.extend(struct.pack("<HHBBIIII", lid, hd, v1_glob, 0, dlen, dlen, 0, 0))
+                else:
+                    out.extend(struct.pack("<HHBBBBIIII", lid, hd, 1, 0, 0, 0, dlen, dlen, 0, 0))
+                out.extend(payload)
+                out.extend(payload)
+            return bytes(out)
+
+        # 30L, 60L, E2B valid scope_id=8 pages
+        for ver, nkv, lids in (
+            (2, 2, [5, 11, 17, 23, 29]),
+            (1, 4, [5, 11, 17, 23, 29, 35, 41, 47, 53, 59]),
+            (2, 1, [4, 9, 14]),
+        ):
+            wire = _mk_scope8(ver, nkv, 4, lids, 512)
+            meta = dmk.validate_mkkv_page_fast(wire, strict_bolt_geometry=False, mk=mk)
+            self.assertEqual(meta.scope, "generic_global")
+            self.assertEqual([lv.layer_id for lv in meta.layers], lids)
+            self.assertFalse(meta.has_local_layers)
+            with self.assertRaises(mk.MongrelKVValidationError):
+                dmk.validate_mkkv_page_fast(wire, strict_bolt_geometry=True, mk=mk)
+
+        # 24L page MUST fail closed when staged for 30L or 60L Gemma 4!
+        import numpy as np
+        l24 = {lid: (np.ones((4, 2, 512), np.float32), np.ones((4, 2, 512), np.float32)) for lid in (5, 11, 17, 23)}
+        b24 = mk.encode_mkkv_v1(scope="fa_5_11_17_23", quant="bf16", n_tokens=4, layers_kv=l24, n_kv_heads=2, strict_bolt_geometry=False)
+        p24 = mk.parse_mkkv(b24, strict_bolt_geometry=False)
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            dmk.stage_mkkv_for_gemma4([p24], total_layers=30, global_layer_ids=(5, 11, 17, 23, 29))
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            dmk.stage_mkkv_for_gemma4([p24], total_layers=60, global_layer_ids=(5, 11, 17, 23, 29, 35, 41, 47, 53, 59))
+
+        # Negative scope_id=8 cases
+        for bad in (
+            _mk_scope8(2, 2, 1, [11, 5], 64),
+            _mk_scope8(2, 2, 1, [5, 5], 64),
+            _mk_scope8(1, 2, 1, [5, 11], 64, v1_glob=0),
+            _mk_scope8(2, 2, 1, [], 64),
+            _mk_scope8(2, 1, 1, list(range(65)), 32),
+        ):
+            with self.assertRaises(mk.MongrelKVValidationError):
+                dmk.validate_mkkv_page_fast(bad, mk=mk)
+
 
 if __name__ == "__main__":
     unittest.main()

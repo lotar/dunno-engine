@@ -1205,19 +1205,32 @@ def validate_mkkv_page_fast(
         )
     if flags != 0:
         raise mk.MongrelKVValidationError(f"Unsupported non-zero MKKV flags 0x{flags:04x}")
-    if scope_id not in mk.WIRE_ID_TO_SCOPE:
-        raise mk.MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
-    scope = mk.WIRE_ID_TO_SCOPE[scope_id]
-    exp_layers = mk.SCOPE_LAYERS[scope]
-    if n_layers != len(exp_layers):
-        raise mk.MongrelKVValidationError(
-            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
-        )
+    is_generic_global = scope_id == 8
+    if is_generic_global:
+        if strict_bolt_geometry:
+            raise mk.MongrelKVValidationError(
+                "MKKV scope_id 8 ('generic_global') is incompatible with strict_bolt_geometry=True"
+            )
+        scope = "generic_global"
+        exp_layers: Optional[Tuple[int, ...]] = None
+        if n_layers < 1 or n_layers > 64:
+            raise mk.MongrelKVValidationError(
+                f"MKKV generic_global n_layers ({n_layers}) must be in 1..=64"
+            )
+    else:
+        if scope_id not in mk.WIRE_ID_TO_SCOPE:
+            raise mk.MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
+        scope = mk.WIRE_ID_TO_SCOPE[scope_id]
+        exp_layers = mk.SCOPE_LAYERS[scope]
+        if n_layers != len(exp_layers):
+            raise mk.MongrelKVValidationError(
+                f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
+            )
     if n_tokens == 0 or n_kv_heads == 0:
         raise mk.MongrelKVValidationError(
             f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}"
         )
-    if strict_bolt_geometry and n_kv_heads != int(mk.BOLT_KV_HEADS):
+    if not is_generic_global and strict_bolt_geometry and n_kv_heads != int(mk.BOLT_KV_HEADS):
         raise mk.MongrelKVValidationError(
             f"MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({mk.BOLT_KV_HEADS})"
         )
@@ -1254,7 +1267,8 @@ def validate_mkkv_page_fast(
     total_decoded_bytes = 0
 
     # Pass 1: validate ALL layer descriptors, geometry, bounds, alignment, and decoded ceiling.
-    for idx, exp_lid in enumerate(exp_layers):
+    prev_lid = -1
+    for idx in range(n_layers):
         if pos + desc_size > total_len:
             raise mk.MongrelKVValidationError(
                 f"MKKV truncated layer descriptor at index {idx}"
@@ -1271,11 +1285,20 @@ def validate_mkkv_page_fast(
                 raise mk.MongrelKVValidationError(
                     f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}"
                 )
-            exp_glob = mk.is_global_layer(exp_lid)
-            if (is_glob_b == 1) != exp_glob:
-                raise mk.MongrelKVValidationError(
-                    f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
-                )
+            if is_generic_global:
+                if is_glob_b != 1:
+                    raise mk.MongrelKVValidationError(
+                        f"MKKV v1 generic_global layer {lid} requires is_global=1"
+                    )
+                exp_glob = True
+            else:
+                assert exp_layers is not None
+                exp_lid = exp_layers[idx]
+                exp_glob = mk.is_global_layer(exp_lid)
+                if (is_glob_b == 1) != exp_glob:
+                    raise mk.MongrelKVValidationError(
+                        f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
+                    )
             lq = page_quant
         else:
             lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = struct.unpack_from(
@@ -1290,18 +1313,31 @@ def validate_mkkv_page_fast(
                 raise mk.MongrelKVValidationError(
                     f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})"
                 )
-            exp_glob = mk.is_global_layer(exp_lid)
+            if is_generic_global:
+                exp_glob = True
+            else:
+                assert exp_layers is not None
+                exp_glob = mk.is_global_layer(exp_layers[idx])
         pos += desc_size
 
-        if lid != exp_lid:
-            raise mk.MongrelKVValidationError(
-                f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
-            )
+        if is_generic_global:
+            if lid <= prev_lid:
+                raise mk.MongrelKVValidationError(
+                    f"MKKV generic_global layer[{idx}] id ({lid}) must be strictly ascending after {prev_lid}"
+                )
+            prev_lid = lid
+        else:
+            assert exp_layers is not None
+            exp_lid = exp_layers[idx]
+            if lid != exp_lid:
+                raise mk.MongrelKVValidationError(
+                    f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
+                )
         if hd <= 0 or hd > max_head_dim:
             raise mk.MongrelKVValidationError(
                 f"Invalid MKKV head_dim {hd} (must be in 1..={max_head_dim})"
             )
-        if strict_bolt_geometry:
+        if not is_generic_global and strict_bolt_geometry:
             exp_hd = int(mk.BOLT_GLOBAL_HEAD_DIM) if exp_glob else int(mk.BOLT_LOCAL_HEAD_DIM)
             if hd != exp_hd:
                 raise mk.MongrelKVValidationError(
@@ -2587,9 +2623,11 @@ def prepare_mongrel_kv_chat_request(
             total_tokens += int(lp.page.envelope.n_pos)
         else:
             # MKKV sparse / local-SWA checks (`spec/MKKV-v2.md §6`)
-            page_has_local_swa = mk.scope_has_local_layers(lp.page.scope) or any(
-                not lv.is_global for lv in lp.page.layers
-            )
+            page_has_local_swa = (
+                False
+                if lp.page.scope == "generic_global"
+                else mk.scope_has_local_layers(lp.page.scope)
+            ) or any(not lv.is_global for lv in lp.page.layers)
             if page_has_local_swa:
                 saw_local_swa = True
                 if len(entries) > 1:
