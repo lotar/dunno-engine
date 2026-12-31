@@ -1008,6 +1008,7 @@ class DunnoProxyConfig:
     mongrel_kv_mtp_active: bool = False
     mongrel_kv_drafter_active: bool = False
     mongrel_kv_enforce_validity_window: bool = False
+    mongrel_kv_immutable_page_cache: bool = False
 
     def __post_init__(self) -> None:
         raw_profile = str(self.profile or "5090").strip().lower()
@@ -1118,6 +1119,7 @@ class DunnoProxyConfig:
             bool(self.mongrel_kv_tokenizer_fingerprint),
             bool(self.mongrel_kv_adapter_fingerprint),
             bool(self.mongrel_kv_enforce_validity_window),
+            bool(self.mongrel_kv_immutable_page_cache),
         ))
 
     @property
@@ -1326,6 +1328,7 @@ class DunnoProxyConfig:
             mongrel_kv_mtp_active=_env_bool("DUNNO_MONGREL_KV_MTP_ACTIVE", False),
             mongrel_kv_drafter_active=_env_bool("DUNNO_MONGREL_KV_DRAFTER_ACTIVE", False),
             mongrel_kv_enforce_validity_window=_env_bool("DUNNO_MONGREL_KV_ENFORCE_VALIDITY_WINDOW", False),
+            mongrel_kv_immutable_page_cache=_env_bool("DUNNO_MONGREL_KV_IMMUTABLE_PAGE_CACHE", False),
         )
         if overrides:
             for k, v in overrides.items():
@@ -1701,6 +1704,7 @@ class RuntimeState:
         # Validate opt-in MongrelKV security policy fail-closed at startup (zero import when disabled)
         self.mongrel_kv_policy: Optional[Any] = None
         self.mongrel_kv_page_cache: Optional[Any] = None
+        self.mongrel_kv_verification_cache: Optional[Any] = None
         if cfg.mongrel_kv_has_any_setting:
             dm = _load_dunno_mongrelkv()
             self.mongrel_kv_policy = dm.MongrelKVPolicy.build(
@@ -1719,9 +1723,13 @@ class RuntimeState:
                 drafter_active=cfg.mongrel_kv_drafter_active,
                 enforce_validity_window=cfg.mongrel_kv_enforce_validity_window,
                 max_context_tokens=cfg.context_window,
+                immutable_page_cache=cfg.mongrel_kv_immutable_page_cache,
             )
             if self.mongrel_kv_policy.enabled:
                 self.mongrel_kv_page_cache = dm.MongrelKVPageCache()
+                self.mongrel_kv_verification_cache = dm.MongrelKVVerificationCache.from_policy(
+                    self.mongrel_kv_policy
+                )
 
         initial_0079 = (
             self._has_0079
@@ -1740,6 +1748,11 @@ class RuntimeState:
             maxsize=cfg.presubmit_cache_max,
             default_cpt=self.caps.chars_per_token,
         )
+
+    def invalidate_mongrel_kv_immutable_cache(self) -> int:
+        if self.mongrel_kv_verification_cache is None:
+            return 0
+        return int(self.mongrel_kv_verification_cache.invalidate_immutable_page_cache())
 
     def log(self, *args: Any) -> None:
         if self.cfg.verbose:
@@ -10072,6 +10085,7 @@ def make_handler_class(state: RuntimeState):
                             model_suffix=suffix_mk,
                             endpoint="/v1/chat/completions",
                             page_cache=state.mongrel_kv_page_cache,
+                            verification_cache=state.mongrel_kv_verification_cache,
                             header_tenant_id=hdr_tenant_mk,
                         )
                     except Exception as e:
@@ -10314,6 +10328,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Enforce manifest valid_from_ts/valid_to_ts against current wall-clock Unix time",
     )
+    p.add_argument(
+        "--mongrel-kv-immutable-page-cache",
+        action="store_true",
+        default=None,
+        help="Opt-in immutable snapshot mode skipping disk re-read on warm page_path hits (disabled by default)",
+    )
     return p
 
 
@@ -10348,6 +10368,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         "mongrel_kv_mtp_active": True if args.mongrel_kv_mtp_active else None,
         "mongrel_kv_drafter_active": True if args.mongrel_kv_drafter_active else None,
         "mongrel_kv_enforce_validity_window": True if args.mongrel_kv_enforce_validity_window else None,
+        "mongrel_kv_immutable_page_cache": True if args.mongrel_kv_immutable_page_cache else None,
     }
     if args.minimal_mode:
         overrides["proxy_minimal_mode"] = True

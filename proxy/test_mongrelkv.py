@@ -2327,6 +2327,275 @@ class TestFastValidationAndCacheReuse(unittest.TestCase):
             with self.assertRaises(mk.MongrelKVValidationError):
                 dmk.validate_mkkv_page_fast(bad, mk=mk)
 
+    def test_toctou_digest_cache_reuse_in_place_overwrite_and_constraint_enforcement(self) -> None:
+        """I6: Default mode reads confined bytes every turn, reuses verified summary on digest hit, and catches same-mtime TOCTOU overwrites."""
+        from unittest import mock
+
+        mk = _require_canonical_mongrelkv()
+        cdir = _find_conformance_dir()
+        sec = json.loads((cdir / "vectors.json").read_text(encoding="utf-8"))["security"]
+        bb = sec["bound_bundle"]
+        sys_prompt = "You are a concise, faithful assistant answering from memory."
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pages = root / "pages"
+            pages.mkdir()
+            page_dst = pages / "doc.mkkv"
+            raw_dst = pages / "doc.raw"
+            mf_dst = pages / "doc.manifest.json"
+            shutil.copy2(cdir / bb["page_path"], page_dst)
+            shutil.copy2(cdir / bb["raw_path"], raw_dst)
+            shutil.copy2(cdir / bb["manifest_path"], mf_dst)
+
+            key_file = _make_hmac_key_file(root, bb["hmac_key_utf8"].encode("utf-8"))
+            bfp_src = cdir / bb["base_fingerprint_path"]
+            pol = dmk.MongrelKVPolicy.build(
+                allowed_dirs=[str(pages)],
+                arch="gemma4",
+                hmac_key_file=str(key_file),
+                base_fingerprint=str(bfp_src),
+                system_prompt_sha256=bb["expected_system_prompt_sha256"],
+            )
+            self.assertFalse(pol.immutable_page_cache)
+            vcache = dmk.MongrelKVVerificationCache.from_policy(pol)
+
+            def _run(mk_extra: Optional[Dict[str, Any]] = None, sys_text: str = sys_prompt) -> dmk.PreparedMongrelKVRequest:
+                mk_obj: Dict[str, Any] = {"page_path": "doc.mkkv", "pos_offset": 16}
+                if mk_extra:
+                    mk_obj.update(mk_extra)
+                body = {
+                    "model": "Gemma-4",
+                    "messages": [
+                        {"role": "system", "content": sys_text},
+                        {"role": "user", "content": "Recall."},
+                    ],
+                    "enable_thinking": False,
+                    "mongrel_kv": mk_obj,
+                }
+                return dmk.prepare_mongrel_kv_chat_request(
+                    json.dumps(body).encode("utf-8"),
+                    policy=pol,
+                    effective_model_profile="generic",
+                    backend_model="Gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="Gemma-4",
+                    model_suffix=None,
+                    verification_cache=vcache,
+                )
+
+            # Cold request populates TOCTOU-safe digest cache.
+            prep1 = _run()
+            self.assertEqual(prep1.page_sha256s, (bb["expected_page_sha256"],))
+            st1 = vcache.stats()
+            self.assertEqual(st1["digest_misses"], 1)
+            self.assertEqual(st1["digest_hits"], 0)
+            self.assertEqual(st1["digest_entries"], 1)
+
+            # Warm hit MUST skip binary validation, manifest JSON parsing, and cold HMAC/security verify!
+            with mock.patch.object(dmk, "validate_mongrelkv_page_fast", side_effect=AssertionError("digest hit must not re-parse page")), \
+                 mock.patch.object(dmk, "_verify_cold_page_security", side_effect=AssertionError("digest hit must not re-verify cold security")), \
+                 mock.patch.object(mk, "parse_strict_json_object", side_effect=mk.parse_strict_json_object) as spy_json:
+                prep2 = _run({"expected_crc32": bb["expected_crc32"], "expected_sha256": bb["expected_page_sha256"]})
+                self.assertEqual(prep2.cache_salt, prep1.cache_salt)
+                # Only request body JSON is parsed, never the sidecar manifest!
+                self.assertEqual(spy_json.call_count, 1)
+
+                # Per-request constraints MUST still fail closed on warm digest cache hits!
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _run({"expected_crc32": bb["expected_crc32"] ^ 1})
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _run({"expected_sha256": "0" * 64})
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _run({"min_policy_generation": 999999})
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _run({"min_transaction_generation": 999999})
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _run({"principal_scope": [999, 999]})
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _run(sys_text="tampered system prompt")
+
+            self.assertGreaterEqual(vcache.stats()["digest_hits"], 6)
+
+            # TOCTOU attack: overwrite .raw in-place with SAME length and BACKDATED identical mtime!
+            orig_stat = os.stat(raw_dst)
+            orig_raw = raw_dst.read_bytes()
+            tampered_raw = bytes([orig_raw[0] ^ 0xFF]) + orig_raw[1:]
+            self.assertEqual(len(tampered_raw), len(orig_raw))
+            raw_dst.write_bytes(tampered_raw)
+            os.utime(raw_dst, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+            # Digest key changes immediately -> cache miss -> fails closed on .raw content_hash mismatch!
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _run()
+            self.assertEqual(vcache.stats()["digest_misses"], 2)
+
+            # Restore .raw and tamper page bytes with identical size & mtime -> fails closed immediately!
+            raw_dst.write_bytes(orig_raw)
+            os.utime(raw_dst, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            p_stat = os.stat(page_dst)
+            orig_page = page_dst.read_bytes()
+            page_dst.write_bytes(orig_page[:-1] + bytes([orig_page[-1] ^ 0x01]))
+            os.utime(page_dst, ns=(p_stat.st_atime_ns, p_stat.st_mtime_ns))
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _run()
+            self.assertEqual(vcache.stats()["digest_misses"], 3)
+
+    def test_opt_in_immutable_page_cache_default_false_and_invalidation(self) -> None:
+        """I6: immutable_page_cache defaults False, skips disk I/O + hashing when opted in, isolates tenants, and purges on invalidate."""
+        from unittest import mock
+
+        mk = _require_canonical_mongrelkv()
+        cdir = _find_conformance_dir()
+        sec = json.loads((cdir / "vectors.json").read_text(encoding="utf-8"))["security"]
+        bb = sec["bound_bundle"]
+        sys_prompt = "You are a concise, faithful assistant answering from memory."
+
+        # Default config & policy MUST have immutable_page_cache=False, and enabling it while disabled fails closed!
+        self.assertFalse(dp.DunnoProxyConfig().mongrel_kv_immutable_page_cache)
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            dmk.MongrelKVPolicy.build(immutable_page_cache=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pages = root / "pages"
+            pages.mkdir()
+            page_dst = pages / "doc.mkkv"
+            raw_dst = pages / "doc.raw"
+            mf_dst = pages / "doc.manifest.json"
+            shutil.copy2(cdir / bb["page_path"], page_dst)
+            shutil.copy2(cdir / bb["raw_path"], raw_dst)
+            shutil.copy2(cdir / bb["manifest_path"], mf_dst)
+
+            key_file = _make_hmac_key_file(root, bb["hmac_key_utf8"].encode("utf-8"))
+            bfp_src = cdir / bb["base_fingerprint_path"]
+            pol = dmk.MongrelKVPolicy.build(
+                allowed_dirs=[str(pages)],
+                arch="gemma4",
+                hmac_key_file=str(key_file),
+                base_fingerprint=str(bfp_src),
+                system_prompt_sha256=bb["expected_system_prompt_sha256"],
+                immutable_page_cache=True,
+            )
+            self.assertTrue(pol.immutable_page_cache)
+            self.assertTrue(pol.public_summary()["immutable_page_cache"])
+            vcache = dmk.MongrelKVVerificationCache.from_policy(pol)
+
+            def _req(tenant: str = "tenant-a", mk_extra: Optional[Dict[str, Any]] = None) -> dmk.PreparedMongrelKVRequest:
+                mk_obj: Dict[str, Any] = {"page_path": "doc.mkkv", "tenant_id": tenant}
+                if mk_extra:
+                    mk_obj.update(mk_extra)
+                body = {
+                    "model": "Gemma-4",
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": "Recall."},
+                    ],
+                    "enable_thinking": False,
+                    "mongrel_kv": mk_obj,
+                }
+                return dmk.prepare_mongrel_kv_chat_request(
+                    json.dumps(body).encode("utf-8"),
+                    policy=pol,
+                    effective_model_profile="generic",
+                    backend_model="Gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="Gemma-4",
+                    model_suffix=None,
+                    verification_cache=vcache,
+                )
+
+            # Cold request for tenant-a populates immutable path cache.
+            p1 = _req("tenant-a")
+            self.assertEqual(vcache.stats()["immutable_misses"], 1)
+            self.assertEqual(vcache.stats()["immutable_entries"], 1)
+
+            # Warm request for tenant-a skips ALL disk reads, blob hashing, and page parsing!
+            with mock.patch.object(mk.security, "_open_confined_parent_dirfd", side_effect=AssertionError("immutable hit must not touch disk")), \
+                 mock.patch.object(dmk, "_compute_page_digests", side_effect=AssertionError("immutable hit must not re-hash blob")), \
+                 mock.patch.object(dmk, "validate_mongrelkv_page_fast", side_effect=AssertionError("immutable hit must not re-parse page")):
+                p2 = _req("tenant-a", {"expected_crc32": bb["expected_crc32"]})
+                self.assertEqual(p2.cache_salt, p1.cache_salt)
+                # Per-request pin mismatch MUST still fail closed on immutable hit!
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    _req("tenant-a", {"expected_crc32": bb["expected_crc32"] ^ 1})
+
+            self.assertEqual(vcache.stats()["immutable_hits"], 2)
+
+            # Tenant-b MUST NOT hit tenant-a's immutable path cache entry (tenant-scoped key).
+            _req("tenant-b")
+            self.assertEqual(vcache.stats()["immutable_misses"], 2)
+            self.assertEqual(vcache.stats()["immutable_entries"], 2)
+
+            # Corrupt file on disk, then invalidate_immutable_page_cache() -> next request MUST re-read & fail closed!
+            raw_bytes = raw_dst.read_bytes()
+            raw_dst.write_bytes(bytes([raw_bytes[0] ^ 0xFF]) + raw_bytes[1:])
+            new_gen = vcache.invalidate_immutable_page_cache()
+            self.assertEqual(new_gen, 1)
+            self.assertEqual(vcache.stats()["immutable_entries"], 0)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                _req("tenant-a")
+
+            # Live RuntimeState wiring exposes invalidate_mongrel_kv_immutable_cache().
+            cfg = dp.DunnoProxyConfig(
+                profile="5090",
+                mongrel_kv_dirs=(str(pages),),
+                mongrel_kv_arch="gemma4",
+                mongrel_kv_hmac_key_file=str(key_file),
+                mongrel_kv_base_fingerprint=str(bfp_src),
+                mongrel_kv_system_prompt_sha256=bb["expected_system_prompt_sha256"],
+                mongrel_kv_immutable_page_cache=True,
+                verbose=False,
+            )
+            st = dp.RuntimeState(cfg)
+            self.assertIsNotNone(st.mongrel_kv_verification_cache)
+            self.assertEqual(st.invalidate_mongrel_kv_immutable_cache(), 1)
+
+    def test_page_cache_true_lru_eviction_order(self) -> None:
+        """F5: MongrelKVPageCache promotes hits via move_to_end() for true LRU eviction (entries, bytes, and put_auto)."""
+        # 1. Entry-cap true LRU: insert A, B, C -> hit A -> insert D -> B evicted (NOT A!)
+        c = dmk.MongrelKVPageCache(max_entries=3, max_total_bytes=4096)
+        c.put("t1", "A", b"aaaa")
+        c.put("t1", "B", b"bbbb")
+        c.put("t1", "C", b"cccc")
+        self.assertEqual(c.get("t1", "A"), b"aaaa")  # promotes A -> order: [B, C, A]
+        c.put("t1", "D", b"dddd")  # evicts B -> order: [C, A, D]
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            c.get("t1", "B")
+        self.assertEqual(c.get("t1", "C"), b"cccc")  # promotes C -> order: [A, D, C]
+        self.assertEqual(c.get("t1", "D"), b"dddd")  # promotes D -> order: [A, C, D]
+        c.put("t1", "E", b"eeee")  # evicts A -> order: [C, D, E]
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            c.get("t1", "A")
+        self.assertEqual(c.get("t1", "C"), b"cccc")
+        self.assertEqual(c.get("t1", "D"), b"dddd")
+        self.assertEqual(c.get("t1", "E"), b"eeee")
+
+        # 2. Byte-budget true LRU: 100-byte budget, 40B each -> insert A, B -> hit A -> insert C -> B evicted!
+        cb = dmk.MongrelKVPageCache(max_entries=10, max_total_bytes=100)
+        cb.put("t1", "A", b"a" * 40)
+        cb.put("t1", "B", b"b" * 40)
+        self.assertEqual(cb.get_entry("t1", "A").raw_bytes, b"a" * 40)  # promotes A -> [B, A]
+        cb.put("t1", "C", b"c" * 40)  # 80+40 > 100 -> evicts B -> [A, C]
+        self.assertEqual(cb.total_bytes, 80)
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            cb.get("t1", "B")
+        self.assertEqual(cb.get("t1", "A"), b"a" * 40)
+        self.assertEqual(cb.get("t1", "C"), b"c" * 40)
+
+        # 3. put_auto deduplication hit also promotes LRU order!
+        ca = dmk.MongrelKVPageCache(max_entries=2, max_total_bytes=1024)
+        ha = ca.put_auto("t1", "auto_a", b"blob-a")
+        hb = ca.put_auto("t1", "auto_b", b"blob-b")
+        self.assertEqual(ca.put_auto("t1", "auto_a", b"blob-a"), ha)  # dedup hit promotes ha -> [hb, ha]
+        hc = ca.put_auto("t1", "auto_c", b"blob-c")  # evicts hb -> [ha, hc]
+        with self.assertRaises(dmk.DunnoMongrelKVError):
+            ca.get("t1", hb)
+        self.assertEqual(ca.get("t1", ha), b"blob-a")
+        self.assertEqual(ca.get("t1", hc), b"blob-c")
+
 
 if __name__ == "__main__":
     unittest.main()
