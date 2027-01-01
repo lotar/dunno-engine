@@ -1,4 +1,4 @@
-bf79cb52d5c3bb4cfd52b1e663d81a5ddea571233254279d2c73ca8339f569da  PATCH_ORDER.txt
+eda5c2cf06ff308ddbf43aab5a67d4917003403974f9ebbfd091bd8a6f09966c  PATCH_ORDER.txt
 5deb25924f1a4d6f810da31bff7b6ba2b811abdc53964528b139f9eede9c4e88  0001-dunno-metal-unified-v6p1-qwen4.patch
 0ec3e0c7bcc6f9b6724d56b8625b3a3d8a23fb1d0c0e4c888100fc24e8d7536a  0002-dunno-metal-rebrand.patch
 861e00ae34981522b5cf46310d337457361b3f702119ad0b20ef99abc0475a95  0003-dunno-v101-metal-speed-kv-safety.patch

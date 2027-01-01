@@ -1,6 +1,6 @@
 # DUNNO Engine
 
-**Deep Unified Neural Network Optimizer — turn a single NVIDIA RTX 5090 (32 GB), RTX PRO 6000 Blackwell (96 GB), Google Colab G4, or Apple Silicon Mac (Metal 4) into a fast, crash-free local coding powerhouse at full 262K context — with `0 B` inference SSD writes by default.**
+**Deep Unified Neural Network Optimizer — turn a single NVIDIA RTX 5090 (32 GB), RTX PRO 6000 Blackwell (96 GB), Google Colab G4, or Apple Silicon Mac (Metal 4) into a fast, crash-free local coding powerhouse at full 262K context — with zero inference KV/prompt-cache disk spill by default (`--prompt-cache-disk` OFF; see the `v1.2.0` Opt-In `O(1)` KV section for the one unified-tree CUDA exception).**
 
 > **Core Thesis — Intelligence Through Inference:** DUNNO Engine unlocks higher real-world intelligence strictly through **inference-time engineering** — decoding, KV-preserving long-horizon memory, speculative execution, and serving optimization — **regardless of the underlying weights** (zero fine-tuning, zero LoRA, zero benchmaxing).
 
@@ -141,10 +141,11 @@ dunno serve <model_dir> --kv-compress budget-splice --kv-budget 4096 --horizon-k
 - **Lossy when engaged:** the archive stores `int8` + FP16 scales, so once eviction starts, output is not bit-exact with uncompressed KV. With no eviction (prompts under the budget), `--horizon-kv` ON and OFF produced matching token fingerprints on M5 Max (`3/3`).
 - **Prompt cache:** `0` bytes whenever `--kv-compress` is on, on both Metal and CUDA. This holds whether `--prompt-cache-gib` is automatic or explicit. Drafting is also off.
 - **Archive cap (`--horizon-kv-ram-mib`, default `16384`):**
-  - Prefill exhaustion: the request gets HTTP `500` (`HorizonKvRamFull`), the archive is freed, and the server stays healthy.
+  - Prefill exhaustion, non-streaming: the request gets HTTP `500`, with `HorizonKvRamFull` on Metal or `inkling2_loop: the --horizon-kv archive is full (--horizon-kv-ram-mib): this stream ends` on CUDA. The archive is freed and the server stays healthy.
+  - Prefill exhaustion, streaming (`stream=true`): the HTTP `200` SSE stream is already open, so the server sends an SSE `server_error` event followed by `[DONE]`. The archive is freed and the server stays healthy. This follows the server's stream error path (`errors.zig`, `openai.zig`); the live receipts only cover the non-streaming case.
   - Decode exhaustion: the engine logs `inkling2_loop: --horizon-kv archive full`, frees that stream's archive, and ends only that stream with `finish_reason="length"`. Concurrent sibling streams continue.
-- **SSD writes:** with `--kv-compress` / `--horizon-kv` engaged, the archive is RAM-only and disk spill is refused. Receipts: `0` non-Metal write files across 31 M5 Max snapshots, and a `0 B` per-request write-byte delta on every measured CUDA request.
-  - Default `scripts/build_cuda.sh` / `rtx5090/` / `rtx6000/` / `colab/` stacks and `mac-metal/serve_metal.sh` keep `--prompt-cache-disk` OFF (`0 B` inference SSD writes).
+- **SSD writes:** with `--kv-compress` / `--horizon-kv` engaged, the archive is RAM-only and disk spill is refused. Receipts: `0` non-Metal write files across 31 sampled M5 Max snapshots, and a `0 B` per-request write-byte delta on every measured CUDA request. The M5 Max snapshots were sampled post-request `lsof` and excluded `.log` files and Metal shader-cache (`/com.apple.metal/`) paths. `mac-metal/serve_metal.sh` writes normal engine and proxy `.log` files.
+  - Default `scripts/build_cuda.sh` / `rtx5090/` / `rtx6000/` / `colab/` stacks and `mac-metal/serve_metal.sh` keep `--prompt-cache-disk` OFF (`0 B` inference KV/prompt-cache disk spill; normal `.log` files are still written).
   - **Caveat:** a direct `dunno serve` on the unified-tree **CUDA** build with `--kv-compress=off` inherits upstream TensorFold `#3619` automatic prompt-cache SSD spilling. Pass `--spill-gib 0` to disable it.
 - **Costs:** the archive uses host RAM (about `16.9 KB` per archived token on CUDA), and long-context TTFT and decode are slower than with uncompressed KV. See [`BENCHMARKS.md` §0A](BENCHMARKS.md#0a-release-120-opt-in-o1-kv---kv-compress----horizon-kv-patchesmetal00070011).
 
@@ -224,7 +225,7 @@ DUNNO Engine 1.2.0 (`dunno` binary — CUDA SM120 + Apple Silicon Metal 4; forke
       • Apple Silicon Metal 4 @ ashhart/TensorFold 40c4595f9 + 0004 chip-aware Qwen4 projection (Ultra=wide, Max/Pro/Base=scalar)
       • Answer-phase loop guard + think_arm fix + opt-in DUNNO_PGMD=1 (0084/0003) + dual-fit KV anchor pinning (0085/0003) + Metal Zero-RoPE KV splice (0003)
       • Clean 0055/0079 auto KV prefix hygiene + chosen-token NLL (0081) + Soft Landing (0070+0078)
-      • Uniform T=1.0 (0069 ANSWER_TEMP OFF) + --prompt-cache-disk OFF default (0 B inference SSD writes)
+      • Uniform T=1.0 (0069 ANSWER_TEMP OFF) + --prompt-cache-disk OFF default (0 B inference KV/prompt-cache disk spill)
       • SM120 SLIDING_V2 / CONV_V2 / QKV_V2 / COMBINE_V2 + Self-Healing Graph Cache (0075)
       • First-class DUNNO_* env vars with transparent TF_* / TENSORFOLD_* compatibility bridge (0082)
 ```
@@ -301,11 +302,11 @@ Model weights and speculative drafters are **not** included in this repository a
 
 ## Agent / AI Reproduction Guide
 
-*Copy this section (or point an AI coding agent such as Claude Code, Codex, Antigravity, or Cursor at `README.md`) to reproduce **DUNNO Engine `1.2.0`** end-to-end with zero benchmaxing and `0 B` default inference SSD writes.*
+*Copy this section (or point an AI coding agent such as Claude Code, Codex, Antigravity, or Cursor at `README.md`) to reproduce **DUNNO Engine `1.2.0`** end-to-end with zero benchmaxing and zero default inference KV/prompt-cache disk spill.*
 
 ### 0. Non-Negotiable Invariants (Verify Before & After)
 1. **Single-Source Version:** Read root [`VERSION`](VERSION) (`1.2.0`). Every built binary (`dunno --version`), Docker image (`dunno-engine:1.2.0`), portable tarball (`dunno-engine-sm120-1.2.0.tar.gz`), and proxy `/health` (`"release": "1.2.0"`) must match `VERSION`.
-2. **Zero Inference SSD Writes:** Keep `--prompt-cache-disk` OFF and `DUNNO_INKLING2_KV_DISK_DIR` / `TF_INKLING2_KV_DISK_DIR` UNSET by default on every platform.
+2. **Zero Inference KV/Prompt-Cache Disk Spill:** Keep `--prompt-cache-disk` OFF and `DUNNO_INKLING2_KV_DISK_DIR` / `TF_INKLING2_KV_DISK_DIR` UNSET by default on every platform. This covers the production CUDA stacks and `mac-metal/serve_metal.sh`; normal engine and proxy `.log` files are still written. Under `--kv-compress` / `--horizon-kv`, the archive is RAM-only and disk spill is refused. Exception: a direct `dunno serve` on the unified-tree (`40c4595f9` + `0011`) **CUDA** build with `--kv-compress=off` inherits upstream TensorFold `#3619` automatic prompt-cache SSD spill; pass `--spill-gib 0` to suppress it.
 3. **Uniform Sampling (`0069` OFF):** Keep `DUNNO_INKLING2_ANSWER_TEMP` and `TF_INKLING2_ANSWER_TEMP` UNSET (uniform `T=1.0`, `top_p=1.0`, `top_k=0`).
 4. **Patch Integrity First:** Verify both SHA-256 manifests before building:
    ```bash

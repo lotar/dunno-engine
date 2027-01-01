@@ -2,7 +2,8 @@
 # Base upstream commit: ashhart/TensorFold @ 40c4595f9ee24e8da9daaad814eddf4c75c4ae85
 # Applied strictly in order by scripts/build_metal.sh (verified via SHA256SUMS.txt).
 # 0007..0011 (v1.2.0) are opt-in and default OFF (--kv-compress off, no --horizon-kv). Engaged: RAM-only cold archive,
-# disk spill refused, prompt cache 0 B. --horizon-kv-ram-mib full at prefill -> HTTP 500 HorizonKvRamFull (server stays up);
+# disk spill refused, prompt cache 0 B. --horizon-kv-ram-mib full at prefill -> non-streaming: HTTP 500 (HorizonKvRamFull on
+# Metal, archive-full message on CUDA); stream=true: SSE server_error event then [DONE]; server stays up either way;
 # full at decode -> logs `inkling2_loop: --horizon-kv archive full`, frees that stream's archive, ends only that stream with
 # finish_reason=length; sibling streams continue.
 # Unified-tree CUDA with --kv-compress=off inherits upstream #3619 automatic SSD spill unless --spill-gib 0.

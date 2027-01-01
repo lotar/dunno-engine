@@ -12,7 +12,8 @@ Default serving is unchanged: `--kv-compress=off` and no `--horizon-kv`. Everyth
 
 **Provenance.** Each receipt below was measured on its source tree, not on the rebased `1.2.0` tree:
 - Metal receipts: `c7c09109a`, i.e. `0001`–`0003` + `#6663` + `[T130]`–`[T136]`.
-- CUDA receipts: `4b570f4f5`, i.e. the Metal tree + the 5 CUDA commits.
+- CUDA runtime receipts (RTX 5090 VRAM, needle A/B, RAM-cap isolation): `a6993a86a`, i.e. `0001`–`0003` + `#6663` + `[T130]`–`[T136]` + the CUDA runtime commits.
+- CUDA `ptxas` contract (`109` regs, `sm_80/86/89/120/121`): `4b570f4f5`, which adds only the 2 contract files (`inkling2_hkv_pending.zig`, `measurements/pending_133.zig`) on top of `a6993a86a`. `0011` ships the `4b570f4f5` state.
 
 The `1.2.0` stack adds `0005`/`0006` and the chip-aware half of `0004` underneath. The rebased `0007`–`0011` diff is line-identical to the source range, with two exceptions. `[T130]`'s `.trim` vtable entry moved into `[T127]`'s static vtable. `0011` also carries one post-audit CUDA fix: `0` prompt-cache bytes under `--kv-compress`, in the host-side open path, with no kernel change. On the `1.2.0` tree the host suites, CUDA cross-compiles and Metal GPU kernel gates were re-run (§0A.3). Live serving benchmarks were **not** re-run on it.
 
@@ -27,18 +28,19 @@ The `1.2.0` stack adds `0005`/`0006` and the chip-aware half of `0004` underneat
 | `128K` | `6/6` | `448.0 MiB` | `2,069.4–2,069.8 MiB` | `19.8–20.9` |
 | `256K` | `5/6` | `448.0 MiB` | `4,184.9–4,185.4 MiB` (`4.09 GiB`) | `17.1–19.0` |
 
-- **Totals:** `26/27` clean reply recall. By location: retained sink `6/6`, archived middle `14/15`, retained tail `6/6`. The one miss is `256K mid25`: it ended `finish=length` with an empty reply, and the cause is undetermined. The same key was recovered in the `256K` 4-key probe. `Cache.kv` was `469,762,048 B` on every row. That is the engine's allocation for the `--context 4096` physical window, with `physical_kv_tokens = 2048` (`--kv-budget`) on every row. The logical prompt reached `261,522` tokens at `256K`, of which `259,474` were archived.
+- **Totals:** `26/27` clean reply recall. By location: retained sink `6/6`, archived middle `14/15`, retained tail `6/6`. The one miss is `256K mid25`: it ended `finish=length` with an empty reply, and the cause is undetermined. The same key was recovered in the `256K` 4-key probe. `Cache.kv` was `469,762,048 B` on every row. That is the engine's allocation for the `--context 4096` physical window, with `physical_kv_tokens = 2048` (`--kv-budget`) on every row. At `256K`, the single-key probes reached `261,522` logical tokens (`259,474` archived), and the 4-key probe reached `261,548` logical tokens (`259,500` archived).
 - **Archive size:** `1.9385×` smaller than the reconstructed `[T132]` page-priced BF16 archive on every context.
 - **Zero-eviction parity (prompts `< 2048`, `--horizon-kv` ON vs OFF):** `3/3` matching generated-token fingerprints, with a `0 B` Metal allocation delta.
 - **Noisy synergy:** at `32K` / `128K`, `5/5` keys recalled verbatim with `2.53 MiB` / `35.09 MiB` of cold RAM.
-- **Fail-closed caps, prefill boundary:** `--horizon-kv-ram-mib 16` and `48` both filled during prefill and returned HTTP `500 HorizonKvRamFull`. The server stayed alive, with `0/0` archive after the request and a clean follow-up reply.
+- **Fail-closed caps, prefill boundary (non-streaming):** `--horizon-kv-ram-mib 16` and `48` both filled during prefill and returned HTTP `500 HorizonKvRamFull`. The server stayed alive, with `0/0` archive after the request and a clean follow-up reply.
+- **Prefill boundary, streaming (`stream=true`, server code path, not a live receipt):** the HTTP `200` SSE stream is already open, so the server sends an SSE `server_error` event followed by `[DONE]`, and stays healthy.
 - **Decode boundary (by design, covered by host tests):** if the archive fills during decode, the engine logs `inkling2_loop: --horizon-kv archive full`, frees that stream's archive, and ends only that stream with `finish_reason="length"`. Sibling streams continue. No live decode-exhaustion request is part of these receipts.
-- **Disk writes (engaged):** the archive is RAM-only and disk spill is refused under `--kv-compress`. `0` non-Metal write files were seen across 31 sampled snapshots.
+- **Disk writes (engaged):** the archive is RAM-only and disk spill is refused under `--kv-compress`. `0` non-Metal write files were seen across 31 sampled snapshots. The snapshots were post-request `lsof` samples that excluded `.log` files and Metal shader-cache (`/com.apple.metal/`) paths; they do not catch transient writes between samples. `mac-metal/serve_metal.sh` writes normal engine and proxy `.log` files.
 - **Cold-decode kernel (Phase 2B):** microbenchmarked on `d63863c8b`, matched work. `4.552 ms` at `128K` (`479 GB/s`) vs Phase 2A `15.627 ms`, i.e. `3.433×` faster. `9.022 ms` at `256K` (`487 GB/s`), i.e. `3.396×` faster. This is `87.7–88.4%` of the measured streaming ceiling.
 - **Served ABBA decode (`d63863c8b` vs Phase 2A `6a8b7daeb`):** `+22.25%` at `128K` and `+38.52%` at `256K`. These are observed rates, and the generation lengths differ between the two sides.
 - **Metal kernel contract on `c7c09109a`:** `5/5` kernels pass gates 1–4, `9/9` planted controls are red, and there are `0` limit problems.
 
-### 0A.2 NVIDIA RTX 5090 (32 GB, `sm_120`, CUDA `13.3.1`) — `Inkling-2-Mini-Derisked`, tree `4b570f4f5`
+### 0A.2 NVIDIA RTX 5090 (32 GB, `sm_120`, CUDA `13.3.1`) — `Inkling-2-Mini-Derisked`, runtime tree `a6993a86a` (contract `4b570f4f5`)
 
 **O(1) device memory.** `nvidia-smi` used MiB by configured context:
 
@@ -65,7 +67,7 @@ The `1.2.0` stack adds `0005`/`0006` and the chip-aware half of `0004` underneat
   - GPU parity (`tf-cuda-test inkling2-hkv`): `5/5` pass. Max error vs dense FP64 is `0.00027` against a `0.00787` bound.
   - `ptxas`, shipped contract: `zig/src/core/contract/measurements/pending_133.zig` records `nvcc 13.3` five-SM fatbins built with `cuda_fatbin.zig` flags (`torch_flags + -O3 + -std=c++20`). It covers `sm_80 / 86 / 89 / 120 / 121` with `0` spills across all 20 kernel × SM builds. Registers per kernel: `quantize 29/30/30/31/31`, `prep 26/26/26/28/28`, `cold 78/80/80/109/109` (`26,368 B` static smem on every SM), `merge 32/40/40/40/40`. So `tf_ink2_hkv_cold` is **`109` regs, `26,368 B` smem on `sm_120`** in the shipped build.
   - `ptxas`, earlier standalone sweep: a separate standalone `nvcc` sweep on `sm_89 / 90 / 120` was a different invocation from the shipped fatbin build. It reported `111` regs, `26,368 B` smem, `0` stack and `0` spills for `tf_ink2_hkv_cold` on `sm_120`. Both runs agree on smem and on `0` spills. For the shipped build, the `pending_133.zig` figure of `109` is the authoritative one.
-- **RAM-cap isolation (`--parallel 2 --horizon-kv-ram-mib 64`):** the survivor stream (`6,049` tok) got HTTP `200` with exact recall. The overflow stream (`18,041` tok) filled the archive during prefill and got a clean HTTP `500`. The server stayed alive, and the archive went back to `0` tokens / `0 B`.
+- **RAM-cap isolation (`--parallel 2 --horizon-kv-ram-mib 64`):** the survivor stream (`6,049` tok) got HTTP `200` with exact recall. The overflow stream (`18,041` tok, non-streaming) filled the archive during prefill and got a clean HTTP `500` (`inkling2_loop: the --horizon-kv archive is full (--horizon-kv-ram-mib): this stream ends`). The server stayed alive, and the archive went back to `0` tokens / `0 B`.
 - **Not measured:** the production `scripts/build_cuda.sh` image (`dc2ca8a1` + `0054`–`0087`) does not contain these patches, so this section has no numbers for it.
 
 ### 0A.3 Release-Tree Verification (`1.2.0` stack rebuilt on this Mac)
