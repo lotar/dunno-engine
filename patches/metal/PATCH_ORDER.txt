@@ -1,7 +1,11 @@
 # DUNNO Engine v1.2.0 — Apple Silicon Metal 4 (unified TensorFold tree) Patch Stack
 # Base upstream commit: ashhart/TensorFold @ 40c4595f9ee24e8da9daaad814eddf4c75c4ae85
 # Applied strictly in order by scripts/build_metal.sh (verified via SHA256SUMS.txt).
-# 0007..0011 (v1.2.0) are opt-in and default OFF (--kv-compress off, no --horizon-kv): RAM-only, 0 B SSD writes.
+# 0007..0011 (v1.2.0) are opt-in and default OFF (--kv-compress off, no --horizon-kv). Engaged: RAM-only cold archive,
+# disk spill refused, prompt cache 0 B. --horizon-kv-ram-mib full at prefill -> HTTP 500 HorizonKvRamFull (server stays up);
+# full at decode -> logs `inkling2_loop: --horizon-kv archive full`, frees that stream's archive, ends only that stream with
+# finish_reason=length; sibling streams continue.
+# Unified-tree CUDA with --kv-compress=off inherits upstream #3619 automatic SSD spill unless --spill-gib 0.
 # 0011 adds the CUDA backend of --kv-compress / --horizon-kv to this same 40c4595f9 tree; scripts/build_cuda.sh
 # (TensorFold dc2ca8a1 + MiaAI 0001-0050 + patches/0054-0087) does not apply it.
 01  0001-dunno-metal-unified-v6p1-qwen4.patch         Inkling-2-Mini clean engine hygiene + Qwen4-35B NVFP4/Block-FP8 Metal 4 (rebased onto 40c4595f9)
@@ -14,4 +18,4 @@
 08  0008-dunno-v120-t132-horizon-kv-p01-bf16.patch     [T132] opt-in --horizon-kv Phase 0-1: RAM-only BF16 cold archive of budget-splice's clean global-visit evictions + exact FP32 merge (--horizon-kv-ram-mib cap, fail-closed)
 09  0009-dunno-v120-t133-horizon-kv-p2a-int8.patch     [T133] --horizon-kv Phase 2A: RAM-only per-64 int8 + FP16-scale cold archive (1.9385x smaller than Phase 0-1 BF16)
 10  0010-dunno-v120-t136-horizon-kv-p2b-decode.patch   [T136] --horizon-kv Phase 2B: 4-simdgroup 2-tok/step uint2 cold decode kernel + live-NaN merge, FP32 P & 8-key decode contract tile fixes
-11  0011-dunno-v120-cuda-kv-compress-horizon-kv.patch  CUDA Inkling 2 Mini --kv-compress + --horizon-kv int8 (shared kv_compress_core/horizon_format, sm_120 kernels, nvcc 13.3 ptxas contract records)
+11  0011-dunno-v120-cuda-kv-compress-horizon-kv.patch  CUDA Inkling 2 Mini --kv-compress + --horizon-kv int8 (shared kv_compress_core/horizon_format, sm_120 kernels, nvcc 13.3 ptxas contract records, 0 B prompt cache under --kv-compress)

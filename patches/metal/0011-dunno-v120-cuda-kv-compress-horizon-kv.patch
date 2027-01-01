@@ -4081,10 +4081,24 @@ index 3c6e40535..1aadcfae2 100644
      try rec.once("keep");
      try w.draft(p, &.{});
 diff --git a/zig/src/native/cuda_family_memory.zig b/zig/src/native/cuda_family_memory.zig
-index 219c1886f..87c2e4434 100644
+index 219c1886f..e20d98d1e 100644
 --- a/zig/src/native/cuda_family_memory.zig
 +++ b/zig/src/native/cuda_family_memory.zig
-@@ -164,9 +164,20 @@ pub fn familyOpen(comptime F: type, o: api.Open) api.Open {
+@@ -156,17 +156,33 @@ pub fn room(comptime F: type, ptr: *anyopaque, local: u64) !u64 {
+ }
+ 
+ /// `o` with the family's own prompt-cache budget (`prompt_cache_gib`) when --prompt-cache-gib is not given.
++/// --kv-compress rewrites live KV in flight, so it keeps no prompt states: 0 GiB whatever was asked, as on Metal.
+ pub fn familyOpen(comptime F: type, o: api.Open) api.Open {
++    var q = o;
++    if (o.kv_compress != .off) {
++        q.prompt_cache_gib = 0;
++        return q;
++    }
+     if (comptime !@hasDecl(F, "prompt_cache_gib")) return o;
+     if (o.prompt_cache_gib != null) return o;
+-    var q = o;
+     q.prompt_cache_gib = F.prompt_cache_gib;
      return q;
  }
  
@@ -4107,7 +4121,7 @@ index 219c1886f..87c2e4434 100644
  }
  
  pub fn learnBytes(loaded: anytype) u64 {
-@@ -298,3 +309,21 @@ test "drafter bytes: family drafterWeightBytes is included when --drafter is act
+@@ -298,3 +314,46 @@ test "drafter bytes: family drafterWeightBytes is included when --drafter is act
      drafted.drafts = false;
      try std.testing.expectEqual(@as(?u64, 2000), try weights(WithDraft, std.testing.allocator, std.testing.io, drafted, &problem));
  }
@@ -4128,6 +4142,31 @@ index 219c1886f..87c2e4434 100644
 +    const later = read(null, false).?; // an engine opened after it, without --horizon-kv: nothing left over
 +    try std.testing.expectEqual(@as(?u64, null), later.horizon_kv_archived_tokens);
 +    try std.testing.expectEqual(@as(?u64, null), later.horizon_kv_ram_bytes);
++}
++
++test "kv-compress prompt cache: noise-shed and budget-splice keep 0 bytes, automatic or an explicit --prompt-cache-gib" {
++    const Own = struct {
++        pub const prompt_cache_gib: f64 = 1;
++    };
++    const Plain = struct {};
++    for ([_]api.KvCompress{ .noise_shed, .budget_splice }) |mode| {
++        for ([_]?f64{ null, 8.0 }) |gib| {
++            const o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = mode, .prompt_cache_gib = gib };
++            inline for (.{ Own, Plain }) |F| {
++                const q = familyOpen(F, o);
++                try std.testing.expectEqual(@as(?f64, 0), q.prompt_cache_gib);
++                // the device pool, the host store (discrete and unified) and the host staging all size from it
++                try std.testing.expectEqual(@as(u64, 0), budget.cacheBytes(q.prompt_cache_gib, std.math.maxInt(u64), 0));
++                try std.testing.expectEqual(@as(u64, 0), budget.cacheBytes(q.prompt_cache_gib, 64 << 30, 1 << 30));
++                try std.testing.expectEqual(@as(u64, 0), budget.hostCacheBudget(q.prompt_cache_gib, 128 << 30, 64 << 30, 1 << 30, false));
++                try std.testing.expectEqual(@as(u64, 0), budget.hostCacheBudget(q.prompt_cache_gib, 128 << 30, 64 << 30, 1 << 30, true));
++                try std.testing.expectEqual(@as(u64, 0), budget.hostCacheBudget(q.prompt_cache_gib orelse 8, 128 << 30, std.math.maxInt(u64), 0, false));
++            }
++        }
++    }
++    // off keeps today's budgets: the family's own when not asked, the asked one otherwise
++    try std.testing.expectEqual(@as(?f64, 1), familyOpen(Own, .{ .dir = "d", .model_type = "inkling2_loop" }).prompt_cache_gib);
++    try std.testing.expectEqual(@as(?f64, 8), familyOpen(Own, .{ .dir = "d", .model_type = "inkling2_loop", .prompt_cache_gib = 8 }).prompt_cache_gib);
 +}
 diff --git a/zig/src/native/cuda_open_refusal_test.zig b/zig/src/native/cuda_open_refusal_test.zig
 index bc66cb80a..f79801cb0 100644
