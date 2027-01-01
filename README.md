@@ -115,7 +115,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-### Step 2C — Build & Launch on Apple Silicon Mac (Metal 4, Native macOS, `0 B` SSD Writes)
+### Step 2C — Build & Launch on Apple Silicon Mac (Metal 4, Native macOS, `0 B` KV/Cache Spill)
 
 Builds **`dunno` (Metal 4)** from pinned upstream TensorFold (`40c4595f9`) + [`patches/metal/`](patches/metal/) (`0001`–`0011`, including chip-aware Qwen4 Metal projection `DUNNO_QWEN4_METAL_PROJECTION=auto`: `Ultra=wide`, `Base/Pro/Max=scalar`, plus the `v1.1.0` `0005`/`0006` stability fixes and the `v1.2.0` opt-in default-OFF `0007`–`0011` `--kv-compress` / `--horizon-kv`) into `mac-metal/bin/dunno` (license/notice files under `mac-metal/bin/share/doc/dunno/`), then starts `dunno` on `:8890` + **`dunno-proxy`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
 
@@ -353,7 +353,7 @@ docker compose up -d
 # 1. Requires Xcode Metal Toolchain + Zig 0.17.x; clones pinned ashhart/TensorFold (40c4595f9) + patches/metal/0001..0011
 ./scripts/build_metal.sh
 
-# 2. Start native Metal engine (:8890) + DUNNO Proxy (:8891) with macOS memory preflight & 0 B SSD writes
+# 2. Start native Metal engine (:8890) + DUNNO Proxy (:8891) with macOS memory preflight & 0 B KV/cache disk spill
 MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisked
 ./mac-metal/serve_metal.sh health
 ```
