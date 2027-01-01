@@ -40,7 +40,17 @@ import zlib
 MONGRELKV_SALT_PREFIX = "mongrelkv:"
 STANDARD_SALT_ESCAPE_PREFIX = "standard:"
 MAX_HMAC_KEY_FILE_BYTES = 4096
-MAX_INLINE_B64_CHARS = ((268_435_456 + 2) // 3) * 4 + 16  # 256 MiB raw ceiling
+MAX_INLINE_B64_CHARS = ((1024 * 1024 * 1024 + 2) // 3) * 4 + 16  # 1 GiB default raw ceiling
+
+
+def _resolve_sdk_max_blob_bytes(mk: Any) -> int:
+    fn = getattr(mk, "resolve_max_blob_bytes", None)
+    return int(fn()) if callable(fn) else int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+
+
+def _resolve_sdk_max_decoded_bytes(mk: Any) -> int:
+    fn = getattr(mk, "resolve_max_decoded_bytes", None)
+    return int(fn()) if callable(fn) else int(mk.MAX_DECODED_BYTES)
 
 _VALID_ARCHES = frozenset({"auto", "none", "gemma4", "qwen4", "nemotron"})
 _CONCRETE_ARCHES = frozenset({"gemma4", "qwen4", "nemotron"})
@@ -1233,11 +1243,12 @@ def validate_mkkv_page_fast(
         mk = import_canonical_mongrelkv()
     mv, raw_bytes = _as_byte_view(blob, mk)
     total_len = len(mv)
-    max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+    max_blob = _resolve_sdk_max_blob_bytes(mk)
     hdr_bytes = int(mk.MKKV_HEADER_BYTES)
     if total_len > max_blob:
         raise mk.MongrelKVValidationError(
-            f"MKKV blob length {total_len} exceeds {max_blob} bytes"
+            f"MKKV blob length {total_len} exceeds {max_blob} bytes "
+            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
         )
     if total_len < hdr_bytes:
         raise mk.MongrelKVValidationError(
@@ -1317,7 +1328,7 @@ def validate_mkkv_page_fast(
 
     pos = hdr_bytes
     max_head_dim = int(mk.MAX_HEAD_DIM)
-    max_decoded = int(mk.MAX_DECODED_BYTES)
+    max_decoded = _resolve_sdk_max_decoded_bytes(mk)
     specs: List[Tuple[int, int, bool, Any, int, int, int, int, int, int, int, int]] = []
     total_decoded_bytes = 0
 
@@ -2481,7 +2492,7 @@ def _load_confined_page_fast(
     manifest_path = kw.pop("manifest_path", None)
     strict_bolt_geometry = bool(kw.pop("strict_bolt_geometry", False))
 
-    max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+    max_blob = _resolve_sdk_max_blob_bytes(mk)
     max_manifest = int(mk.MAX_MANIFEST_BYTES)
     raw_manifest: Optional[bytes] = None
     manifest_label = ""
@@ -3200,13 +3211,14 @@ def prepare_mongrel_kv_chat_request(
                     source_path=None,
                 )
             else:
+                max_inline_blob = _resolve_sdk_max_blob_bytes(mk)
                 raw_blob = _decode_inline_b64(
-                    entry.get("page_b64"), int(mk.MAX_MONGREL_KV_BLOB_BYTES), f"page_b64[{idx}]"
+                    entry.get("page_b64"), max_inline_blob, f"page_b64[{idx}]"
                 )
                 raw_sidecar: Optional[bytes] = None
                 if entry.get("raw_b64") is not None:
                     raw_sidecar = _decode_inline_b64(
-                        entry["raw_b64"], int(mk.MAX_MONGREL_KV_BLOB_BYTES), f"raw_b64[{idx}]"
+                        entry["raw_b64"], max_inline_blob, f"raw_b64[{idx}]"
                     )
                 manifest_obj = entry.get("manifest")
                 if manifest_obj is not None:
@@ -4205,7 +4217,7 @@ def handle_put_page_request(
             }
         }
     mk = import_canonical_mongrelkv()
-    max_blob = int(mk.MAX_MONGREL_KV_BLOB_BYTES)
+    max_blob = _resolve_sdk_max_blob_bytes(mk)
     ct = (content_type or "").split(";", 1)[0].strip().lower()
     try:
         hdr_tenant = _header_ci(headers, "x-tenant-id")
