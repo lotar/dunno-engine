@@ -1,7 +1,12 @@
-d939ceba1e0bb2620576b089b4aaae86cc7f35fdfb1a3914edf66c8fcaf7a5de  PATCH_ORDER.txt
+981b575f4358c35c03e3bf4c0b9f10ad5073af31bb71e6d35a9503ecee051c61  PATCH_ORDER.txt
 5deb25924f1a4d6f810da31bff7b6ba2b811abdc53964528b139f9eede9c4e88  0001-dunno-metal-unified-v6p1-qwen4.patch
 0ec3e0c7bcc6f9b6724d56b8625b3a3d8a23fb1d0c0e4c888100fc24e8d7536a  0002-dunno-metal-rebrand.patch
 861e00ae34981522b5cf46310d337457361b3f702119ad0b20ef99abc0475a95  0003-dunno-v101-metal-speed-kv-safety.patch
 d244c0974a036b3e8ee16a0fff2cf2fbc423eadc34fa78a7a40d5b9e4c208d95  0004-dunno-v102-qwen4-metal-chip-projection.patch
 fa37ea21527a256652d102649fae38e1a01b7c1ef5438ceed0d202f734dacc7a  0005-dunno-v110-t127-metal-vtable-lifetime.patch
 b10875ec14d6f30f5c90db16d453529a912d8ad6ec4521277cefeb49486c9d5e  0006-dunno-v110-t128-idle-unload-vision-uaf.patch
+9e6d3255958540309840e3651e8d421a61b90afaa2295d1564040313dde1c24b  0007-dunno-v120-t130-kv-compress-o1.patch
+cd93e74f544c6bb417eb806d833589013b1a006e136afe5e8935f43353f7271a  0008-dunno-v120-t132-horizon-kv-p01-bf16.patch
+db30214bf15a52f13cad1302940bca9b2dc1eed6165c63f885ba40be2161147e  0009-dunno-v120-t133-horizon-kv-p2a-int8.patch
+8b4b0da023d52b8856fb2d9c9c31c145192ac31eebce2b590c120ff249464b7d  0010-dunno-v120-t136-horizon-kv-p2b-decode.patch
+0015eb294583a6e88cf796af7abb6d9efd0b9b9e1b4cb9767109c3fa48858542  0011-dunno-v120-cuda-kv-compress-horizon-kv.patch

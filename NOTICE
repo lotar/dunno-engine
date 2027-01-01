@@ -1,7 +1,7 @@
 DUNNO — Deep Unified Neural Network Optimizer
 Copyright 2026 DUNNO contributors (Mladen Lotar and contributors)
 
-License boundary (release 1.1.0). DUNNO is a mixed-license derivative work; each part keeps
+License boundary (release 1.2.0). DUNNO is a mixed-license derivative work; each part keeps
 exactly one of the following terms:
 
 A. Apache License, Version 2.0 (see LICENSE):
@@ -19,7 +19,10 @@ A. Apache License, Version 2.0 (see LICENSE):
 B. MIT + NO CLAUDE License (MITNC-1.0; see LICENSE-MITNC and https://github.com/the-shop/mitnc):
    New original contributions authored by Mladen Lotar from December 19, 2026 onward —
    including the v1.1.0 original modules in CUDA patches patches/0086-0087 and Apple Silicon
-   Metal patches patches/metal/0005-0006, new v1.1.0 documentation and benchmark material,
+   Metal patches patches/metal/0005-0006, the v1.2.0 original modules in unified-tree patches
+   patches/metal/0007-0011 (--kv-compress / --horizon-kv: kv_compress, kv_evict_guard,
+   kv_noise_gate, horizon_kv, horizon_format, kv_compress_core and their Metal and CUDA kernels,
+   CLI wiring and tests), new v1.1.0 and v1.2.0 documentation and benchmark material,
    and any file marked SPDX-License-Identifier: LicenseRef-MITNC-1.0. MITNC-1.0 excludes all
    Excluded Parties as defined in LICENSE-MITNC Section 2 (Anthropic, PBC, its Affiliates,
    successors and assigns, officers, directors, employees, contractors, or agents acting for,
@@ -74,11 +77,11 @@ retain their original copyright notices and licenses:
    retains its MIT notice (reproduced below). TensorFold's NOTICE reads:
    "TensorFold / Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
 
-   The patch files in patches/ (0054-0087, excluding 0064) and patches/metal/ (0001-0006)
+   The patch files in patches/ (0054-0087, excluding 0064) and patches/metal/ (0001-0011)
    modify TensorFold's source and are applied at image/binary build time on top of upstream
    TensorFold (and MiaAI-Lab's 0001-0050 patch series on CUDA). The modifications in
    patches/0054-0085 and patches/metal/0001-0004 are licensed under the Apache License 2.0;
-   Mladen Lotar's original modifications in patches/0086-0087 and patches/metal/0005-0006 are
+   Mladen Lotar's original modifications in patches/0086-0087 and patches/metal/0005-0011 are
    licensed under MITNC-1.0, subject to the exclusions in B above. The TensorFold code all of
    these patches modify and quote as diff context stays under TensorFold's licenses
    (Apache-2.0, and MIT for pre-0.6.0 code). Upstream TensorFold LICENSES/, NOTICE,
@@ -222,6 +225,11 @@ retain their original copyright notices and licenses:
    - Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs (Benedikt Ebing &
      Goran Glavaš, EMNLP 2026, arXiv:2612.13386): clean-room Eq. 4 implementation in
      mini_moe_override.zig (patch 0086, DUNNO_MOE_TOP_K / DUNNO_MOE_EQ4_RESCALE, default OFF).
+   - Symbolia-Assurance/hybrid-cls-v2 (https://github.com/Symbolia-Assurance/hybrid-cls-v2,
+     Copyright (c) 2026 Symbolia, MITNC-1.0): architectural inspiration only for the v1.2.0
+     RAM-only O(1) KV direction (patches/metal/0007-0011, default OFF). DUNNO evaluated it
+     independently; its code is not copied or incorporated, and --kv-compress / --horizon-kv are
+     independent clean-room implementations.
 
 8. Third-Party MIT Components — Verbatim Copyright & Permission Notices
    Each component below remains under its MIT License (never MITNC-1.0). The notice text

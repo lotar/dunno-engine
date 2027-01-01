@@ -5,14 +5,16 @@
 # Reproducibly builds the native macOS arm64 `dunno` Metal binary from scratch:
 #   1. Clones pinned upstream ashhart/TensorFold @ 40c4595f9ee24e8da9daaad814eddf4c75c4ae85
 #   2. Verifies SHA-256 checksums of patches/metal/SHA256SUMS.txt
-#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0006, incl. 0003 speed/KV-safety, 0004 Qwen4 chip-aware projection,
-#      0005 [T127] prompt-cache vtable lifetime & 0006 [T128] --vision + --idle-unload UAF fix) cleanly in order
+#   3. Applies patches/metal/PATCH_ORDER.txt (0001..0011, incl. 0003 speed/KV-safety, 0004 Qwen4 chip-aware projection,
+#      0005 [T127] prompt-cache vtable lifetime, 0006 [T128] --vision + --idle-unload UAF fix, and the v1.2.0
+#      opt-in default-OFF O(1) KV stack: 0007 --kv-compress, 0008..0010 --horizon-kv, 0011 its CUDA backend) in order
 #   4. Builds `zig build native -Doptimize=ReleaseFast -Dversion=<VERSION>`
 #   5. Verifies `dunno --version` and installs `dunno` + compat symlink `tensorfold-native`
 #      into `mac-metal/bin/` (auto-discovered by `mac-metal/serve_metal.sh`), plus DUNNO + upstream TensorFold
 #      license/notice files into `<install-dir>/share/doc/dunno/` (build fails if any required notice is missing)
 #
-# Zero inference SSD writes (`--prompt-cache-disk` remains OFF by default).
+# Zero inference SSD writes (`--prompt-cache-disk` remains OFF by default; `--kv-compress` / `--horizon-kv` are OFF by default
+# and, when enabled, keep their archive in RAM only).
 # Usage:
 #   ./scripts/build_metal.sh
 #   ./scripts/build_metal.sh --install-dir /usr/local/bin
@@ -28,7 +30,7 @@ PATCH_DIR="${REPO_ROOT}/patches/metal"
 if [[ -f "${REPO_ROOT}/VERSION" ]]; then
   RELEASE_VERSION="$(tr -d ' \t\r\n' < "${REPO_ROOT}/VERSION")"
 else
-  RELEASE_VERSION="1.1.0"
+  RELEASE_VERSION="1.2.0"
 fi
 
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/ashhart/TensorFold.git}"
@@ -165,7 +167,7 @@ if [[ "$ACTUAL_REF" != "$UPSTREAM_REF" ]]; then
   exit 1
 fi
 
-# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0004 for v1.0.2, 0001..0006 for v1.1.0+)
+# 5. Apply patches/metal/PATCH_ORDER.txt in strict order (0001..0004 for v1.0.2, 0001..0006 for v1.1.0, 0001..0011 for v1.2.0+)
 METAL_PATCH_ORDER="${PATCH_DIR}/PATCH_ORDER.txt"
 if [[ ! -f "$METAL_PATCH_ORDER" ]]; then
   echo "[build_metal] ERROR: Missing ${METAL_PATCH_ORDER}" >&2
@@ -191,16 +193,23 @@ if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
     exit 1
   fi
 fi
+REQ_METAL=()
 case "$RELEASE_VERSION" in
   1.0.0|1.0.1|1.0.2) ;;
-  *)
-    for req in 0005-dunno-v110-t127-metal-vtable-lifetime.patch 0006-dunno-v110-t128-idle-unload-vision-uaf.patch; do
-      if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "$req"; then
-        echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires ${req} in ${METAL_PATCH_ORDER}." >&2
-        exit 1
-      fi
-    done ;;
+  1.1.0) REQ_METAL=(0005-dunno-v110-t127-metal-vtable-lifetime.patch 0006-dunno-v110-t128-idle-unload-vision-uaf.patch) ;;
+  *) REQ_METAL=(0005-dunno-v110-t127-metal-vtable-lifetime.patch 0006-dunno-v110-t128-idle-unload-vision-uaf.patch
+       0007-dunno-v120-t130-kv-compress-o1.patch 0008-dunno-v120-t132-horizon-kv-p01-bf16.patch
+       0009-dunno-v120-t133-horizon-kv-p2a-int8.patch 0010-dunno-v120-t136-horizon-kv-p2b-decode.patch
+       0011-dunno-v120-cuda-kv-compress-horizon-kv.patch) ;;
 esac
+if (( ${#REQ_METAL[@]} > 0 )); then
+  for req in "${REQ_METAL[@]}"; do
+    if ! printf '%s\n' "${METAL_PATCHES[@]}" | grep -qxF "$req"; then
+      echo "[build_metal] ERROR: Release ${RELEASE_VERSION} requires ${req} in ${METAL_PATCH_ORDER}." >&2
+      exit 1
+    fi
+  done
+fi
 for pname in "${METAL_PATCHES[@]}"; do
   p="${PATCH_DIR}/${pname}"
   if [[ ! -f "$p" ]]; then
@@ -254,6 +263,19 @@ if [[ "$RELEASE_VERSION" != "1.0.0" && "$RELEASE_VERSION" != "1.0.1" ]]; then
     fi
   done
 fi
+
+case "$RELEASE_VERSION" in
+  1.0.*|1.1.*) ;;
+  *)
+    for sym in --kv-compress --horizon-kv; do
+      cnt="$(strings "$BUILT_BIN" | grep -cF -- "$sym" || true)"
+      echo "[build_metal] Symbol ${sym}: ${cnt}"
+      if [[ "$cnt" -le 0 ]]; then
+        echo "[build_metal] ERROR: Expected v1.2.0 (0007..0011) flag '${sym}' missing from ${BUILT_BIN}" >&2
+        exit 1
+      fi
+    done ;;
+esac
 
 # 8. Install binary, compat symlink, and DUNNO + upstream TensorFold license/notice files (all required)
 DOC_DIR="${INSTALL_DIR}/share/doc/dunno"

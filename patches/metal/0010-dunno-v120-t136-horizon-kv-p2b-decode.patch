@@ -1,0 +1,466 @@
+diff --git a/zig/build/kernel_contract.zig b/zig/build/kernel_contract.zig
+index c3cd3cac5..47923eae0 100644
+--- a/zig/build/kernel_contract.zig
++++ b/zig/build/kernel_contract.zig
+@@ -362,6 +362,7 @@ pub fn metal(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
+     limits_run.has_side_effects = true;
+     b.step("metal-kernel-contract-limits", "Run all Metal launch limits on this GPU, without numerical gates").dependOn(&limits_run.step);
+     const run = b.addRunArtifact(exe);
++    run.addPassthruArgs();
+     b.step("kernel-contract", "Every registered kernel through the contract's gates on this GPU, each control red").dependOn(&run.step);
+     const ling_gpu = b.addTest(.{ .root_module = b.createModule(.{
+         .root_source_file = b.path("zig/tests/ling_route_gpu.zig"),
+diff --git a/zig/kernels/metal/inkling2/horizon_kv.metal b/zig/kernels/metal/inkling2/horizon_kv.metal
+index c8723fd19..0c2b11bc4 100644
+--- a/zig/kernels/metal/inkling2/horizon_kv.metal
++++ b/zig/kernels/metal/inkling2/horizon_kv.metal
+@@ -3,7 +3,7 @@
+ using namespace metal;
+ #pragma METAL fp contract(off)
+ 
+-constant constexpr uint D = 128, REL = 16, EXTENT = 1024, KEYS = 64, PAIRS = 128, GQA = 3;
++constant constexpr uint D = 128, REL = 16, EXTENT = 1024, KEYS = 64, PAIRS = 128, GQA = 3, DECODE_SG = 4;
+ constant constexpr float LOG2E = 1.4426950408889634f;
+ 
+ struct InkSeg {
+@@ -24,7 +24,7 @@ struct HorizonSlab {
+ };
+ struct HorizonQuantArgs {
+   ulong key_at[8], value_at[8];
+-  uint ring, src_row0, dst_tok0, run_len, slab_count, kv_heads, visit_elems, head_elems;
++  uint ring, src_row0, dst_tok0, run_len, kv_heads, visit_elems, head_elems;
+ };
+ struct HorizonColdArgs {
+   uint heads, kv_heads, visit, n_slabs, cold_chunks, query_pos_offset, rows;
+@@ -117,25 +117,104 @@ kernel void tf_ink2_horizon_quantize_slab(const device char* kv [[buffer(0)]], d
+   if ((lane & 15u) == 0u) dst_scales[(at >> 6) + (lane >> 4)] = sh;
+ }
+ 
+-// A (row, kv head, slab range) a simdgroup over its three query heads; a slab ending EXTENT before the row is unbiased.
+-[[max_total_threads_per_threadgroup(32)]]
++// One simdgroup's [t_begin, t_end) of a slab in 8-token tiles: half h takes tokens 2i + h, a lane 8 dims of group grp.
++template <bool NEAR>
++inline void hkv_decode_range(const device char* kb, const device char* vb, const device half* ksb, const device half* vsb,
++    const device uint* pos, uint t_begin, uint t_end, uint q_log, const device bfloat* relh, const device bfloat* proj,
++    thread const float4 (&qa)[GQA], thread const float4 (&qb)[GQA], thread float4 (&aa)[GQA], thread float4 (&ab)[GQA],
++    thread float (&top)[GQA], thread float (&total)[GQA], uint lane) {
++  // Score lane j of half h holds query head pg's score of token 2 * pi + h.
++  const uint h = lane >> 4, j = lane & 15u, grp = j >> 3, pg = j >> 2, pi = j & 3u;
++  for (uint t0 = t_begin; t0 < t_end; t0 += 8u) {
++    const uint n = min(8u, t_end - t0);
++    float my_sc = -INFINITY;
++    TF_UNROLL
++    for (uint i = 0; i < 4u; ++i) {
++      const size_t tok = min(t0 + 2u * i + h, t_end - 1u);
++      const uint2 raw = *(const device uint2*)(kb + tok * D + j * 8u);
++      const float ks = float(ksb[tok * 2u + grp]);
++      const float4 k0 = float4(as_type<char4>(raw.x)), k1 = float4(as_type<char4>(raw.y));
++      for (uint g = 0; g < GQA; ++g) {
++        float sc = (dot(qa[g], k0) + dot(qb[g], k1)) * ks;
++        for (ushort o = 8; o; o >>= 1) sc += simd_shuffle_xor(sc, o);
++        if (j == g * 4u + i) my_sc = sc;
++      }
++    }
++    const uint mine = 2u * pi + h;
++    bool live = pg < GQA && mine < n;
++    if (NEAR) {
++      // A key past the row adds nothing (V scale 0, score -inf); a near one takes its BF16 relative bias.
++      const uint kp = live ? pos[t0 + mine] : 0u;
++      live = live && kp <= q_log;
++      if (live && (q_log - kp) < EXTENT) {
++        float acc_b = 0.0f;
++        for (uint r = 0; r < REL; ++r) acc_b += float(relh[pg * REL + r]) * float(proj[r * EXTENT + q_log - kp]);
++        my_sc += float(bfloat(acc_b)) * LOG2E;
++      }
++    }
++    my_sc = live ? my_sc : -INFINITY;
++    // Each head's tile maximum; its sum and V rescale only when that maximum rises.
++    float m = max(my_sc, simd_shuffle_xor(my_sc, ushort(1)));
++    m = max(m, simd_shuffle_xor(m, ushort(2)));
++    m = max(m, simd_shuffle_xor(m, ushort(16)));
++    float mu[GQA];
++    for (uint g = 0; g < GQA; ++g) {
++      const float mg = simd_shuffle(m, ushort(g * 4u));
++      if (mg > top[g]) {
++        const float a0 = precise::exp2(top[g] - mg);
++        total[g] *= a0;
++        aa[g] *= a0;
++        ab[g] *= a0;
++        top[g] = mg;
++      }
++      mu[g] = top[g] == -INFINITY ? 0.0f : top[g];
++    }
++    const float my_mu = pg == 0u ? mu[0] : (pg == 1u ? mu[1] : mu[2]);
++    // P stays FP32 like the float64 decode reference (no BF16 rounding).
++    const float my_p = live ? precise::exp2(my_sc - my_mu) : 0.0f;
++    float ps = my_p + simd_shuffle_xor(my_p, ushort(1));
++    ps += simd_shuffle_xor(ps, ushort(2));
++    ps += simd_shuffle_xor(ps, ushort(16));
++    for (uint g = 0; g < GQA; ++g) total[g] += simd_shuffle(ps, ushort(g * 4u));
++    TF_UNROLL
++    for (uint i = 0; i < 4u; ++i) {
++      const uint t = 2u * i + h;
++      const size_t tok = min(t0 + t, t_end - 1u);
++      const uint2 raw = *(const device uint2*)(vb + tok * D + j * 8u);
++      float vs = t < n ? float(vsb[tok * 2u + grp]) : 0.0f;
++      if (NEAR && t < n && pos[tok] > q_log) vs = 0.0f;
++      const float4 v0 = float4(as_type<char4>(raw.x)), v1 = float4(as_type<char4>(raw.y));
++      for (uint g = 0; g < GQA; ++g) {
++        const float w = simd_shuffle(my_p, ushort(16u * h + 4u * g + i)) * vs;
++        aa[g] += w * v0;
++        ab[g] += w * v1;
++      }
++    }
++  }
++}
++
++// A (row, kv head, slab range) 4 simdgroups over its 3 query heads; slabs EXTENT back skip the bias and mask.
++[[max_total_threads_per_threadgroup(128)]]
+ kernel void tf_ink2_horizon_cold_decode(const device bfloat* q [[buffer(0)]], const device bfloat* rel [[buffer(1)]],
+     const device bfloat* proj [[buffer(2)]], const device HorizonSlab* slabs [[buffer(3)]],
+     device float* cold_o [[buffer(4)]], device float2* cold_ml [[buffer(5)]], const device int* rpos [[buffer(6)]],
+     constant HorizonColdArgs& a [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+-    uint lane [[thread_index_in_simdgroup]]) {
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
++    uint tid [[thread_index_in_threadgroup]]) {
++  threadgroup float tg_o[DECODE_SG * D];
++  threadgroup float2 tg_ml[DECODE_SG];
+   const uint row = tg.x / a.kv_heads, kvh = tg.x % a.kv_heads, chunk = tg.y;
+   const uint2 range = hkv_slabs(a, chunk);
+   const uint q_log = uint(rpos[row]) + a.query_pos_offset;
+   const size_t prow0 = size_t(row) * a.heads + size_t(kvh) * GQA;
+-  const uint grp = lane >> 4;
+-  float4 qv[GQA];
+-  float r_lane[GQA];
++  const uint j = lane & 15u;
++  float4 qa[GQA], qb[GQA];
+   for (uint g = 0; g < GQA; ++g) {
+-    qv[g] = float4(*(const device bfloat4*)(q + (prow0 + g) * D + lane * 4));
+-    r_lane[g] = lane < REL ? float(rel[(prow0 + g) * REL + lane]) : 0.0f;
++    const device bfloat4* qp = (const device bfloat4*)(q + (prow0 + g) * D + j * 8u);
++    qa[g] = float4(qp[0]) * (a.scale * LOG2E);
++    qb[g] = float4(qp[1]) * (a.scale * LOG2E);
+   }
+-  float acc[GQA][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
++  float4 aa[GQA] = {float4(0.0f), float4(0.0f), float4(0.0f)}, ab[GQA] = {float4(0.0f), float4(0.0f), float4(0.0f)};
+   float top[GQA] = {-INFINITY, -INFINITY, -INFINITY};
+   float total[GQA] = {0.0f, 0.0f, 0.0f};
+   for (uint s = range.x; s < range.y; ++s) {
+@@ -147,47 +226,34 @@ kernel void tf_ink2_horizon_cold_decode(const device bfloat* q [[buffer(0)]], co
+     const device half* ksb = d.scales + (k_off >> 6);
+     const device half* vsb = d.scales + (v_off >> 6);
+     const bool needs_check = (d.max_pos > q_log) || ((q_log - d.max_pos) < EXTENT);
+-    for (uint t0 = 0; t0 < d.count; t0 += 32) {
+-      const uint n = min(32u, d.count - t0);
+-      float bias_lane[GQA] = {0.0f, 0.0f, 0.0f};
+-      uint live_lane = lane < n ? 1u : 0u;
+-      const uint ksc_pack = live_lane ? as_type<uint>(*(const device half2*)(ksb + size_t(t0 + lane) * 2)) : 0u;
+-      const uint vsc_pack = live_lane ? as_type<uint>(*(const device half2*)(vsb + size_t(t0 + lane) * 2)) : 0u;
+-      if (needs_check) {
+-        const uint kp = live_lane ? d.pos[t0 + lane] : 0u;
+-        live_lane = live_lane && kp <= q_log ? 1u : 0u;
+-        const bool need_bias = live_lane && (q_log - kp) < EXTENT;
+-        const uint dist_safe = need_bias ? q_log - kp : 0u;
+-        float acc_b[GQA] = {0.0f, 0.0f, 0.0f};
+-        for (uint j = 0; j < REL; ++j) {
+-          const float pj = need_bias ? float(proj[j * EXTENT + dist_safe]) : 0.0f;
+-          for (uint g = 0; g < GQA; ++g) acc_b[g] += simd_shuffle(r_lane[g], ushort(j)) * pj;
+-        }
+-        for (uint g = 0; g < GQA; ++g) bias_lane[g] = need_bias ? float(bfloat(acc_b[g])) : 0.0f;
+-      }
+-      for (uint t = 0; t < n; ++t) {
+-        if (simd_shuffle(live_lane, ushort(t)) == 0u) continue;
+-        const size_t at = size_t(t0 + t) * D + lane * 4;
+-        const half2 ks2 = as_type<half2>(simd_shuffle(ksc_pack, ushort(t)));
+-        const half2 vs2 = as_type<half2>(simd_shuffle(vsc_pack, ushort(t)));
+-        const float4 kv = float4(*(const device char4*)(kb + at)) * float(grp == 0u ? ks2.x : ks2.y);
+-        const float4 vv = float4(*(const device char4*)(vb + at)) * float(grp == 0u ? vs2.x : vs2.y);
+-        for (uint g = 0; g < GQA; ++g) {
+-          const float bias = simd_shuffle(bias_lane[g], ushort(t));
+-          const float score = (hkv_warp_sum(dot(qv[g], kv)) * a.scale + bias) * LOG2E;
+-          const float next = max(top[g], score), a0 = precise::exp2(top[g] - next), b0 = precise::exp2(score - next);
+-          const bfloat p = bfloat(b0);
+-          total[g] = total[g] * a0 + float(p);
+-          for (uint i = 0; i < 4; ++i) acc[g][i] = acc[g][i] * a0 + float(p) * vv[i];
+-          top[g] = next;
+-        }
+-      }
+-    }
++    const uint per = ((d.count + 7u) / 8u + DECODE_SG - 1u) / DECODE_SG * 8u;
++    const uint t_begin = min(d.count, sg * per), t_end = min(d.count, t_begin + per);
++    const device bfloat* relh = rel + prow0 * REL;
++    if (needs_check) hkv_decode_range<true>(kb, vb, ksb, vsb, d.pos, t_begin, t_end, q_log, relh, proj, qa, qb, aa, ab, top, total, lane);
++    else hkv_decode_range<false>(kb, vb, ksb, vsb, d.pos, t_begin, t_end, q_log, relh, proj, qa, qb, aa, ab, top, total, lane);
+   }
++  // The halves' tokens summed, then the simdgroups' partials folded once in order, a dim a thread; a NaN one is kept.
+   for (uint g = 0; g < GQA; ++g) {
++    const float4 xa = aa[g] + simd_shuffle_xor(aa[g], ushort(16)), xb = ab[g] + simd_shuffle_xor(ab[g], ushort(16));
++    if (lane < 16u) for (uint i = 0; i < 4; ++i) {
++      tg_o[sg * D + j * 8u + i] = xa[i];
++      tg_o[sg * D + j * 8u + 4u + i] = xb[i];
++    }
++    if (lane == 0) tg_ml[sg] = float2(top[g], total[g]);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float mm = -INFINITY, ll = 0.0f, o = 0.0f;
++    for (uint k = 0; k < DECODE_SG; ++k) {
++      const float2 ml = tg_ml[k];
++      if (ml.x == -INFINITY && ml.y == 0.0f) continue;
++      const float mn = max(mm, ml.x), x = precise::exp2(mm - mn), y = precise::exp2(ml.x - mn);
++      ll = ll * x + ml.y * y;
++      o = o * x + tg_o[k * D + tid] * y;
++      mm = mn;
++    }
+     const size_t slot = (prow0 + g) * a.cold_chunks + chunk;
+-    if (lane == 0) cold_ml[slot] = float2(top[g], total[g]);
+-    for (uint i = 0; i < 4; ++i) cold_o[slot * D + lane * 4 + i] = acc[g][i];
++    cold_o[slot * D + tid] = o;
++    if (tid == 0) cold_ml[slot] = float2(mm, ll);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+   }
+ }
+ 
+@@ -325,7 +391,7 @@ kernel void tf_ink2_horizon_cold_prompt(const device bfloat* q [[buffer(0)]], co
+   }
+ }
+ 
+-// Fold the cold chunks, then the hot chunks exactly as tf_ink2_merge does, then the sink and gate once in FP32.
++// Fold the cold chunks (an empty one skipped, a NaN one kept), the hot ones as tf_ink2_merge does, then sink and gate.
+ [[max_total_threads_per_threadgroup(128)]]
+ kernel void tf_ink2_merge_horizon(const device float* part_o [[buffer(0)]], const device float2* part_ml [[buffer(1)]],
+     const device bfloat* sink [[buffer(2)]], const device bfloat* gate [[buffer(3)]], const device int* rpos [[buffer(4)]],
+@@ -338,7 +404,7 @@ kernel void tf_ink2_merge_horizon(const device float* part_o [[buffer(0)]], cons
+   for (uint c = 0; c < a.cold_chunks; ++c) {
+     const size_t at = size_t(rh) * a.cold_chunks + c;
+     const float2 ml = cold_ml[at];
+-    if (ml.x == -INFINITY || ml.y == 0.0f) continue;
++    if (ml.x == -INFINITY && ml.y == 0.0f) continue;
+     const float mn = max(mm, ml.x), x = precise::exp2(mm - mn), y = precise::exp2(ml.x - mn);
+     ll = ll * x + ml.y * y;
+     o = o * x + cold_o[at * D + d] * y;
+diff --git a/zig/src/core/contract/inkling2_attention_metal_records.zig b/zig/src/core/contract/inkling2_attention_metal_records.zig
+index f685e3f3e..7ab2252fa 100644
+--- a/zig/src/core/contract/inkling2_attention_metal_records.zig
++++ b/zig/src/core/contract/inkling2_attention_metal_records.zig
+@@ -15,7 +15,7 @@ pub const records = [_]M{
+     .{ .name = "metal inkling2 attention merge tf_ink2_merge", .threads = 128, .tg_memory = 0, .reserved = 128 },
+     .{ .name = "metal inkling2 horizon quantize tf_ink2_horizon_quantize_slab", .threads = 32, .tg_memory = 0, .reserved = 32 },
+     .{ .name = "metal inkling2 horizon prep tf_ink2_prep_horizon", .threads = 32, .tg_memory = 0, .reserved = 32 },
+-    .{ .name = "metal inkling2 horizon cold decode tf_ink2_horizon_cold_decode", .threads = 32, .tg_memory = 0, .reserved = 32 },
++    .{ .name = "metal inkling2 horizon cold decode tf_ink2_horizon_cold_decode", .threads = 128, .tg_memory = 2080, .reserved = 128 },
+     .{ .name = "metal inkling2 horizon cold prompt tf_ink2_horizon_cold_prompt", .threads = 256, .tg_memory = 32768, .reserved = 256 },
+     .{ .name = "metal inkling2 horizon merge tf_ink2_merge_horizon", .threads = 128, .tg_memory = 0, .reserved = 128 },
+     .{ .name = "metal inkling2 prompt m5 tf_ink2_attn_prompt", .threads = 256, .tg_memory = 32768, .reserved = 256, .offline = false },
+diff --git a/zig/src/core/engine_open.zig b/zig/src/core/engine_open.zig
+index c05f2f574..38e9640aa 100644
+--- a/zig/src/core/engine_open.zig
++++ b/zig/src/core/engine_open.zig
+@@ -154,7 +154,7 @@ pub const Open = struct {
+     kv_budget: ?u32 = null,
+     /// The tokenizer text compaction reads, set by the opener that holds a tokenizer (not a flag); the engine owns it.
+     kv_decoder: ?KvDecoder = null,
+-    /// --horizon-kv: budget-splice keeps the clean global-visit KV it evicts in RAM and attends to it exactly.
++    /// --horizon-kv: budget-splice keeps clean global-visit KV evictions in RAM as per-64 int8 + FP16 scales, attended.
+     horizon_kv: bool = false,
+     /// --horizon-kv-ram-mib: the cap on that archive's unified memory (null: `default_horizon_ram_mib`).
+     horizon_kv_ram_mib: ?u32 = null,
+diff --git a/zig/src/families/inkling2/metal/horizon_kv.zig b/zig/src/families/inkling2/metal/horizon_kv.zig
+index 99e9a4886..a94e6433d 100644
+--- a/zig/src/families/inkling2/metal/horizon_kv.zig
++++ b/zig/src/families/inkling2/metal/horizon_kv.zig
+@@ -21,8 +21,11 @@ pub const scale_bytes_per_token = global_visits * 2 * kv_heads * groups_per_head
+ pub const pos_bytes_per_token = 4;
+ /// Cold partials of one visit's segments together: at most 1,024 rows of 24 query heads.
+ pub const max_partial_slots = st.max_rows * 24;
+-/// Rows up to this attend with the per-simdgroup decode kernel; wider chunks with the tensor-unit prompt kernel.
++/// Rows up to this attend with the 4-simdgroup decode kernel; wider chunks with the tensor-unit prompt kernel.
+ pub const decode_rows = 4;
++pub const decode_threads = 128;
++/// The decode kernel walks each simdgroup's slab tokens in tiles of this many keys.
++pub const decode_tile_keys = 8;
+ /// Decode cold chunks, fixed per segment (never by who shares it): 32 rows x 24 heads x 32 = every scratch slot.
+ pub const max_decode_chunks = 32;
+ pub const max_prompt_chunks = 4;
+@@ -96,12 +99,12 @@ pub fn globalVisit(cache: *const st.Cache, slot: usize) u32 {
+ /// A slab as `horizon_kv.metal`'s HorizonSlab reads it: code, scale and position addresses, then counts in elements.
+ pub const ColdSlabDesc = extern struct { kv_addr: u64, scales_addr: u64, pos_addr: u64, count: u32, max_pos: u32, visit_elems: u32, head_elems: u32 };
+ /// tf_ink2_horizon_quantize_slab's run: byte offsets of every global visit's K/V in the cache, then rows and elements.
+-pub const QuantArgs = extern struct { key_at: [global_visits]u64, value_at: [global_visits]u64, ring: u32, src_row0: u32, dst_tok0: u32, run_len: u32, slab_count: u32, kv_heads: u32, visit_elems: u32, head_elems: u32 };
++pub const QuantArgs = extern struct { key_at: [global_visits]u64, value_at: [global_visits]u64, ring: u32, src_row0: u32, dst_tok0: u32, run_len: u32, kv_heads: u32, visit_elems: u32, head_elems: u32 };
+ comptime {
+     const want = [_]usize{ 0, 8, 16, 24, 28, 32, 36 };
+     for (std.meta.fieldNames(ColdSlabDesc), want) |name, at| if (@offsetOf(ColdSlabDesc, name) != at) @compileError("ColdSlabDesc must match horizon_kv.metal's HorizonSlab");
+     if (@sizeOf(ColdSlabDesc) != 40) @compileError("ColdSlabDesc must match horizon_kv.metal's HorizonSlab");
+-    const quant = [_]usize{ 0, 64, 128, 132, 136, 140, 144, 148, 152, 156 };
++    const quant = [_]usize{ 0, 64, 128, 132, 136, 140, 144, 148, 152 };
+     for (std.meta.fieldNames(QuantArgs), quant) |name, at| if (@offsetOf(QuantArgs, name) != at) @compileError("QuantArgs must match HorizonQuantArgs");
+     if (@sizeOf(QuantArgs) != 160) @compileError("QuantArgs must match HorizonQuantArgs");
+ }
+@@ -289,7 +292,6 @@ pub fn stage(gpa: std.mem.Allocator, rt: *const Runtime, device: mtl.Device, que
+ /// One run of `args.run_len` cached rows into slab `desc` at `slab` (its codes at the base, scales past them).
+ pub fn quantize(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, kv: Ref, slab: Ref, desc: ColdSlabDesc, run: QuantArgs) void {
+     var a = run;
+-    a.slab_count = desc.count;
+     a.kv_heads = kv_heads;
+     a.visit_elems = desc.visit_elems;
+     a.head_elems = desc.head_elems;
+@@ -317,7 +319,7 @@ pub const Runtime = struct {
+         var lib = try mtl.Library.fromSource(device, if (device.tensorUnits()) src.horizon_kv else src.horizon_kv_pre_m5, mtl.CompileOptions.mlx());
+         errdefer lib.deinit();
+         const names = [_][]const u8{ "tf_ink2_horizon_quantize_slab", "tf_ink2_prep_horizon", "tf_ink2_horizon_cold_decode", "tf_ink2_horizon_cold_prompt", "tf_ink2_merge_horizon" };
+-        const reqs = [_]usize{ 32, 32, 32, ap.prompt_threads, ap.merge_threads };
++        const reqs = [_]usize{ 32, 32, decode_threads, ap.prompt_threads, ap.merge_threads };
+         var pipes: [names.len]mtl.Pipeline = undefined;
+         var made: usize = 0;
+         errdefer for (pipes[0..made]) |p| p.deinit();
+@@ -386,7 +388,7 @@ pub fn coldPartials(rt: *const Runtime, e: mtl.ComputeEncoder, ar: *const Stream
+     for ([_]Ref{ q, rel, proj, .{ .buf = ar.desc_buf.? }, .{ .buf = rt.cold_o.?, .off = slot0 * head_dim * 4 }, .{ .buf = rt.cold_ml.?, .off = slot0 * 8 }, pos }, 0..) |x, slot| e.setBuffer(x.buf, x.off, slot);
+     e.setValue(ColdArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .visit = visit, .n_slabs = @intCast(ar.slabs.items.len), .cold_chunks = chunks, .query_pos_offset = ar.query_pos_offset, .rows = r.rows, .scale = 1.0 / @sqrt(@as(f32, head_dim)) }, 7);
+     if (decode) {
+-        e.dispatchGroups(mtl.Size.of(r.rows * r.kv_heads, chunks, 1), mtl.Size.of(32, 1, 1));
++        e.dispatchGroups(mtl.Size.of(r.rows * r.kv_heads, chunks, 1), mtl.Size.of(decode_threads, 1, 1));
+     } else {
+         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), ap.prompt_pairs) catch unreachable;
+         e.dispatchGroups(mtl.Size.of(blocks, r.kv_heads, chunks), mtl.Size.of(ap.prompt_threads, 1, 1));
+diff --git a/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig b/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
+index 0a628a893..ce870c79e 100644
+--- a/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
++++ b/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
+@@ -392,3 +392,62 @@ test "horizon_kv: 40 cold slabs give the same bits alone and in a full 32-stream
+     try finite(want);
+     for (&shared) |p| try std.testing.expectEqualSlices(u16, want, p.att.slice(u16, st.query_width));
+ }
++
++/// One row over a `cold`-token slab: run, set kv head 2's `token` scales on `sides` to NaN in the slab, run again.
++const Poison = struct { cold: usize, token: usize, sides: []const usize, future: bool = false };
++
++fn poisoned(c: Poison) !void {
++    const total = 1100 + c.cold;
++    var r: Rig = undefined;
++    try r.init(total, 4242 + c.cold);
++    defer r.deinit();
++    const hot_n = total - c.cold;
++    const kv_hot = try r.hotCache(total, 0, c.cold);
++    var budget: hkv.GlobalBudget = .{ .cap_bytes = 1 << 40 };
++    var ar: hkv.StreamArchive = .{};
++    defer ar.deinit(gpa, &budget);
++    try r.archive(&budget, &ar, &.{.{ 0, @intCast(c.cold) }}, @intCast(c.cold));
++    const sl = &ar.slabs.items[0];
++    const n: usize = sl.desc.count;
++    const bytes = sl.buf.contents();
++    if (c.future) {
++        // A key past the row (its query sits at total - 1): the slab takes the near path and must mask that key.
++        @as([*]u32, @ptrCast(@alignCast(bytes + hkv.posAt(n))))[c.token] = @intCast(total + 100);
++        sl.desc.max_pos = @intCast(total + 100);
++        ar.desc_buf.?.slice(hkv.ColdSlabDesc, 1)[0] = sl.desc;
++    }
++    const in = try Inputs.draw(&r.b, r.rnd.random(), 1, .{ -2, 2 });
++    const tab: Ref = .{ .buf = try r.b.make(24 * ap.extent * 2, mtl.ResourceOptions.private) };
++    var slots: hkv.ColdSlots = .{};
++    const cold = try slots.take(1, 1);
++    const paths = [2]Path{ try Path.init(&r.b, 1, hot_n - 1), try Path.init(&r.b, 1, hot_n - 1) };
++    const Enc = struct {
++        fn go(e: mtl.ComputeEncoder, rig: *Rig, a: *const hkv.StreamArchive, kv: attention.Cache, hot: usize, ins: Inputs, p: Path, t: Ref, cs: [2]u32) !void {
++            try horizonVisit(rig, e, a, kv, hot, 1, ins, p, t, 1, cs);
++        }
++    };
++    try run(&r, Enc.go, .{ &r, &ar, kv_hot, hot_n, in, paths[0], tab, cold });
++    const scales = @as([*]u16, @ptrCast(@alignCast(bytes + hkv.scalesAt(n))));
++    const visit: usize = hkv.globalVisit(&r.full, Rig.slot);
++    for (c.sides) |side| for (0..hkv.groups_per_head) |grp| {
++        const at = (visit * 2 * hkv.kv_heads + side * hkv.kv_heads + 2) * n * hkv.head_dim + c.token * hkv.head_dim;
++        scales[at / hkv.group_size + grp] = 0x7e00; // FP16 NaN
++    };
++    try run(&r, Enc.go, .{ &r, &ar, kv_hot, hot_n, in, paths[1], tab, cold });
++    const want = paths[0].att.slice(u16, st.query_width);
++    const got = paths[1].att.slice(u16, st.query_width);
++    try finite(want);
++    for (0..24) |head| {
++        const w = want[head * ap.head_dim ..][0..ap.head_dim];
++        const g = got[head * ap.head_dim ..][0..ap.head_dim];
++        if (!c.future and head / 3 == 2) {
++            for (g) |x| try std.testing.expect(std.math.isNan(f32of(x)));
++        } else try std.testing.expectEqualSlices(u16, w, g);
++    }
++}
++
++test "horizon_kv: a live NaN K or V scale makes its heads NaN through the merge; a masked future key's NaN adds nothing" {
++    try poisoned(.{ .cold = 1, .token = 0, .sides = &.{0} });
++    try poisoned(.{ .cold = 1, .token = 0, .sides = &.{1} });
++    try poisoned(.{ .cold = 16, .token = 5, .sides = &.{ 0, 1 }, .future = true });
++}
+diff --git a/zig/tests/contract/metal_inkling2_horizon.zig b/zig/tests/contract/metal_inkling2_horizon.zig
+index 10d44de5e..d4f9600e8 100644
+--- a/zig/tests/contract/metal_inkling2_horizon.zig
++++ b/zig/tests/contract/metal_inkling2_horizon.zig
+@@ -26,7 +26,7 @@ const slab_lengths = [_]usize{ 517, 33, 1024, 16, 300, 1, 64, 129 };
+ 
+ const prep_shapes = [_]c.Shape{ .{ .rows = 7, .n = H * D, .k = 1030 }, .{ .rows = 3, .n = H * D, .k = 9000 }, .{ .rows = 4, .n = H * D, .k = 1048576 } };
+ // k: archived keys (even: late slabs biased, odd: all far); the largest puts gate 4 at 10,240 keys, whole V periods
+-const decode_shapes = [_]c.Shape{ .{ .rows = 1, .n = H * D, .k = 2960 }, .{ .rows = 4, .n = H * D, .k = 2005 }, .{ .rows = 2, .n = H * D, .k = 1056 }, .{ .rows = 3, .n = H * D, .k = 9173 }, .{ .rows = 1, .n = H * D, .k = 260 } };
++const decode_shapes = [_]c.Shape{ .{ .rows = 1, .n = H * D, .k = 2960 }, .{ .rows = 4, .n = H * D, .k = 2005 }, .{ .rows = 2, .n = H * D, .k = 1056 }, .{ .rows = 3, .n = H * D, .k = 9173 }, .{ .rows = 1, .n = H * D, .k = 260 }, .{ .rows = 1, .n = H * D, .k = 31 }, .{ .rows = 2, .n = H * D, .k = 32 }, .{ .rows = 3, .n = H * D, .k = 33 } };
+ const prompt_shapes = [_]c.Shape{ .{ .rows = 16, .n = H * D, .k = 64 }, .{ .rows = 130, .n = H * D, .k = 2005 }, .{ .rows = 5, .n = H * D, .k = 1056 }, .{ .rows = 64, .n = H * D, .k = 10196 }, .{ .rows = 256, .n = H * D, .k = 2048 }, .{ .rows = 1024, .n = H * D, .k = 64 } };
+ 
+ pub const Which = enum { prep_base, prep_offset, decode, prompt, quant };
+@@ -41,6 +41,7 @@ pub const Mutation = enum {
+     prompt_wrong_scale_group,
+     quant_wrong_scale_group,
+     quant_wrong_clamp,
++    decode_far_skip_tail,
+     pub fn name(m: Mutation) []const u8 {
+         return switch (m) {
+             .none => "",
+@@ -52,6 +53,7 @@ pub const Mutation = enum {
+             .prompt_wrong_scale_group => "control: metal inkling2 horizon cold prompt dims 64-127 on group 0's scale tf_ink2_horizon_cold_prompt",
+             .quant_wrong_scale_group => "control: metal inkling2 horizon quantize one maximum for both groups tf_ink2_horizon_quantize_slab",
+             .quant_wrong_clamp => "control: metal inkling2 horizon quantize scale unclamped past fp16 tf_ink2_horizon_quantize_slab",
++            .decode_far_skip_tail => "control: metal inkling2 horizon cold decode ragged tile tails dropped tf_ink2_horizon_cold_decode",
+         };
+     }
+     pub fn gate(m: Mutation) ?g.Gate {
+@@ -61,7 +63,7 @@ pub const Mutation = enum {
+         return switch (m) {
+             .none => unreachable,
+             .prep_no_offset => .prep_offset,
+-            .decode_near_as_far, .merge_skip_cold, .decode_wrong_scale_group => .decode,
++            .decode_near_as_far, .merge_skip_cold, .decode_wrong_scale_group, .decode_far_skip_tail => .decode,
+             .prompt_near_as_far, .prompt_wrong_scale_group => .prompt,
+             .quant_wrong_scale_group, .quant_wrong_clamp => .quant,
+         };
+@@ -73,10 +75,11 @@ pub const Mutation = enum {
+             .decode_near_as_far => .{ "((q_log - d.max_pos) < EXTENT);", "((q_log - d.max_pos) < 1u);" },
+             .prompt_near_as_far => .{ "((far_q - sl.max_pos) >= EXTENT);", "((far_q - sl.max_pos) >= 1u);" },
+             .merge_skip_cold => .{ "for (uint c = 0; c < a.cold_chunks; ++c) {", "for (uint c = 1; c < a.cold_chunks; ++c) {" },
+-            .decode_wrong_scale_group => .{ "const uint grp = lane >> 4;", "const uint grp = 0u;" },
++            .decode_wrong_scale_group => .{ "grp = j >> 3,", "grp = 0u," },
+             .prompt_wrong_scale_group => .{ "grp = col4 >> 4;", "grp = 0u;" },
+             .quant_wrong_scale_group => .{ "for (ushort o = 8; o; o >>= 1) {", "for (ushort o = 16; o; o >>= 1) {" },
+             .quant_wrong_clamp => .{ "fmin(precise::divide(gmax, 127.0f), 65504.0f)", "precise::divide(gmax, 127.0f)" },
++            .decode_far_skip_tail => .{ "t0 < t_end; t0 += 8u", "t0 + 8u <= t_end; t0 += 8u" },
+         };
+     }
+ };
+@@ -115,13 +118,13 @@ fn spec(w: Which) c.Spec {
+         },
+         .quant => unreachable,
+         .decode, .prompt => {
+-            // Rows: 3 query heads a row in 128-pair blocks (42 | 43 rows); keys: 64-key tiles within each slab.
++            // Rows: 3 query heads a row in 128-pair blocks (42 | 43 rows); keys: decode 8, prompt 64-key slab tiles.
+             const keys: c.Tile = .{ .size = plan.tile_keys };
+             s.depth = coldDepth;
+             s.sums = .{ .f16 = 100, .bf16 = 100, .exact = true };
+             if (w == .decode) {
+                 s.name = "metal inkling2 horizon cold decode tf_ink2_horizon_cold_decode then tf_ink2_merge_horizon";
+-                s.tiles = .{ .{ .size = hkv.decode_rows }, .{}, keys };
++                s.tiles = .{ .{ .size = hkv.decode_rows }, .{}, .{ .size = hkv.decode_tile_keys } };
+             } else {
+                 s.name = "metal inkling2 horizon cold prompt tf_ink2_horizon_cold_prompt then tf_ink2_merge_horizon";
+                 s.served = &prompt_shapes;
+@@ -426,7 +429,7 @@ const Cold = struct {
+         for ([_]rig_.Ref{ p.refs[0], p.refs[1], p.refs[2], p.descs[side], p.po[side], p.pml[side], p.refs[5] }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
+         e.setValue(hkv.ColdArgs{ .heads = H, .kv_heads = KV, .visit = visit, .n_slabs = p.n_slabs[side], .cold_chunks = p.chunks[side], .query_pos_offset = if (side == 0) @intCast(p.archived) else 0, .rows = rows, .scale = 1.0 / @sqrt(@as(f32, D)) }, 7);
+         if (p.which == .decode) {
+-            e.dispatchGroups(mtl.Size.of(rows * KV, p.chunks[side], 1), mtl.Size.of(32, 1, 1));
++            e.dispatchGroups(mtl.Size.of(rows * KV, p.chunks[side], 1), mtl.Size.of(hkv.decode_threads, 1, 1));
+         } else {
+             const blocks = std.math.divCeil(u32, rows * (H / KV), plan.prompt_pairs) catch unreachable;
+             e.dispatchGroups(mtl.Size.of(blocks, KV, p.chunks[side]), mtl.Size.of(plan.prompt_threads, 1, 1));

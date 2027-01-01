@@ -4893,7 +4893,7 @@ class TestV641AntiLoopMinimalModeAndReasoningCompaction(unittest.TestCase):
 
     def test_128_v100_release_health_probe_auth_unlatched_rebuild_and_first_nonempty_user(self):
         # 1. /health exposes single-source SemVer "release" (root VERSION) + optional "git_sha"
-        self.assertEqual(EXPECTED_RELEASE, "1.1.0")
+        self.assertEqual(EXPECTED_RELEASE, "1.2.0")
         self.assertEqual(dp.RELEASE_VERSION, EXPECTED_RELEASE)
         b1 = MockBackend(handler=lambda body, i: make_completion(content="ok"))
         p1 = RunningProxy(dp.DunnoProxyConfig(profile="5090", backend=b1.url, engine_has_0079="1"))

@@ -1,0 +1,2990 @@
+diff --git a/zig/build/inkling2_host.zig b/zig/build/inkling2_host.zig
+index be5555a11..61fa552a6 100644
+--- a/zig/build/inkling2_host.zig
++++ b/zig/build/inkling2_host.zig
+@@ -125,12 +125,19 @@ pub fn tests(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.Bu
+                 "Inkling native automatic admission",
+                 "Inkling native DFlash2 reservation",
+                 "Inkling native snapshot vtable",
++                "kv_compress:",
++                "Inkling native kv-compress",
+             },
+         }));
+         const v6p_lanes_run = b.addRunArtifact(b.addTest(.{ .root_module = v6p_mod.import_table.get("lanes").? }));
+         const v6p_step = b.step("test-inkling2-v6p-metal-host", "Inkling 2 Mini Metal v6p port: lanes adaptive_think, suffix-lookup, DFlash2 B3 guard, and persistent NVMe KV cache");
+         v6p_step.dependOn(&v6p_run.step);
+         v6p_step.dependOn(&v6p_lanes_run.step);
++        // The std-only KV compaction planners run as their own roots: a dependency module's tests never run.
++        for ([_][]const u8{ "zig/src/core/kv_noise_gate.zig", "zig/src/core/kv_evict_guard.zig" }) |root| {
++            const plan_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = .Debug }) });
++            v6p_step.dependOn(&b.addRunArtifact(plan_tests).step);
++        }
+         const media_run = b.addRunArtifact(b.addTest(.{ .root_module = module(b, target, .Debug, "zig/src/inkling2_media_checks.zig") }));
+         media_run.has_side_effects = true;
+         b.step("test-inkling2-media-metal", "Inkling 2 Mini image tower on this GPU: kernels, tower fixtures and the original checkpoint").dependOn(&media_run.step);
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index b5cc4f5fa..cc2f317e3 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -252,6 +252,8 @@ const open_types = @import("engine_open.zig");
+ pub const Family = open_types.Family;
+ pub const Precision = open_types.Precision;
+ pub const EmbeddingResidency = open_types.EmbeddingResidency;
++pub const KvCompress = open_types.KvCompress;
++pub const KvDecoder = open_types.KvDecoder;
+ pub const Given = open_types.Given;
+ pub const Open = open_types.Open;
+ 
+diff --git a/zig/src/core/engine_open.zig b/zig/src/core/engine_open.zig
+index ca22130d5..fc36597df 100644
+--- a/zig/src/core/engine_open.zig
++++ b/zig/src/core/engine_open.zig
+@@ -19,6 +19,16 @@ pub const Precision = enum { checkpoint, full };
+ /// Where a supported CUDA family's input embedding rows live while serving.
+ pub const EmbeddingResidency = enum { auto, device, host };
+ 
++/// --kv-compress: in-flight delete-only KV compaction (off; noise spans; noise then oldest middle to a fixed budget).
++pub const KvCompress = enum { off, noise_shed, budget_splice };
++
++/// Appends the text of `ids` and each token's end byte in it, so compaction reads what it evicts; `deinit` frees `ctx`.
++pub const KvDecoder = struct {
++    ctx: *anyopaque,
++    decode: *const fn (ctx: *anyopaque, a: @import("std").mem.Allocator, ids: []const u32, text: *@import("std").ArrayList(u8), ends: *@import("std").ArrayList(u32)) anyerror!void,
++    deinit: *const fn (ctx: *anyopaque) void,
++};
++
+ /// Which of --tp and --rank the command line named (a CUDA family's rank aliases fill the rest).
+ pub const Given = struct { tp: bool = false, rank: bool = false };
+ 
+@@ -27,6 +37,12 @@ pub const Open = struct {
+     pub const slideRefusal = @import("engine_slide.zig").refusal;
+     pub const fsrRefusal = @import("engine_fsr.zig").refusal;
+     pub const hcCascadeRefusal = @import("engine_hc_cascade.zig").refusal;
++    /// --kv-compress and --kv-budget splice the native Inkling 2 Mini Metal engine's KV cache only.
++    pub fn kvCompressRefusal(o: Open, on_metal: bool) ?[]const u8 {
++        const on = o.kv_compress != .off or o.kv_budget != null;
++        const served = on_metal and @import("std").mem.eql(u8, o.model_type, "inkling2_loop");
++        return if (on and !served) "--kv-compress is supported only on inkling2_loop checkpoints with the Metal engine" else null;
++    }
+     dir: []const u8,
+     model_type: []const u8,
+     context: ?i64 = null,
+@@ -128,4 +144,9 @@ pub const Open = struct {
+     /// --hc-cascade: standalone HC-Cascade v4.0 adapter file/dir, "off"/"none", or null for auto-detection.
+     hc_cascade: ?[]const u8 = null,
+     hc_cascade_phase_gated: ?bool = null,
++    kv_compress: KvCompress = .off,
++    /// --kv-budget: the physical KV tokens budget-splice compacts to (null: half the window).
++    kv_budget: ?u32 = null,
++    /// The tokenizer text compaction reads, set by the opener that holds a tokenizer (not a flag); the engine owns it.
++    kv_decoder: ?KvDecoder = null,
+ };
+diff --git a/zig/src/core/kv_evict_guard.zig b/zig/src/core/kv_evict_guard.zig
+new file mode 100644
+index 000000000..5d63fbaf2
+--- /dev/null
++++ b/zig/src/core/kv_evict_guard.zig
+@@ -0,0 +1,217 @@
++//! A fixed 4 KiB Bloom filter over the identifiers of evicted KV spans, answering whether a query names one.
++const std = @import("std");
++
++const words: usize = 496;
++pub const bit_count: usize = words * 64;
++const probes = [_]u64{ 0x9e3779b97f4a7c15, 0xc2b2ae3d27d4eb4f, 0x165667b19e3779f9, 0x27d4eb2f165667c5 };
++pub const max_id_bytes: usize = 64;
++
++pub const Reason = enum { clean, bloom_hit, saturated_fail_closed, unindexed_fail_closed };
++
++pub const Verdict = struct { hit: bool = false, reason: Reason = .clean, saturated: bool = false, unindexed: bool = false, matched: u32 = 0, queried: u32 = 0 };
++
++/// Pure English function words that name nothing; every other identifier is indexed.
++const stopwords = [_][]const u8{
++    "the",   "and",  "for",  "that",  "this",   "with",  "from", "what",   "when",   "where", "which", "who",
++    "how",   "are",  "was",  "were",  "been",   "have",  "has",  "had",    "does",   "did",   "will",  "would",
++    "could", "into", "onto", "about", "than",   "then",  "them", "they",   "their",  "there", "these", "those",
++    "your",  "our",  "tell", "give",  "return", "exact", "only", "please", "should",
++};
++
++fn stopword(id: []const u8) bool {
++    for (stopwords) |w| if (std.mem.eql(u8, w, id)) return true;
++    return false;
++}
++
++/// The identifier bytes `CanonicalIter` reads: ASCII letters, digits, `_` and `-`.
++pub fn idByte(c: u8) bool {
++    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
++}
++
++/// The one identifier walk of inserts and lookups: lowercased `[a-z0-9_-]` runs, then their 4+ byte `_`/`-` parts.
++pub const CanonicalIter = struct {
++    text: []const u8,
++    pos: usize = 0,
++    buf: [max_id_bytes]u8 = undefined,
++    len: usize = 0,
++    part: usize = 0,
++    split: bool = false,
++
++    pub fn init(text: []const u8) CanonicalIter {
++        return .{ .text = text };
++    }
++
++    fn keep(id: []const u8) bool {
++        if (std.mem.indexOfNone(u8, id, "_-") == null) return false;
++        const marked = std.mem.indexOfAny(u8, id, "0123456789_") != null;
++        if (id.len < 3 and !marked) return false;
++        return !stopword(id);
++    }
++
++    pub fn next(it: *CanonicalIter) ?[]const u8 {
++        while (true) {
++            if (it.split) {
++                while (it.part < it.len) {
++                    const s = it.part;
++                    const e = std.mem.indexOfAnyPos(u8, it.buf[0..it.len], s, "_-") orelse it.len;
++                    it.part = e + 1;
++                    const sub = it.buf[s..e];
++                    if (sub.len >= 4 and sub.len < it.len and keep(sub)) return sub;
++                }
++                it.split = false;
++            }
++            while (it.pos < it.text.len and !idByte(it.text[it.pos])) it.pos += 1;
++            if (it.pos >= it.text.len) return null;
++            it.len = 0;
++            while (it.pos < it.text.len and idByte(it.text[it.pos])) : (it.pos += 1) {
++                if (it.len < max_id_bytes) {
++                    it.buf[it.len] = std.ascii.toLower(it.text[it.pos]);
++                    it.len += 1;
++                }
++            }
++            const id = it.buf[0..it.len];
++            it.part = 0;
++            it.split = std.mem.indexOfAny(u8, id, "_-") != null;
++            if (keep(id)) return id;
++        }
++    }
++};
++
++fn bitOf(id: []const u8, k: usize) usize {
++    return @intCast(std.hash.Wyhash.hash(probes[k], id) % bit_count);
++}
++
++/// O(1) state per stream: fixed bits, never resized; saturation and unindexed eviction fail closed.
++pub const Guard = struct {
++    bits: [words]u64 = @splat(0),
++    bits_set: u32 = 0,
++    inserted_ids: u32 = 0,
++    saturated: bool = false,
++    unindexed_non_noise_evicted: bool = false,
++
++    comptime {
++        if (@sizeOf(Guard) > 4096) @compileError("Guard exceeds 4 KiB O(1) budget");
++    }
++
++    fn set(g: *Guard, i: usize) void {
++        const mask = @as(u64, 1) << @intCast(i % 64);
++        if (g.bits[i / 64] & mask == 0) g.bits_set += 1;
++        g.bits[i / 64] |= mask;
++    }
++
++    fn has(g: *const Guard, i: usize) bool {
++        return g.bits[i / 64] & (@as(u64, 1) << @intCast(i % 64)) != 0;
++    }
++
++    fn contains(g: *const Guard, id: []const u8) bool {
++        for (0..probes.len) |k| if (!g.has(bitOf(id, k))) return false;
++        return true;
++    }
++
++    /// Index an evicted span; a non-noise span yielding no identifier marks the guard unindexed (fail closed).
++    pub fn recordEvictedSpan(g: *Guard, text: []const u8, token_count: usize, is_noise: bool) void {
++        var it = CanonicalIter.init(text);
++        var yielded: usize = 0;
++        while (it.next()) |id| {
++            for (0..probes.len) |k| g.set(bitOf(id, k));
++            g.inserted_ids +|= 1;
++            yielded += 1;
++        }
++        if (@as(usize, g.bits_set) * 2 >= bit_count) g.saturated = true;
++        if (!is_noise and token_count > 0 and (text.len == 0 or yielded == 0)) g.unindexed_non_noise_evicted = true;
++    }
++
++    /// Whether `text` may name an evicted identifier; unknowns answer hit (fail closed), never a false clean.
++    pub fn queryText(g: *const Guard, text: []const u8) Verdict {
++        var v: Verdict = .{ .saturated = g.saturated, .unindexed = g.unindexed_non_noise_evicted };
++        var it = CanonicalIter.init(text);
++        while (it.next()) |id| {
++            v.queried += 1;
++            if (g.contains(id)) v.matched += 1;
++        }
++        if (g.unindexed_non_noise_evicted) {
++            v.hit = true;
++            v.reason = .unindexed_fail_closed;
++        } else if (g.saturated) {
++            v.hit = true;
++            v.reason = .saturated_fail_closed;
++        } else if (v.matched > 0) {
++            v.hit = true;
++            v.reason = .bloom_hit;
++        }
++        return v;
++    }
++};
++
++fn joined(text: []const u8, out: []u8) ![]const u8 {
++    var it = CanonicalIter.init(text);
++    var n: usize = 0;
++    while (it.next()) |id| n += (try std.fmt.bufPrint(out[n..], "{s}|", .{id})).len;
++    return out[0..n];
++}
++
++test "kv_evict_guard: the guard fits 4 KiB and starts clean" {
++    try std.testing.expect(@sizeOf(Guard) <= 4096);
++    const g: Guard = .{};
++    const v = g.queryText("where is amber_falcon_7731?");
++    try std.testing.expect(!v.hit and v.reason == .clean and v.queried > 0);
++}
++
++test "kv_evict_guard: case and punctuation canonicalize identically, with sub-tokens" {
++    var a: [256]u8 = undefined;
++    var b: [256]u8 = undefined;
++    const want = "amber_falcon-7731|amber|falcon|7731|said|vault|";
++    try std.testing.expectEqualStrings(want, try joined("Amber_Falcon-7731, said: THE vault!", &a));
++    try std.testing.expectEqualStrings(want, try joined("(amber_falcon-7731) -- SAID the VAULT.", &b));
++    try std.testing.expectEqualStrings("", try joined("a an of is it to the and --- __", &a));
++    try std.testing.expectEqualStrings("x9|", try joined("x9", &a));
++}
++
++test "kv_evict_guard: no false negatives across 300 evicted needles, retained needles stay clean" {
++    var g: Guard = .{};
++    var buf: [96]u8 = undefined;
++    for (0..300) |i| {
++        const span = try std.fmt.bufPrint(&buf, "log line {d}: token Needle_{d}_Q{d} was stored", .{ i, i, i * 7 + 3 });
++        g.recordEvictedSpan(span, 12, false);
++    }
++    try std.testing.expect(!g.saturated and !g.unindexed_non_noise_evicted);
++    for (0..300) |i| {
++        const q = try std.fmt.bufPrint(&buf, "What was NEEDLE_{d}_q{d}?", .{ i, i * 7 + 3 });
++        const v = g.queryText(q);
++        try std.testing.expect(v.hit and v.reason == .bloom_hit);
++    }
++    var clean: usize = 0;
++    for (0..50) |i| {
++        const q = try std.fmt.bufPrint(&buf, "Tell me retained_{d}_zz{d}.", .{ i + 9000, i * 13 + 1 });
++        if (!g.queryText(q).hit) clean += 1;
++    }
++    try std.testing.expect(clean >= 49);
++    try std.testing.expect(!g.queryText("Tell me retained_9000_zz1.").hit);
++}
++
++test "kv_evict_guard: the 50% saturation fuse fails closed" {
++    var g: Guard = .{};
++    var buf: [64]u8 = undefined;
++    var i: usize = 0;
++    while (!g.saturated) : (i += 1) g.recordEvictedSpan(try std.fmt.bufPrint(&buf, "blob{d}x{d}", .{ i, i *% 2654435761 }), 4, true);
++    try std.testing.expect(@as(usize, g.bits_set) * 2 >= bit_count);
++    const v = g.queryText("an unrelated question about gardens");
++    try std.testing.expect(v.hit and v.reason == .saturated_fail_closed and v.saturated);
++}
++
++test "kv_evict_guard: unindexed non-noise eviction fails closed, noise-only does not" {
++    var noise: Guard = .{};
++    noise.recordEvictedSpan("", 80, true);
++    noise.recordEvictedSpan("+/== ;;; {}", 50, true);
++    try std.testing.expect(!noise.unindexed_non_noise_evicted and !noise.queryText("gardens").hit);
++    var empty: Guard = .{};
++    empty.recordEvictedSpan("", 10, false);
++    try std.testing.expect(empty.queryText("gardens").reason == .unindexed_fail_closed);
++    var symbols: Guard = .{};
++    symbols.recordEvictedSpan("... !!! ??? a b", 9, false);
++    const v = symbols.queryText("gardens");
++    try std.testing.expect(v.hit and v.reason == .unindexed_fail_closed and v.unindexed);
++    var none: Guard = .{};
++    none.recordEvictedSpan("", 0, false);
++    try std.testing.expect(!none.unindexed_non_noise_evicted);
++}
+diff --git a/zig/src/core/kv_noise_gate.zig b/zig/src/core/kv_noise_gate.zig
+new file mode 100644
+index 000000000..bb14ac11d
+--- /dev/null
++++ b/zig/src/core/kv_noise_gate.zig
+@@ -0,0 +1,599 @@
++//! O(L) noise/boilerplate detector and budget planner for delete-only KV compaction; plans holes, never touches GPUs.
++const std = @import("std");
++
++pub const Hole = [2]u32;
++pub const max_holes: usize = 64;
++pub const SpanKind = enum { noise, budget };
++/// A noise span shorter than this many tokens is kept: one-off hashes or long lines stay in context.
++pub const min_noise_tokens: usize = 48;
++/// Adjacent noise spans merge across at most this many whitespace-only tokens.
++pub const max_gap_tokens: usize = 4;
++/// Log, repeated-line and lockfile runs need this many lines; lockfile lines bridge this many others.
++const min_run_lines: usize = 6;
++/// The repetition test's window in tokens; 1024 = 2 * 512 keeps its hash table at half load.
++const rep_window: usize = 512;
++
++/// Sorted disjoint holes `[start, end)` in token indices, tagged noise or budget (any clean token makes it budget).
++pub const Plan = struct {
++    holes_buf: [max_holes]Hole = undefined,
++    kinds_buf: [max_holes]SpanKind = undefined,
++    holes_len: usize = 0,
++    deleted_noise: u32 = 0,
++    deleted_budget: u32 = 0,
++
++    pub fn holes(p: *const Plan) []const Hole {
++        return p.holes_buf[0..p.holes_len];
++    }
++    pub fn kinds(p: *const Plan) []const SpanKind {
++        return p.kinds_buf[0..p.holes_len];
++    }
++    pub fn deleted(p: *const Plan) u32 {
++        return p.deleted_noise + p.deleted_budget;
++    }
++
++    fn push(p: *Plan, start: usize, end: usize, kind: SpanKind) bool {
++        if (end <= start) return true;
++        if (p.holes_len > 0 and p.holes_buf[p.holes_len - 1][1] >= start) {
++            const last = &p.holes_buf[p.holes_len - 1];
++            last[1] = @intCast(@max(last[1], end));
++            if (kind == .budget) p.kinds_buf[p.holes_len - 1] = .budget;
++            return true;
++        }
++        if (p.holes_len == max_holes) return false;
++        p.holes_buf[p.holes_len] = .{ @intCast(start), @intCast(end) };
++        p.kinds_buf[p.holes_len] = kind;
++        p.holes_len += 1;
++        return true;
++    }
++};
++
++/// Token i covers text bytes `[ends[i-1], ends[i])`.
++fn tokenStart(ends: []const u32, i: usize) usize {
++    return if (i == 0) 0 else ends[i - 1];
++}
++fn isWs(c: u8) bool {
++    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
++}
++fn isB64(c: u8) bool {
++    return std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=';
++}
++
++/// Maps in-order byte ranges to the tokens they wholly contain, coalesces them, keeps spans of `min_noise_tokens`.
++const Spans = struct {
++    plan: Plan = .{},
++    lo: usize,
++    hi: usize,
++    text: []const u8,
++    ends: []const u32,
++    open: ?[2]usize = null,
++    full: bool = false,
++    tok: usize = 0,
++
++    /// A token straddling a range edge is kept; tokens are clamped to the interior `[lo, hi)`.
++    fn bytes(s: *Spans, b0: usize, b1: usize) void {
++        while (s.tok < s.ends.len and tokenStart(s.ends, s.tok) < b0) s.tok += 1;
++        const first = s.tok;
++        while (s.tok < s.ends.len and s.ends[s.tok] <= b1) s.tok += 1;
++        if (s.tok > first) s.add(first, s.tok);
++    }
++
++    fn gapIsWhitespace(s: *const Spans, from: usize, to: usize) bool {
++        if (to - from > max_gap_tokens) return false;
++        for (s.text[tokenStart(s.ends, from)..tokenStart(s.ends, to)]) |c| if (!isWs(c)) return false;
++        return true;
++    }
++
++    fn add(s: *Spans, start_tok: usize, end_tok: usize) void {
++        const a = @max(start_tok, s.lo);
++        const b = @min(end_tok, s.hi);
++        if (b <= a or s.full) return;
++        if (s.open) |*o| {
++            if (a <= o[1] or s.gapIsWhitespace(o[1], a)) {
++                o[1] = @max(o[1], b);
++                return;
++            }
++            s.flush();
++        }
++        s.open = .{ a, b };
++    }
++
++    fn flush(s: *Spans) void {
++        const o = s.open orelse return;
++        s.open = null;
++        if (o[1] - o[0] < min_noise_tokens) return;
++        if (!s.plan.push(o[0], o[1], .noise)) {
++            s.full = true;
++            return;
++        }
++        s.plan.deleted_noise += @intCast(o[1] - o[0]);
++    }
++};
++
++fn lineEnd(text: []const u8, at: usize) usize {
++    return if (std.mem.indexOfScalarPos(u8, text, at, '\n')) |nl| nl else text.len;
++}
++
++/// The next line's start: past the newline, so consecutive noise lines join into one range.
++fn nextLine(text: []const u8, at: usize) usize {
++    const e = lineEnd(text, at);
++    return if (e < text.len) e + 1 else e;
++}
++
++/// Long lines (>= 220 bytes) with under 6% whitespace and at least 14% punctuation: minified JS/CSS/JSON.
++fn minified(line: []const u8) bool {
++    if (line.len < 220) return false;
++    var ws: usize = 0;
++    var punct: usize = 0;
++    for (line) |c| {
++        if (isWs(c)) ws += 1 else if (std.ascii.isPrint(c) and !std.ascii.isAlphanumeric(c)) punct += 1;
++    }
++    return ws * 100 < line.len * 6 and punct * 100 >= line.len * 14;
++}
++
++/// Lockfile hash and tarball lines in npm, Yarn, pnpm and Cargo form; a bare "sha256-" in code or prose is not one.
++fn lockLine(line: []const u8) bool {
++    const t = std.mem.trimStart(u8, line, " \t");
++    const keys = [_][]const u8{ "\"integrity\":", "integrity ", "resolution: {integrity:", "\"resolved\":", "resolved ", "checksum =" };
++    for (keys) |k| if (std.mem.startsWith(u8, t, k)) {
++        const v = std.mem.trimStart(u8, t[k.len..], " \t\"");
++        if (std.mem.indexOf(u8, k, "integrity") != null) {
++            for ([_][]const u8{ "sha256-", "sha384-", "sha512-" }) |sha| if (std.mem.startsWith(u8, v, sha)) return lead(v[sha.len..], isB64) >= 32;
++            return false;
++        }
++        const scheme = std.mem.indexOf(u8, v, ":/" ++ "/") orelse 0;
++        if (std.mem.indexOf(u8, k, "resolved") != null) return std.mem.eql(u8, v[0..scheme], "http") or std.mem.eql(u8, v[0..scheme], "https");
++        return lead(v, std.ascii.isHex) >= 48;
++    };
++    return false;
++}
++
++/// Lockfile metadata a stanza bridges between hash lines; any other line ends the stanza.
++fn lockMeta(line: []const u8) bool {
++    const t = std.mem.trim(u8, line, " \t\r");
++    const keys = [_][]const u8{ "\"version\":", "\"dev\":", "\"optional\":", "\"peer\":", "\"license\":", "\"engines\":", "\"dependencies\":", "\"bin\":", "\"funding\":", "\"os\":", "\"cpu\":", "\"node_modules/", "version " };
++    for (keys) |k| if (std.mem.startsWith(u8, t, k)) return true;
++    const bare = std.mem.trimEnd(u8, t, ",");
++    return bare.len == 1 and std.mem.indexOfScalar(u8, "{}[]", bare[0]) != null;
++}
++
++fn lead(v: []const u8, comptime pred: fn (u8) bool) usize {
++    for (v, 0..) |c, i| if (!pred(c)) return i;
++    return v.len;
++}
++fn startsDigits(t: []const u8, n: usize) bool {
++    if (t.len < n) return false;
++    for (t[0..n]) |c| if (!std.ascii.isDigit(c)) return false;
++    return true;
++}
++
++/// Structured log lines: a bracketed or bare level word, an ISO date, or a clock time first.
++fn logLine(line: []const u8) bool {
++    const t = std.mem.trimStart(u8, line, " \t");
++    if (startsDigits(t, 4) and t.len > 4 and t[4] == '-') return true;
++    if (startsDigits(t, 2) and t.len > 5 and t[2] == ':' and startsDigits(t[3..], 2)) return true;
++    const body = if (t.len > 0 and t[0] == '[') t[1..] else t;
++    const levels = [_][]const u8{ "INFO", "DEBUG", "WARN", "TRACE", "ERROR" };
++    for (levels) |l| if (std.mem.startsWith(u8, body, l) and body.len > l.len and !std.ascii.isAlphanumeric(body[l.len])) return true;
++    return t.len > 0 and t[0] == '[' and startsDigits(body, 2);
++}
++
++/// Exactly repeated boilerplate lines key on their trimmed bytes; lines under 16 bytes carry no boilerplate.
++fn repeatKey(line: []const u8) ?[]const u8 {
++    const t = std.mem.trim(u8, line, " \t\r");
++    return if (t.len >= 16) t else null;
++}
++
++fn entropy(run: []const u8) f64 {
++    var counts: [256]u32 = @splat(0);
++    for (run) |c| counts[c] += 1;
++    var e: f64 = 0;
++    const n: f64 = @floatFromInt(run.len);
++    for (counts) |k| if (k > 0) {
++        const p = @as(f64, @floatFromInt(k)) / n;
++        e -= p * std.math.log2(p);
++    };
++    return e;
++}
++
++/// Exact distinct ids in at most `rep_window` tokens: open addressing at half load, so it never saturates.
++fn distinct(ids: []const u32) usize {
++    var used: [rep_window * 2 / 64]u64 = @splat(0);
++    var keys: [rep_window * 2]u32 = undefined;
++    var n: usize = 0;
++    for (ids) |id| {
++        var slot: usize = (id *% 0x9E3779B1) >> 22;
++        while (used[slot >> 6] >> @intCast(slot & 63) & 1 == 1) : (slot = (slot + 1) % keys.len) {
++            if (keys[slot] == id) break;
++        } else {
++            used[slot >> 6] |= @as(u64, 1) << @intCast(slot & 63);
++            keys[slot] = id;
++            n += 1;
++        }
++    }
++    return n;
++}
++
++/// A log or repeated-line run is noise only when every 512-token window of it repeats: a fifth of its ids distinct.
++fn repetitive(tokens: []const u32, ends: []const u32, cur: *usize, b0: usize, b1: usize) bool {
++    while (cur.* < ends.len and tokenStart(ends, cur.*) < b0) cur.* += 1;
++    var last = cur.*;
++    while (last < ends.len and ends[last] <= b1) last += 1;
++    const run = tokens[cur.*..last];
++    if (run.len < min_noise_tokens) return false;
++    var i: usize = 0;
++    while (true) : (i += rep_window) {
++        const lo = @min(i, run.len -| rep_window);
++        const win = run[lo..@min(run.len, lo + rep_window)];
++        if (distinct(win) * 5 > win.len) return false;
++        if (lo + rep_window >= run.len) return true;
++    }
++}
++
++/// Base64 runs (>= 64 bytes, mixed case and digits, >= 4.3 bits/byte) and hex runs (>= 48) inside one line.
++fn blobRuns(m: *Spans, text: []const u8, b0: usize, b1: usize) void {
++    var i = b0;
++    while (i < b1) : (i += 1) {
++        if (!isB64(text[i])) continue;
++        const s = i;
++        while (i < b1 and isB64(text[i])) i += 1;
++        const run = text[s..i];
++        const digit = std.mem.indexOfAny(u8, run, "0123456789") != null;
++        const body = if (run.len > 2 and run[0] == '0' and (run[1] == 'x' or run[1] == 'X')) run[2..] else run;
++        const hex = digit and body.len >= 48 and lead(body, std.ascii.isHex) == body.len;
++        if (hex or (run.len >= 64 and digit and std.mem.indexOfAny(u8, run, std.ascii.uppercase) != null and std.mem.indexOfAny(u8, run, std.ascii.lowercase) != null and entropy(run) >= 4.3)) m.bytes(s, i);
++    }
++}
++
++/// Lines from `at` that are log lines (`key` null) or repeat `key` exactly; returns the byte end and the count.
++fn runOf(text: []const u8, at: usize, key: ?[]const u8) struct { usize, usize } {
++    var p = at;
++    var n: usize = 0;
++    while (p < text.len) : (n += 1) {
++        const line = text[p..lineEnd(text, p)];
++        if (!(if (key) |k| std.mem.eql(u8, repeatKey(line) orelse "", k) else logLine(line))) break;
++        p = nextLine(text, p);
++    }
++    return .{ p, n };
++}
++
++/// The end of a lockfile stanza from `at`: hash lines bridged across at most `min_run_lines` metadata lines.
++fn lockRun(text: []const u8, at: usize) usize {
++    var last = nextLine(text, at);
++    var p = last;
++    var since: usize = 0;
++    while (p < text.len and since < min_run_lines) {
++        const line = text[p..lineEnd(text, p)];
++        const next = nextLine(text, p);
++        if (lockLine(line)) {
++            last = next;
++            since = 0;
++        } else if (lockMeta(line)) since += 1 else break;
++        p = next;
++    }
++    return last;
++}
++
++/// Noise holes strictly inside `[sink_keep, tokens.len - min_tail)`; clean prose and code plan zero holes.
++pub fn detectNoise(tokens: []const u32, text: []const u8, tok_byte_end: []const u32, sink_keep: usize, min_tail: usize) Plan {
++    const n = tokens.len;
++    if (tok_byte_end.len != n or n <= sink_keep + min_tail or (n > 0 and tok_byte_end[n - 1] > text.len)) return .{};
++    for (1..n) |i| if (tok_byte_end[i] < tok_byte_end[i - 1]) return .{};
++    var m: Spans = .{ .lo = sink_keep, .hi = n - min_tail, .text = text, .ends = tok_byte_end };
++    const limit = tok_byte_end[n - min_tail - 1];
++    var p: usize = tokenStart(tok_byte_end, sink_keep);
++    var scanned_until = [2]usize{ 0, 0 };
++    var cur: usize = 0;
++    lines: while (p < limit and !m.full) {
++        const e = lineEnd(text, p);
++        const line = text[p..e];
++        for (&scanned_until, 0..) |*until, k| {
++            const key: ?[]const u8 = if (k == 0) null else repeatKey(line) orelse continue;
++            if (p < until.* or (k == 0 and !logLine(line))) continue;
++            const end, const count = runOf(text, p, key);
++            until.* = end;
++            if (count < min_run_lines or !repetitive(tokens, tok_byte_end, &cur, p, end)) continue;
++            m.bytes(p, end);
++            p = end;
++            continue :lines;
++        }
++        if (lockLine(line)) {
++            const end = lockRun(text, p);
++            m.bytes(p, end);
++            p = end;
++            continue;
++        }
++        if (minified(line)) m.bytes(p, nextLine(text, p)) else blobRuns(&m, text, p, e);
++        p = nextLine(text, p);
++    }
++    m.flush();
++    return m.plan;
++}
++
++/// Noise first; if still above `target_len`, the oldest interior tokens go too, so the newest middle stays.
++pub fn planBudget(tokens: []const u32, text: []const u8, tok_byte_end: []const u32, sink_keep: usize, min_tail: usize, target_len: usize) Plan {
++    const noise = detectNoise(tokens, text, tok_byte_end, sink_keep, min_tail);
++    return budgetFrom(&noise, tokens.len, sink_keep, min_tail, target_len);
++}
++
++/// `planBudget` on a `detectNoise` plan the caller keeps, e.g. to index noise and clean stretches apart.
++pub fn budgetFrom(noise: *const Plan, n: usize, sink_keep: usize, min_tail: usize, target_len: usize) Plan {
++    if (n <= sink_keep + min_tail or n - noise.deleted_noise <= target_len) return noise.*;
++    return withOldest(noise, sink_keep, n - min_tail, (n - noise.deleted_noise) - target_len);
++}
++
++/// With no slot left for the last noise hole, the prefix reaches the next hole or gives that hole's width: the fewer.
++fn withOldest(noise: *const Plan, lo: usize, hi: usize, need: usize) Plan {
++    var take = need;
++    while (true) {
++        const r = oldestFirst(noise, lo, hi, take);
++        const want = need + r.dropped;
++        if (r.dropped == 0 or r.h >= noise.holes_len or take >= want) return r.plan;
++        take = @min(take + (noise.holes_buf[r.h][0] - r.x), want);
++    }
++}
++
++/// A prefix hole over `need` clean tokens and the noise it reaches, then later noise; counts only holes that fit.
++fn oldestFirst(noise: *const Plan, lo: usize, hi: usize, need: usize) struct { plan: Plan, dropped: usize, x: usize, h: usize } {
++    var out: Plan = .{};
++    const nh = noise.holes();
++    var left = need;
++    var x = lo;
++    var h: usize = 0;
++    while (x < hi and left > 0) {
++        if (h < nh.len and nh[h][0] == x) {
++            out.deleted_noise += nh[h][1] - nh[h][0];
++            x = nh[h][1];
++            h += 1;
++            continue;
++        }
++        const take = @min(left, (if (h < nh.len) @min(hi, nh[h][0]) else hi) - x);
++        x += take;
++        out.deleted_budget += @intCast(take);
++        left -= take;
++    }
++    _ = out.push(lo, x, if (out.deleted_budget > 0) .budget else .noise);
++    var dropped: usize = 0;
++    for (nh[h..], noise.kinds()[h..]) |hole, kind| {
++        if (out.push(hole[0], hole[1], kind)) out.deleted_noise += hole[1] - hole[0] else dropped += hole[1] - hole[0];
++    }
++    return .{ .plan = out, .dropped = dropped, .x = x, .h = h };
++}
++
++const Fixture = struct {
++    ids: std.ArrayList(u32) = .empty,
++    ends: std.ArrayList(u32) = .empty,
++    text: std.ArrayList(u8) = .empty,
++
++    fn deinit(f: *Fixture) void {
++        inline for (.{ &f.ids, &f.ends, &f.text }) |list| list.deinit(std.testing.allocator);
++    }
++    /// BPE-like pieces: at most 4 bytes of one class (word, space or punctuation) a token.
++    fn add(f: *Fixture, s: []const u8) !void {
++        const a = std.testing.allocator;
++        const base = f.text.items.len;
++        try f.text.appendSlice(a, s);
++        var i: usize = 0;
++        while (i < s.len) : (try f.ends.append(a, @intCast(base + i))) {
++            const j = i;
++            i += 1;
++            while (i < s.len and i - j < 4 and isWs(s[i]) == isWs(s[j]) and std.ascii.isAlphanumeric(s[i]) == std.ascii.isAlphanumeric(s[j]) and (isWs(s[j]) or std.ascii.isAlphanumeric(s[j]))) i += 1;
++            try f.ids.append(a, @truncate(std.hash.Wyhash.hash(0, s[j..i])));
++        }
++    }
++    fn tail(f: *Fixture) !void {
++        try f.add("\nThe remaining tail of the conversation is ordinary prose that a reader follows line by line.");
++        const goal = @max(4000, f.ids.items.len + 1100);
++        while (f.ids.items.len < goal) try f.add(" Each sentence talks about weather, gardens, rivers, trains and the long walk home.");
++    }
++    fn detect(f: *const Fixture) Plan {
++        return detectNoise(f.ids.items, f.text.items, f.ends.items, 32, 1027);
++    }
++};
++
++const zig_src = "const std = @import(\"std\");\n\npub fn sum(values: []const u32) u64 {\n    var total: u64 = 0;\n" ++
++    "    for (values) |v| total += v;\n    return total;\n}\n\ntest \"sum adds every value\" {\n" ++
++    "    try std.testing.expectEqual(@as(u64, 6), sum(&.{ 1, 2, 3 }));\n}\n";
++const py_src = "import json\n\ndef load(path):\n    with open(path) as handle:\n        return json.load(handle)\n\n" ++
++    "class Store:\n    def __init__(self, root):\n        self.root = root\n        self.items = {}\n";
++const c_src = "#include <stdio.h>\n\nstatic int add(int a, int b) {\n    return a + b;\n}\n\n" ++
++    "int main(void) {\n    printf(\"%d\\n\", add(2, 3));\n    return 0;\n}\n";
++const rust_src = "use std::collections::HashMap;\n\nfn count(words: &[&str]) -> HashMap<String, usize> {\n" ++
++    "    let mut out = HashMap::new();\n    for w in words {\n        *out.entry(w.to_string()).or_insert(0) += 1;\n" ++
++    "    }\n    out\n}\n";
++const ts_src = "export interface User {\n  id: number;\n  name: string;\n}\n\n" ++
++    "export async function fetchUser(id: number): Promise<User> {\n  const res = await fetch(`/api/users/${id}`);\n" ++
++    "  if (!res.ok) throw new Error(`status ${res.status}`);\n  return (await res.json()) as User;\n}\n";
++const prose = "The committee met on Tuesday to review the budget. Several members asked about the new library, " ++
++    "and the chair promised a full report next month. Afterwards everyone walked to the station together.\n";
++
++fn minifiedJs(f: *Fixture) !void {
++    try f.add("\n");
++    for (0..6) |i| {
++        var line: [320]u8 = undefined;
++        try f.add(try std.fmt.bufPrint(&line, "!function(n,t){{\"use strict\";var r=[],e=Math.floor,u=Math.max,o={{a:1,b:2,c:3}};" ++
++            "function c(n,t,r){{var e,u,a=(r=r||[]).length;for(e=0;e<a;e++)u=r[e]*t+n,r[e]=u>0?u:-u;return r}}" ++
++            "function s(n){{return n.map(function(t,r){{return e(t*r/(u(1,n.length)||1))}})}}var v{d}=s(c(o.a,o.b,[4,8,15]));}}();\n", .{i}));
++    }
++}
++
++fn base64Blob(f: *Fixture) !void {
++    try f.add("\ndata: ");
++    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    var buf: [400]u8 = undefined;
++    var rng = std.Random.DefaultPrng.init(0x9e3779b9);
++    for (&buf) |*c| c.* = alphabet[rng.random().uintLessThan(usize, 64)];
++    try f.add(&buf);
++    try f.add("==\n");
++}
++
++fn lockfile(f: *Fixture) !void {
++    try f.add("\n");
++    for (0..4) |_| {
++        try f.add("    \"node_modules/left-pad\": {\n      \"version\": \"1.3.0\",\n");
++        try f.add("      \"resolved\": \"https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz\",\n");
++        try f.add("      \"integrity\": \"sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQUQX5oXVzPzBfwQZTHYyQfnHtNIobqAXmhpUj+FzSBSjGLg==\"\n    },\n");
++    }
++}
++
++fn hexHashes(f: *Fixture) !void {
++    var rng = std.Random.DefaultPrng.init(0x0bad);
++    var bytes: [32]u8 = undefined;
++    for (0..4) |_| {
++        rng.random().bytes(&bytes);
++        try f.add("\n0x");
++        try f.add(&std.fmt.bytesToHex(bytes, .lower));
++    }
++}
++
++fn logs(f: *Fixture) !void {
++    try f.add("\n");
++    for (0..12) |i| {
++        var line: [96]u8 = undefined;
++        try f.add(try std.fmt.bufPrint(&line, "2026-12-27T08:{d:0>2}:11Z [INFO] worker={d} heartbeat ok queue=0 lag_ms=3\n", .{ i, i % 4 }));
++    }
++}
++
++test "kv_noise_gate: clean Zig, Python, C, Rust, TypeScript and English prose delete zero tokens" {
++    var f: Fixture = .{};
++    defer f.deinit();
++    for (0..4) |_| for ([_][]const u8{ zig_src, py_src, c_src, rust_src, ts_src, prose }) |src| try f.add(src);
++    try f.tail();
++    const p = f.detect();
++    try std.testing.expect(p.holes_len == 0 and p.deleted_noise == 0);
++    try std.testing.expectEqual(@as(usize, 0), detectNoise(f.ids.items, f.text.items, f.ends.items, 0, 0).holes_len);
++}
++
++fn checkBudget(noise: *const Plan, hi: usize, need: usize) !Plan {
++    const p = withOldest(noise, 32, hi, need);
++    var total: usize = 0;
++    for (p.holes()) |h| total += h[1] - h[0];
++    try std.testing.expect(p.holes_len <= max_holes and p.holes()[p.holes_len - 1][1] <= hi and total == p.deleted() and
++        p.deleted() >= noise.deleted_noise + need and p.deleted_budget >= need);
++    return p;
++}
++
++test "kv_noise_gate: planBudget over 64 noise holes counts exactly the holes it keeps" {
++    var noise: Plan = .{};
++    for (0..max_holes) |i| {
++        try std.testing.expect(noise.push(200 + i * 100, 250 + i * 100, .noise));
++        noise.deleted_noise += 50;
++    }
++    const hi: usize = 200 + max_holes * 100 + 10;
++    for ([_]usize{ 10, 120, 3000 }) |need| _ = try checkBudget(&noise, hi, need);
++}
++
++test "kv_noise_gate: numbered code and facts, sha prefixes, bare resolved words and 26K novel log tokens delete nothing" {
++    var f: Fixture = .{};
++    defer f.deinit();
++    for (0..20) |_| try f.add("resolved http\nresolved https\n");
++    const codes = [_]u32{ 10482, 23817, 30551, 41290, 52003, 60718, 71145, 80932, 85570, 90214, 94461, 99317 };
++    const facts = [_][]const u8{ "the north gate opens at dawn", "copper prices rose in March", "Ada wrote the first program", "the ferry skips Sundays", "owls hunt mostly at night", "the bridge was rebuilt twice", "rain fell for nine days", "the library moved downtown", "Mars has two small moons", "the choir sang in Latin", "bees can recognise faces", "the tram line ends at the zoo" };
++    var line: [128]u8 = undefined;
++    for (codes, 1..) |c, i| try f.add(try std.fmt.bufPrint(&line, "const key_{d:0>3}: u32 = {d};\n", .{ i, c }));
++    for (codes, 1..) |c, i| try f.add(try std.fmt.bufPrint(&line, "key_{d:0>2} = {d}  # sensor reading\n", .{ i, c }));
++    for (codes, 1..) |c, i| try f.add(try std.fmt.bufPrint(&line, "Record {d:0>2}: code={d}\n", .{ i, c }));
++    for (facts, 0..) |fact, i| try f.add(try std.fmt.bufPrint(&line, "2026-12-27 10:{d:0>2}:00 [INFO] note: {s}\n", .{ i, fact }));
++    for (0..4) |_| {
++        try f.add("const prefix = \"sha256-\";\nconst vault_code = \"amber_falcon\";\nconst algorithm = \"sha512-\";\n");
++        try f.add("function digest(value) {\n  return prefix + hash(algorithm, value);\n}\n");
++        try f.add("The integrity check prepends sha256- or sha512- to every digest before it compares the stored value.\n");
++    }
++    var rng = std.Random.DefaultPrng.init(0x51ed);
++    const alnum = "abcdefghijklmnopqrstuvwxyz0123456789";
++    var log_line: [160]u8 = undefined;
++    while (f.ids.items.len < 26_000) {
++        var w: std.Io.Writer = .fixed(&log_line);
++        try w.print("2026-12-27T10:{d:0>2}:{d:0>2}Z [INFO] ", .{ rng.random().uintLessThan(u8, 60), rng.random().uintLessThan(u8, 60) });
++        for (0..10) |_| {
++            for (0..4) |_| try w.writeByte(alnum[rng.random().uintLessThan(usize, alnum.len)]);
++            try w.writeByte(' ');
++        }
++        try w.writeByte('\n');
++        try f.add(w.buffered());
++    }
++    try f.tail();
++    try std.testing.expectEqual(@as(u32, 0), f.detect().deleted_noise);
++}
++
++test "kv_noise_gate: a full hole table frees a slot by reaching the next noise hole, not by the last hole's width" {
++    var noise: Plan = .{};
++    for (0..max_holes - 1) |i| {
++        try std.testing.expect(noise.push(34 + i * 100, 84 + i * 100, .noise));
++        noise.deleted_noise += 50;
++    }
++    const last = 34 + (max_holes - 1) * 100;
++    try std.testing.expect(noise.push(last, last + 1000, .noise));
++    noise.deleted_noise += 1000;
++    const p = try checkBudget(&noise, last + 1010, 1);
++    try std.testing.expect(p.deleted_budget <= 3 and p.deleted() == noise.deleted_noise + p.deleted_budget);
++}
++
++test "kv_noise_gate: minified JS, base64, lockfile, repetitive logs and 0x hex are deleted before len - 1027" {
++    const makers = [_]*const fn (*Fixture) anyerror!void{ minifiedJs, base64Blob, lockfile, logs, hexHashes };
++    for (makers) |make| {
++        var f: Fixture = .{};
++        defer f.deinit();
++        try f.add(prose);
++        const before = f.ids.items.len;
++        try make(&f);
++        const after = f.ids.items.len;
++        try f.add(prose);
++        try f.tail();
++        const p = f.detect();
++        try std.testing.expect(p.holes_len >= 1 and p.deleted_noise >= min_noise_tokens);
++        for (p.holes()) |h| {
++            try std.testing.expect(h[0] >= 32 and h[1] <= f.ids.items.len - 1027);
++            try std.testing.expect(h[0] + 8 >= before and h[1] <= after + 2);
++        }
++        for (p.kinds()) |k| try std.testing.expectEqual(SpanKind.noise, k);
++    }
++}
++
++test "kv_noise_gate: a clean needle between two noise blobs survives intact" {
++    var f: Fixture = .{};
++    defer f.deinit();
++    try f.add(prose);
++    try base64Blob(&f);
++    const needle_at = f.text.items.len;
++    try f.add("Remember the vault code is amber_falcon_7731 and keep it.\n");
++    const needle_end = f.text.items.len;
++    try minifiedJs(&f);
++    try f.tail();
++    const p = f.detect();
++    try std.testing.expectEqual(@as(usize, 2), p.holes_len);
++    for (p.holes()) |h| try std.testing.expect(f.ends.items[h[1] - 1] <= needle_at or tokenStart(f.ends.items, h[0]) >= needle_end);
++}
++
++test "kv_noise_gate: planBudget sheds noise first, then the oldest middle, never the tail" {
++    var f: Fixture = .{};
++    defer f.deinit();
++    try f.add(prose);
++    try logs(&f);
++    try f.add(prose);
++    try f.tail();
++    const n = f.ids.items.len;
++    const noise = f.detect();
++    try std.testing.expect(noise.deleted_noise > 0);
++    const roomy = planBudget(f.ids.items, f.text.items, f.ends.items, 32, 1027, n - noise.deleted_noise);
++    try std.testing.expectEqual(@as(u32, 0), roomy.deleted_budget);
++    try std.testing.expectEqualSlices(Hole, noise.holes(), roomy.holes());
++    const target: usize = 2000;
++    const tight = planBudget(f.ids.items, f.text.items, f.ends.items, 32, 1027, target);
++    try std.testing.expectEqual(n - target, @as(usize, tight.deleted()));
++    try std.testing.expect(tight.deleted_noise == noise.deleted_noise and tight.holes()[0][0] == 32 and tight.kinds()[0] == .budget);
++    var total: usize = 0;
++    for (tight.holes(), 0..) |h, i| {
++        total += h[1] - h[0];
++        try std.testing.expect(h[1] <= n - 1027 and (i == 0 or h[0] > tight.holes()[i - 1][1]));
++    }
++    try std.testing.expectEqual(@as(usize, tight.deleted()), total);
++    const floor = planBudget(f.ids.items, f.text.items, f.ends.items, 32, 1027, 0);
++    try std.testing.expect(floor.deleted() == n - 32 - 1027 and floor.holes_len == 1);
++}
++
++test "kv_noise_gate: short prompts and misaligned byte ends plan nothing" {
++    const ids = [_]u32{ 1, 2, 3 };
++    try std.testing.expectEqual(@as(usize, 0), detectNoise(&ids, "abc", &.{ 1, 2, 3 }, 1, 1027).holes_len);
++    try std.testing.expectEqual(@as(usize, 0), detectNoise(&ids, "abc", &.{ 1, 2 }, 0, 0).holes_len);
++    try std.testing.expectEqual(@as(usize, 0), planBudget(&ids, "abc", &.{ 1, 2, 3 }, 1, 1027, 0).holes_len);
++}
+diff --git a/zig/src/core/prompt_cache_splice.zig b/zig/src/core/prompt_cache_splice.zig
+index 8a5c71883..d226f5800 100644
+--- a/zig/src/core/prompt_cache_splice.zig
++++ b/zig/src/core/prompt_cache_splice.zig
+@@ -147,6 +147,7 @@ fn materialize(
+     s.held += charged;
+     s.counts.kept += 1;
+     s.counts.spliced += 1;
++    if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held); // as after a save: spare only within the room
+     if (!@import("builtin").is_test) {
+         std.log.info("prompt cache: KV splice {d} -> {d} tokens (deleted {d} tokens across {d} span(s))", .{
+             src.at, new_at, src.at - new_at, holes.len,
+@@ -164,6 +165,10 @@ const SpliceFake = struct {
+     splice_calls: usize = 0,
+     last_holes: [splice.max_holes]splice.Hole = undefined,
+     last_holes_len: usize = 0,
++    /// The store's held bytes each time the family hears of them settling (trim) or freeing a state (drop).
++    store: ?*const pc.Store = null,
++    trim_held: u64 = 0,
++    drop_held: u64 = 0,
+ 
+     const State = struct {
+         tokens: []u32,
+@@ -180,6 +185,7 @@ const SpliceFake = struct {
+                 .restore = restoreFn,
+                 .drop = dropFn,
+                 .splice = spliceFn,
++                .trim = trimFn,
+             },
+         };
+     }
+@@ -198,8 +204,14 @@ const SpliceFake = struct {
+ 
+     fn restoreFn(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) anyerror!void {}
+ 
++    fn trimFn(ptr: *anyopaque, _: u64) void {
++        const f: *SpliceFake = @ptrCast(@alignCast(ptr));
++        if (f.store) |s| f.trim_held = s.held;
++    }
++
+     fn dropFn(ptr: *anyopaque, saved: pc.Saved) void {
+         const f: *SpliceFake = @ptrCast(@alignCast(ptr));
++        if (f.store) |s| f.drop_held = s.held;
+         const st: *State = @ptrCast(@alignCast(saved));
+         f.gpa.free(st.tokens);
+         f.gpa.destroy(st);
+@@ -352,3 +364,28 @@ test "prompt_cache_splice: zero-hole test mode routes exact hit through splice([
+     try std.testing.expect(zero_e.saved != orig.saved);
+     try std.testing.expect(zero_e.spliced);
+ }
++
++test "prompt_cache_splice: the family hears settled held bytes after a save, a splice and a drop" {
++    const a = std.testing.allocator;
++    var fake: SpliceFake = .{ .gpa = a };
++    const rules: pc.Rules = .{ .lookahead = 0, .planned = true, .grid = 256, .min_prompt = 0, .splice_min_tail = splice.inkling2_min_tail };
++    var store = pc.Store.init(a, fake.snapshots(), rules, 1024 * 1024);
++    defer store.deinit();
++    fake.store = &store;
++    const prompt = try a.alloc(u32, 4096);
++    defer a.free(prompt);
++    for (prompt, 0..) |*t, i| t.* = @intCast(1000 + i);
++    try std.testing.expect(store.keep(prompt, 3840, prompt.ptr, &.{}, &.{}));
++    try std.testing.expect(store.held == 3840 * 4 and fake.trim_held == store.held);
++    var compacted: std.ArrayList(u32) = .empty;
++    defer compacted.deinit(a);
++    try compacted.appendSlice(a, prompt[0..600]);
++    try compacted.appendSlice(a, prompt[1339..3840]);
++    for (0..200) |i| try compacted.append(a, @intCast(50000 + i));
++    const l = try store.lookupUser(a, compacted.items, @intCast(compacted.items.len), @intCast(compacted.items.len - 2), 0, 0, &.{}, &.{}, &.{});
++    defer a.free(l.marks);
++    store.release(l.entry orelse return error.TestUnexpectedResult);
++    try std.testing.expect(fake.splice_calls == 1 and store.held == (3840 + 3101) * 4 and fake.trim_held == store.held);
++    store.remove(0);
++    try std.testing.expect(store.held == 3101 * 4 and fake.drop_held == store.held);
++}
+diff --git a/zig/src/core/root.zig b/zig/src/core/root.zig
+index 42ed07d07..e34ffa10a 100644
+--- a/zig/src/core/root.zig
++++ b/zig/src/core/root.zig
+@@ -36,6 +36,8 @@ pub const Checkpoint = checkpoint.Checkpoint;
+ pub const checkpoint_host = checkpoint; // the name the engine module (tensorfold.zig) also gives it
+ pub const draft_depth = @import("draft_depth.zig");
+ pub const prompt_tail = @import("prompt_tail.zig");
++pub const kv_noise_gate = @import("kv_noise_gate.zig"); // delete-only KV compaction plans: noise, then oldest middle
++pub const kv_evict_guard = @import("kv_evict_guard.zig"); // a 4 KiB Bloom over evicted identifiers
+ pub const CopyIndex = @import("copy_index.zig").CopyIndex;
+ pub const recurrent_workspace = @import("recurrent_workspace.zig");
+ pub const phase_arena = @import("phase_arena.zig"); // phase-disjoint device buffers sharing one allocation
+@@ -190,6 +192,8 @@ test {
+     _ = frame_rounds;
+     _ = draft_depth;
+     _ = prompt_tail;
++    _ = kv_noise_gate;
++    _ = kv_evict_guard;
+     _ = @import("copy_index.zig");
+     _ = ids_json;
+     _ = pipeline_registry;
+diff --git a/zig/src/families/inkling2/metal/backend.zig b/zig/src/families/inkling2/metal/backend.zig
+index 443ce5f70..b48728ddc 100644
+--- a/zig/src/families/inkling2/metal/backend.zig
++++ b/zig/src/families/inkling2/metal/backend.zig
+@@ -17,6 +17,7 @@ const sample = @import("sample.zig");
+ const be = lanes.backend;
+ const decode_steps = @import("backend_decode.zig");
+ const prof = @import("profile.zig");
++const kv_compress = @import("kv_compress.zig");
+ 
+ pub const DrafterHandle = drafter_snap.Drafter;
+ pub const SavedSnap = drafter_snap.Saved;
+@@ -54,6 +55,10 @@ pub const Metal = struct {
+     verify_gen: u64 = 0,
+     shared_snapshots: bool = false,
+     profile: ?prof.Profiler = null,
++    /// --kv-compress: each stream's evicted-token ledger and guard (empty when off).
++    kv_comp: kv_compress.Manager = .{},
++    /// `/health` memory, sampled on the engine thread at each allocation, splice and release.
++    on_memory: ?policy.MemorySink = null,
+     pub var fail_first_draw_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+ 
+     fn profilingEnabled() !bool {
+@@ -73,7 +78,10 @@ pub const Metal = struct {
+         var ring_state = try flight.Ring.init(gpa, model.device);
+         errdefer ring_state.deinit();
+         const values = try gpa.alloc(f32, model.config.text.unpadded_vocab);
+-        out.* = .{ .gpa = gpa, .model = model, .options = options, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling) .{ .queue = model.queue } else null, .prefill_chunks = prefill_chunks, .prefill_rows = prefill_rows };
++        // Async token flights read the fed token on the GPU; compaction mirrors every fed token on the host.
++        var opts = options;
++        if (opts.kv_compress != .off) opts.gpu_tokens = false;
++        out.* = .{ .gpa = gpa, .model = model, .options = opts, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling) .{ .queue = model.queue } else null, .prefill_chunks = prefill_chunks, .prefill_rows = prefill_rows };
+         return out;
+     }
+ 
+@@ -86,6 +94,7 @@ pub const Metal = struct {
+             self.gpa.destroy(cache.*);
+         }
+         self.caches.deinit(self.gpa);
++        self.kv_comp.deinit(self.gpa);
+         self.scratch.deinit();
+         self.prompt.deinit();
+         self.gpa.free(self.values);
+@@ -100,7 +109,7 @@ pub const Metal = struct {
+     }
+ 
+     pub fn facts(self: *const Metal) lanes.Model {
+-        return .{ .exact_width = st.window_rows, .gpu_tokens = policy.target(self.options.gpu_tokens, self.prepared, self.drafter != null), .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .window_costs = self.costs[0..self.timed], .shared_costs = self.shared[0..self.shared_timed] };
++        return .{ .exact_width = st.window_rows, .gpu_tokens = policy.target(self.options.gpu_tokens, self.prepared, self.drafter != null), .hidden_rows = true, .batch_rows = st.batch_rows, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = self.options.streams, .streams_exact = true, .plain_share = self.options.kv_compress != .off, .window_costs = self.costs[0..self.timed], .shared_costs = self.shared[0..self.shared_timed] };
+     }
+ 
+     fn prepareFn(ptr: *anyopaque, taps: []const u32) !void {
+@@ -154,7 +163,7 @@ pub const Metal = struct {
+     }
+ 
+     pub fn backend(self: *Metal) be.Backend {
+-        return .{ .keep_full_lone = true, .chunk_invariant = self.model.experts.units != null, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
++        return .{ .keep_full_lone = true, .chunk_invariant = self.model.experts.units != null and self.options.kv_compress == .off, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
+     }
+ 
+     fn cast(ptr: *anyopaque) *Metal {
+@@ -296,7 +305,7 @@ pub const Metal = struct {
+         const decode_start = if (self.profile != null) prof.now() else 0;
+         try self.ring.drain();
+         const cache = try self.cacheOf(stream);
+-        if (position != cache.len or cache.pending != null) return error.InvalidInklingPosition;
++        if (position != self.kv_comp.logicalPosOf(stream, cache) or cache.pending != null) return error.InvalidInklingPosition;
+         if (!policy.request(self.options.gpu_tokens, self.prepared, self.drafter != null, stream) or mask.len > 0) {
+             if (self.profile) |*p| p.noteRead();
+             const draw_start = if (self.profile != null) prof.now() else 0;
+@@ -386,11 +395,13 @@ pub const Metal = struct {
+                 }
+             }
+         }
+-        for (caches[0..windows.len], plans[0..windows.len], paths) |cache, plan_, path| {
++        for (windows, caches[0..windows.len], plans[0..windows.len], paths) |w, cache, plan_, path| {
+             if (plan_.needs_rollback) {
+                 try cache.rollback(self.model.queue);
+             } else {
++                try self.kv_comp.reserve(self, w.stream, path.len);
+                 cache.finishCommitPath(path);
++                self.kv_comp.onKeep(self, w, path);
+             }
+         }
+     }
+@@ -408,6 +419,7 @@ pub const Metal = struct {
+         const self = cast(ptr);
+         self.ring.drain() catch |err| if (!builtin.is_test) std.log.err("inkling2_loop flight at release: {s}", .{@errorName(err)});
+         if (self.drafter) |d| d.releasePreopened(stream);
++        self.kv_comp.release(self.gpa, stream);
+         if (self.caches.fetchRemove(stream)) |entry| {
+             const cache = entry.value;
+             if (cache.pending != null) cache.rollback(self.model.queue) catch |err| std.log.err("inkling2_loop rollback at release: {s}", .{@errorName(err)});
+@@ -416,6 +428,12 @@ pub const Metal = struct {
+             self.gpa.destroy(cache);
+             if (self.room) |r| r.fit(r.ctx, self.options.budget - self.held, null, &.{});
+         }
++        self.publishMemory();
++    }
++
++    /// Engine thread only: HTTP threads read the published copy and never touch the device.
++    pub fn publishMemory(self: *Metal) void {
++        if (self.on_memory) |m| m.sample(m.ctx, self.model.device.allocated(), self.held);
+     }
+ 
+     pub fn snapBytes(ptr: *anyopaque, at: u32) u64 {
+@@ -448,7 +466,8 @@ pub const Metal = struct {
+         try self.ring.drain();
+         const stream: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
+         const cache = try self.cacheOf(stream);
+-        if (cache.len != at or cache.pending != null) return error.SnapshotOutOfStep;
++        // A spliced stream's rows no longer are the prompt's prefix, so they are never kept as one.
++        if (cache.len != at or cache.pending != null or self.kv_comp.evictedOf(stream) > 0) return error.SnapshotOutOfStep;
+         if (self.prepared) try self.syncQueue();
+         const snap = try self.gpa.create(SavedSnap);
+         errdefer self.gpa.destroy(snap);
+@@ -457,6 +476,7 @@ pub const Metal = struct {
+         if (self.drafter) |d| {
+             snap.drafter = try d.saveSnap(stream, at, cache.tap, self.tap_gen);
+         }
++        self.publishMemory();
+         return snap;
+     }
+ 
+@@ -468,6 +488,12 @@ pub const Metal = struct {
+         const snap: *SavedSnap = @ptrCast(@alignCast(saved));
+         snap.free();
+         cast(ptr).gpa.destroy(snap);
++        cast(ptr).publishMemory();
++    }
++
++    /// The store calls trim once its held bytes settle after a save or splice: publish them, there is no spare to trim.
++    pub fn snapTrim(ptr: *anyopaque, _: u64) void {
++        cast(ptr).publishMemory();
+     }
+ 
+     pub fn snapSplice(ptr: *anyopaque, saved: *anyopaque, holes: []const [2]u32) anyerror!*anyopaque {
+@@ -499,6 +525,7 @@ pub const Metal = struct {
+             },
+             .dspark => return error.SpliceUnsupportedDrafter,
+         };
++        self.publishMemory();
+         return dst;
+     }
+ };
+diff --git a/zig/src/families/inkling2/metal/backend_decode.zig b/zig/src/families/inkling2/metal/backend_decode.zig
+index a5ef2874c..5be34ddaa 100644
+--- a/zig/src/families/inkling2/metal/backend_decode.zig
++++ b/zig/src/families/inkling2/metal/backend_decode.zig
+@@ -66,7 +66,8 @@ pub fn queue(self: anytype, stream: *lanes.Stream, what: be.Feed, position: u64)
+     const decode_start = started(self);
+     try self.ring.check();
+     const cache = try self.cacheOf(stream);
+-    if (position != cache.len + 1 or cache.pending != null) return error.InvalidInklingPosition;
++    if (position != self.kv_comp.logicalPosOf(stream, cache) + 1 or cache.pending != null) return error.InvalidInklingPosition;
++    try self.kv_comp.beforeDecode(self, stream, cache, 1);
+     if (cache.len + 1 > cache.capacity) return error.Inkling2ContextFull;
+     const pgmd_active = pgmd.enabled() and stream.sampling != null and stream.sampling.?.temperature > 0.0;
+     if (pgmd_active or !policy.request(self.options.gpu_tokens, self.prepared, self.drafter != null, stream)) {
+@@ -91,6 +92,7 @@ pub fn queue(self: anytype, stream: *lanes.Stream, what: be.Feed, position: u64)
+         try fwd.run(self.model, &self.scratch, cache, &.{token}, .{ .taps = taps, .decode = true, .draw = pick, .profile = profiler(self) });
+         if (self.prepared) cache.tap = .{ .buf = self.scratch.taps, .start = @intCast(cache.len), .rows = 1, .gen = generation };
+         cache.len += 1;
++        self.kv_comp.onDecodeCommit(self, stream, &.{token});
+         noteRead(self);
+         const draw_start = started(self);
+         var next = if (gpu_pick) self.scratch.picks.slice(u32, 1)[0] else try self.draw(self.logits(cache), stream.sampling, position, &.{});
+@@ -156,13 +158,15 @@ pub fn verify(self: anytype, windows: []const be.Window, out: []be.Verified) !vo
+         if (w.masks.len != 0 and w.masks.len != rows * words) return error.InvalidInklingMasks;
+         const cache = try self.cacheOf(w.stream);
+         if (cache.pending != null) return error.InklingWindowAlreadyOpen;
++        const at = self.kv_comp.logicalPosOf(w.stream, cache);
+         if (w.parents) |ps| {
+             if (ps.len != rows) return error.UnsupportedInklingWindow;
+             try st.validateParents(ps, depths[total..][0..rows]);
+-            for (w.positions, depths[total..][0..rows]) |p, d| if (p != cache.len + d + 1) return error.InvalidInklingPosition;
++            for (w.positions, depths[total..][0..rows]) |p, d| if (p != at + d + 1) return error.InvalidInklingPosition;
+         } else {
+-            for (w.positions, 0..) |p, r| if (p != cache.len + r + 1) return error.InvalidInklingPosition;
++            for (w.positions, 0..) |p, r| if (p != at + r + 1) return error.InvalidInklingPosition;
+         }
++        try self.kv_comp.beforeDecode(self, w.stream, cache, rows);
+         if (gpuDraws(self, w.stream) and w.masks.len == 0) {
+             for (w.positions, 0..) |p, r| {
+                 draw_ops[total + r] = .{ .how = sample.drawHow(w.stream.sampling, p), .out = .{ .buf = self.scratch.picks, .off = (total + r) * 4 } };
+diff --git a/zig/src/families/inkling2/metal/gpu_tokens_policy.zig b/zig/src/families/inkling2/metal/gpu_tokens_policy.zig
+index ffa8a7030..31cf7eae5 100644
+--- a/zig/src/families/inkling2/metal/gpu_tokens_policy.zig
++++ b/zig/src/families/inkling2/metal/gpu_tokens_policy.zig
+@@ -4,7 +4,22 @@ const cfg = @import("../config.zig");
+ const img = @import("images.zig");
+ const lanes = @import("lanes");
+ 
+-pub const Options = struct { capacity: usize, streams: u32 = 4, budget: u64, images: ?img.Encoder = null, gpu_tokens: bool = false };
++pub const KvCompress = @import("engine_api").KvCompress;
++pub const TokenDecoder = @import("engine_api").KvDecoder;
++/// Engine-thread memory samples for `/health`: Metal's allocated bytes and the state bytes it holds.
++pub const MemorySink = struct { ctx: *anyopaque, sample: *const fn (ctx: *anyopaque, active: u64, held: u64) void };
++
++/// `kv_budget` 0: budget-splice compacts to half the capacity; `kv_decoder` is required when `kv_compress` is on.
++pub const Options = struct {
++    capacity: usize,
++    streams: u32 = 4,
++    budget: u64,
++    images: ?img.Encoder = null,
++    gpu_tokens: bool = false,
++    kv_compress: KvCompress = .off,
++    kv_budget: usize = 0,
++    kv_decoder: ?TokenDecoder = null,
++};
+ 
+ /// Mini's DSpark ABI is fixed: four visit taps in checkpoint order.
+ pub fn validateTaps(c: *const cfg.Config, taps: []const u32) !void {
+diff --git a/zig/src/families/inkling2/metal/kv_compress.zig b/zig/src/families/inkling2/metal/kv_compress.zig
+new file mode 100644
+index 000000000..ea9f21d30
+--- /dev/null
++++ b/zig/src/families/inkling2/metal/kv_compress.zig
+@@ -0,0 +1,393 @@
++//! In-flight delete-only KV compaction of Inkling 2 Mini streams: noise shedding and a fixed physical budget.
++const std = @import("std");
++const lanes = @import("lanes");
++const core = @import("core");
++const gate = core.kv_noise_gate;
++const evict = core.kv_evict_guard;
++const st = @import("state.zig");
++const snapshot = @import("snapshot.zig");
++const policy = @import("gpu_tokens_policy.zig");
++
++pub const min_tail = snapshot.min_splice_tail;
++/// Noise shedding rescans once this many tokens have arrived since the last scan, and before the final chunk.
++const scan_every: usize = 2048;
++/// A raw prompt's suffix the guard checks against evicted identifiers; a chat prompt's final message, up to 512.
++const query_tokens: usize = 192;
++const message_tokens: usize = 512;
++
++/// The system/chat-header prefix kept ahead of every hole: 32..128 tokens, an eighth of the budget past the tail.
++pub fn sinkKeep(budget: usize) usize {
++    return @min(@as(usize, 128), @max(@as(usize, 32), (budget -| min_tail) / 8));
++}
++
++/// One stream's compaction ledger; `live_tokens` mirrors the physical cache, so it never outgrows its capacity.
++pub const StreamState = struct {
++    logical_pos: usize = 0,
++    evicted_noise_tokens: usize = 0,
++    evicted_budget_tokens: usize = 0,
++    splice_count: usize = 0,
++    last_noise_scan: usize = 0,
++    live_tokens: std.ArrayList(u32) = .empty,
++    /// 1 on a live token a splice moved next to an unrelated one, so the guard never glues text across a hole.
++    cut_before: std.ArrayList(u8) = .empty,
++    guard: evict.Guard = .{},
++    verdict: evict.Verdict = .{},
++
++    pub fn evicted(s: *const StreamState) usize {
++        return s.evicted_noise_tokens + s.evicted_budget_tokens;
++    }
++
++    fn reserve(s: *StreamState, gpa: std.mem.Allocator, rows: usize) !void {
++        try s.live_tokens.ensureUnusedCapacity(gpa, rows);
++        try s.cut_before.ensureUnusedCapacity(gpa, rows);
++    }
++
++    /// Mirror rows whose room `reserve` made, so it cannot fail after their physical commit.
++    fn push(s: *StreamState, ids: []const u32) void {
++        s.live_tokens.appendSliceAssumeCapacity(ids);
++        s.cut_before.appendNTimesAssumeCapacity(0, ids.len);
++        s.logical_pos += ids.len;
++    }
++};
++
++/// A window's decoded text, each token's end byte in it and its `cut_before` flags (empty: no cuts).
++pub const Decoded = struct {
++    text: std.ArrayList(u8) = .empty,
++    ends: std.ArrayList(u32) = .empty,
++    cuts: []const u8 = &.{},
++
++    pub fn of(metal: anytype, ids: []const u32, cuts: []const u8) !Decoded {
++        const d = metal.options.kv_decoder orelse return error.Inkling2KvDecoderMissing;
++        var out: Decoded = .{ .cuts = cuts };
++        errdefer out.deinit(metal.gpa);
++        try d.decode(d.ctx, metal.gpa, ids, &out.text, &out.ends);
++        if (out.ends.items.len != ids.len) return error.Inkling2KvDecoderMisaligned;
++        return out;
++    }
++
++    pub fn deinit(d: *Decoded, gpa: std.mem.Allocator) void {
++        d.text.deinit(gpa);
++        d.ends.deinit(gpa);
++    }
++
++    fn start(d: *const Decoded, tok: usize) usize {
++        return if (tok == 0) 0 else d.ends.items[tok - 1];
++    }
++
++    fn cut(d: *const Decoded, tok: usize) bool {
++        return tok < d.cuts.len and d.cuts[tok] != 0;
++    }
++
++    /// Text of tokens `[a, b)`.
++    fn span(d: *const Decoded, a: usize, b: usize) []const u8 {
++        return d.text.items[d.start(a)..d.start(b)];
++    }
++
++    /// `span` widened where a hole edge splits an identifier, never across an earlier splice's cut.
++    fn whole(d: *const Decoded, a: usize, b: usize) []const u8 {
++        const t = d.text.items;
++        var b0 = d.start(a);
++        var b1 = d.start(b);
++        var lo = a;
++        left: while (b0 > 0 and b0 < b1 and evict.idByte(t[b0]) and evict.idByte(t[b0 - 1])) : (b0 -= 1) {
++            while (lo > 0 and d.start(lo) == b0) : (lo -= 1) if (d.cut(lo)) break :left;
++        }
++        var hi = b;
++        right: while (b1 < t.len and b0 < b1 and evict.idByte(t[b1 - 1]) and evict.idByte(t[b1])) : (b1 += 1) {
++            while (hi < d.ends.items.len and d.start(hi) == b1) : (hi += 1) if (d.cut(hi)) break :right;
++        }
++        return t[b0..b1];
++    }
++};
++
++pub const Manager = struct {
++    states: std.AutoHashMapUnmanaged(*lanes.Stream, *StreamState) = .empty,
++
++    pub fn deinit(m: *Manager, gpa: std.mem.Allocator) void {
++        var it = m.states.valueIterator();
++        while (it.next()) |s| free(gpa, s.*);
++        m.states.deinit(gpa);
++    }
++
++    fn free(gpa: std.mem.Allocator, s: *StreamState) void {
++        s.live_tokens.deinit(gpa);
++        s.cut_before.deinit(gpa);
++        gpa.destroy(s);
++    }
++
++    pub fn release(m: *Manager, gpa: std.mem.Allocator, stream: *lanes.Stream) void {
++        if (m.states.fetchRemove(stream)) |e| free(gpa, e.value);
++    }
++
++    pub fn evictedOf(m: *const Manager, stream: *lanes.Stream) usize {
++        const s = m.states.get(stream) orelse return 0;
++        return s.evicted();
++    }
++
++    /// The stream's prompt-and-reply position: physical rows plus every evicted token.
++    pub fn logicalPosOf(m: *const Manager, stream: *lanes.Stream, cache: *const st.Cache) usize {
++        return cache.len + m.evictedOf(stream);
++    }
++
++    pub fn stateOf(m: *Manager, stream: *lanes.Stream) ?*StreamState {
++        return m.states.get(stream);
++    }
++
++    /// A stream's state, seeded with the rows a prompt-cache restore put in its cache.
++    fn open(m: *Manager, gpa: std.mem.Allocator, stream: *lanes.Stream, cache: *const st.Cache) !*StreamState {
++        if (m.states.get(stream)) |s| return s;
++        const s = try gpa.create(StreamState);
++        s.* = .{};
++        errdefer free(gpa, s);
++        try s.reserve(gpa, cache.len);
++        s.push(stream.prompt()[0..cache.len]);
++        try m.states.put(gpa, stream, s);
++        return s;
++    }
++
++    /// Room in the mirror for `rows` before their physical commit, so the mirror update after it cannot fail.
++    pub fn reserve(m: *Manager, metal: anytype, stream: *lanes.Stream, rows: usize) !void {
++        if (metal.options.kv_compress == .off) return;
++        const s = m.states.get(stream) orelse return;
++        try s.reserve(metal.gpa, rows);
++    }
++
++    /// A budget-splice prompt chunk leaves the floor beside it, and a final chunk fits under the budget beside it.
++    pub fn chunkCap(_: *const Manager, metal: anytype, cache: *const st.Cache, end: usize, remaining: usize) usize {
++        if (metal.options.kv_compress != .budget_splice) return end;
++        const budget = targetBudget(metal, cache);
++        const floor = min_tail + sinkKeep(budget);
++        const cap = @min(end, cache.capacity -| floor);
++        return @max(1, if (remaining <= cap) @min(cap, budget -| floor) else cap);
++    }
++
++    /// Before a prompt chunk of `next_end` rows: shed noise, or compact to the budget so the chunk fits.
++    pub fn beforeChunk(m: *Manager, metal: anytype, stream: *lanes.Stream, cache: *st.Cache, next_end: usize, is_final_chunk: bool) !void {
++        const mode = metal.options.kv_compress;
++        if (mode == .off) return;
++        const s = try m.open(metal.gpa, stream, cache);
++        try s.reserve(metal.gpa, next_end);
++        if (mode == .noise_shed) {
++            if (cache.len <= min_tail + 64 or (!is_final_chunk and cache.len -| s.last_noise_scan < scan_every)) return;
++            // The configured window, not this cache's request-sized capacity, so the kept prefix is the same for all.
++            const from = @min(cache.len, @max(sinkKeep(metal.options.capacity), s.last_noise_scan -| (min_tail + 64)));
++            s.last_noise_scan = cache.len;
++            var d = try Decoded.of(metal, s.live_tokens.items[from..], s.cut_before.items[from..]);
++            defer d.deinit(metal.gpa);
++            const plan = gate.detectNoise(s.live_tokens.items[from..], d.text.items, d.ends.items, 0, min_tail);
++            if (plan.holes_len == 0) return;
++            try compact(metal, s, cache, &plan, &plan, from, &d);
++            s.last_noise_scan = cache.len;
++            return;
++        }
++        const budget = targetBudget(metal, cache);
++        const floor = min_tail + sinkKeep(budget);
++        if (is_final_chunk) {
++            if (cache.len + next_end > budget) try toBudget(metal, s, cache, @max(floor, budget -| next_end));
++        } else if (cache.len + next_end > cache.capacity) {
++            try toBudget(metal, s, cache, @max(floor, @min(budget, cache.capacity -| next_end)));
++        }
++        if (cache.len + next_end > cache.capacity) return error.Inkling2ContextFull;
++    }
++
++    /// After a prompt chunk: mirror its ids; at the prompt's end check the final message against evicted text.
++    pub fn afterChunk(m: *Manager, metal: anytype, stream: *lanes.Stream, cache: *const st.Cache, fed_ids: []const u32, is_final_chunk: bool) !void {
++        if (metal.options.kv_compress == .off) {
++            if (is_final_chunk) metal.publishMemory();
++            return;
++        }
++        const s = m.states.get(stream) orelse return error.UnknownInklingStream;
++        s.push(fed_ids);
++        std.debug.assert(s.live_tokens.items.len == cache.len and s.logical_pos == cache.len + s.evicted());
++        if (!is_final_chunk) return;
++        const ids = s.live_tokens.items;
++        const starts = stream.message_starts;
++        const back = if (starts.len > 0) @min(message_tokens, s.logical_pos -| starts[starts.len - 1]) else query_tokens;
++        var d = try Decoded.of(metal, ids[ids.len -| back..], &.{});
++        defer d.deinit(metal.gpa);
++        s.verdict = s.guard.queryText(finalQuery(d.text.items, starts.len == 0));
++        telemetry(metal, cache, s.logical_pos, s);
++        metal.publishMemory();
++    }
++
++    /// Before a decode forward of `rows`: reserve the mirror; budget-splice compacts when the cache would overflow.
++    pub fn beforeDecode(m: *Manager, metal: anytype, stream: *lanes.Stream, cache: *st.Cache, rows: usize) !void {
++        if (metal.options.kv_compress == .off) return;
++        const s = m.states.get(stream) orelse return error.UnknownInklingStream;
++        try s.reserve(metal.gpa, rows);
++        if (metal.options.kv_compress != .budget_splice or cache.len + rows <= cache.capacity) return;
++        const budget = targetBudget(metal, cache);
++        try toBudget(metal, s, cache, @max(min_tail + sinkKeep(budget), @min(budget, cache.capacity -| rows)));
++        if (cache.len + rows > cache.capacity) return error.Inkling2ContextFull;
++    }
++
++    /// Committed decode rows join the mirror (room reserved before the forward), so it stays in step with `cache.len`.
++    pub fn onDecodeCommit(m: *Manager, metal: anytype, stream: *lanes.Stream, tokens: []const u32) void {
++        if (metal.options.kv_compress == .off) return;
++        const s = m.states.get(stream) orelse return;
++        s.push(tokens);
++    }
++
++    /// A kept verify window's path rows: row 0 is the pending token, row r the r-th draft.
++    pub fn onKeep(m: *Manager, metal: anytype, w: lanes.backend.Window, path: []const u32) void {
++        if (metal.options.kv_compress == .off) return;
++        var ids: [st.window_rows]u32 = undefined;
++        for (path, ids[0..path.len]) |r, *id| id.* = if (r == 0) w.pending else w.tokens[r - 1];
++        m.onDecodeCommit(metal, w.stream, ids[0..path.len]);
++    }
++};
++
++pub fn targetBudget(metal: anytype, cache: *const st.Cache) usize {
++    return budgetOf(metal.options.kv_budget, cache.capacity);
++}
++
++/// The rows budget-splice compacts to: `kv_budget`, or (0) half the capacity, at least the tail and a full sink.
++pub fn budgetOf(kv_budget: usize, capacity: usize) usize {
++    return if (kv_budget > 0) kv_budget else @max(min_tail + 128, capacity / 2);
++}
++
++/// Noise spans first, then the oldest middle, until at most `target` rows remain.
++fn toBudget(metal: anytype, s: *StreamState, cache: *st.Cache, target: usize) !void {
++    if (cache.len <= target) return;
++    const ids = s.live_tokens.items;
++    var d = try Decoded.of(metal, ids, s.cut_before.items);
++    defer d.deinit(metal.gpa);
++    const sink = sinkKeep(targetBudget(metal, cache));
++    const noise = gate.detectNoise(ids, d.text.items, d.ends.items, sink, min_tail);
++    const plan = gate.budgetFrom(&noise, ids.len, sink, min_tail, target);
++    if (plan.holes_len > 0) try compact(metal, s, cache, &plan, &noise, 0, &d);
++}
++
++/// Splice the live cache through the zero-RoPE snapshot path, then index what left and drop it from the mirror.
++pub fn compact(metal: anytype, s: *StreamState, cache: *st.Cache, plan: *const gate.Plan, noise: *const gate.Plan, from: usize, d: *const Decoded) !void {
++    var holes: [gate.max_holes]gate.Hole = undefined;
++    for (plan.holes(), holes[0..plan.holes_len]) |h, *out| out.* = .{ h[0] + @as(u32, @intCast(from)), h[1] + @as(u32, @intCast(from)) };
++    const hs = holes[0..plan.holes_len];
++    const device = metal.model.device;
++    const queue = metal.model.queue;
++    {
++        var src = try snapshot.save(device, queue, cache);
++        defer src.free();
++        var dst = try snapshot.splice(device, queue, &metal.model.weight_plan, &src, hs);
++        defer dst.free();
++        metal.publishMemory();
++        const prev_len = cache.len;
++        cache.len = 0;
++        errdefer cache.len = prev_len;
++        try snapshot.restore(cache, queue, &dst);
++        cache.tap = .{};
++        cache.fill_tap = .{};
++    }
++    metal.publishMemory();
++    indexSegments(&s.guard, plan, noise, d);
++    const live = s.live_tokens.items;
++    const cuts = s.cut_before.items;
++    var w: usize = hs[0][0];
++    for (hs, 0..) |h, i| {
++        const next = if (i + 1 < hs.len) hs[i + 1][0] else live.len;
++        std.mem.copyForwards(u32, live[w..], live[h[1]..next]);
++        std.mem.copyForwards(u8, cuts[w..], cuts[h[1]..next]);
++        if (next > h[1]) cuts[w] = 1;
++        w += next - h[1];
++    }
++    s.live_tokens.shrinkRetainingCapacity(w);
++    s.cut_before.shrinkRetainingCapacity(w);
++    s.evicted_noise_tokens += plan.deleted_noise;
++    s.evicted_budget_tokens += plan.deleted_budget;
++    s.splice_count += 1;
++    std.debug.assert(s.live_tokens.items.len == cache.len and s.cut_before.items.len == cache.len);
++}
++
++/// Each hole's noise and clean stretches go into the guard apart, so a merged hole still fails closed on clean text.
++pub fn indexSegments(g: *evict.Guard, plan: *const gate.Plan, noise: *const gate.Plan, d: *const Decoded) void {
++    const nh = noise.holes();
++    var k: usize = 0;
++    for (plan.holes()) |h| {
++        var x: usize = h[0];
++        while (k < nh.len and nh[k][1] <= h[0]) k += 1;
++        while (k < nh.len and nh[k][1] <= h[1]) : (k += 1) {
++            if (nh[k][0] > x) record(g, d, x, nh[k][0], false);
++            record(g, d, nh[k][0], nh[k][1], true);
++            x = nh[k][1];
++        }
++        if (x < h[1]) record(g, d, x, h[1], false);
++    }
++}
++
++/// Tokens `[x, y)` indexed per stretch between earlier cuts; any clean stretch with no identifier fails closed.
++fn record(g: *evict.Guard, d: *const Decoded, x: usize, y: usize, is_noise: bool) void {
++    var a = x;
++    for (x + 1..y + 1) |t| if (t == y or d.cut(t)) {
++        g.recordEvictedSpan(if (is_noise) d.span(a, t) else d.whole(a, t), t - a, is_noise);
++        a = t;
++    };
++}
++
++/// The final message's last paragraph (12+ bytes) or the whole message; `find_turn` seeks the last user marker.
++pub fn finalQuery(text: []u8, find_turn: bool) []const u8 {
++    const marker = "<|message_user|>";
++    const turn = if (!find_turn) text else if (std.mem.lastIndexOf(u8, text, marker)) |i| text[i + marker.len ..] else text;
++    const body = std.mem.trim(u8, stripTemplate(turn), " \t\r\n");
++    const para = if (std.mem.lastIndexOf(u8, body, "\n\n")) |i| std.mem.trim(u8, body[i + 2 ..], " \t\r\n") else body;
++    return if (para.len >= 12) para else body;
++}
++
++/// Drops `<|...|>` markers and a role word right after one that ends its line or meets the next marker.
++pub fn stripTemplate(text: []u8) []const u8 {
++    const roles = [_][]const u8{ "system", "user", "assistant", "model", "tool", "developer" };
++    var w: usize = 0;
++    var i: usize = 0;
++    while (i < text.len) {
++        const close = if (std.mem.startsWith(u8, text[i..], "<|")) std.mem.indexOfPos(u8, text, i + 2, "|>") else null;
++        if (close) |e| {
++            i = e + 2;
++            for (roles) |r| if (std.mem.startsWith(u8, text[i..], r) and roleEnds(text[i + r.len ..])) {
++                i += r.len;
++                break;
++            };
++            text[w] = ' ';
++        } else {
++            text[w] = text[i];
++            i += 1;
++        }
++        w += 1;
++    }
++    return text[0..w];
++}
++fn roleEnds(rest: []const u8) bool {
++    return rest.len == 0 or rest[0] == '\n' or rest[0] == '\r' or std.mem.startsWith(u8, rest, "<|");
++}
++
++fn modeName(mode: policy.KvCompress) []const u8 {
++    return switch (mode) {
++        .off => "off",
++        .noise_shed => "noise-shed",
++        .budget_splice => "budget-splice",
++    };
++}
++
++fn telemetry(metal: anytype, cache: *const st.Cache, logical: usize, s: ?*const StreamState) void {
++    const row: u64 = 2 * st.kv_width * 2;
++    const v = if (s) |x| x.verdict else evict.Verdict{};
++    std.log.info("kv_compress_telemetry {{\"mode\":\"{s}\",\"logical_tokens\":{d},\"physical_kv_tokens\":{d},\"cache_capacity\":{d},\"global_kv_bytes\":{d},\"active_global_kv_bytes\":{d},\"sliding_kv_bytes\":{d},\"active_sliding_kv_bytes\":{d},\"total_kv_bytes\":{d},\"active_snapshot_bytes\":{d},\"metal_allocated_bytes\":{d},\"evicted_noise_tokens\":{d},\"evicted_budget_tokens\":{d},\"splice_count\":{d},\"evict_guard_hit\":{},\"evict_guard_saturated\":{},\"evict_guard_unindexed\":{},\"evict_guard_reason\":\"{s}\",\"evict_guard_bytes\":{d}}}", .{
++        modeName(metal.options.kv_compress),
++        logical,
++        cache.len,
++        cache.capacity,
++        8 * st.globalSlots(cache.capacity) * row,
++        8 * cache.len * row,
++        40 * st.sliding_ring * row,
++        40 * @as(u64, @min(cache.len, st.sliding_window - 1)) * row,
++        st.kvBytes(cache.capacity),
++        snapshot.bytes(cache.len),
++        metal.model.device.allocated(),
++        if (s) |x| x.evicted_noise_tokens else 0,
++        if (s) |x| x.evicted_budget_tokens else 0,
++        if (s) |x| x.splice_count else 0,
++        v.hit,
++        v.saturated,
++        v.unindexed,
++        @tagName(v.reason),
++        @as(usize, @sizeOf(evict.Guard)),
++    });
++}
+diff --git a/zig/src/families/inkling2/metal/kv_compress_test.zig b/zig/src/families/inkling2/metal/kv_compress_test.zig
+new file mode 100644
+index 000000000..5bf3dd691
+--- /dev/null
++++ b/zig/src/families/inkling2/metal/kv_compress_test.zig
+@@ -0,0 +1,377 @@
++//! Tests for kv_compress.zig: GPU splices through a fake engine whose decoder maps ids to known text.
++const std = @import("std");
++const lanes = @import("lanes");
++const core = @import("core");
++const gate = core.kv_noise_gate;
++const evict = core.kv_evict_guard;
++const st = @import("state.zig");
++const snapshot = @import("snapshot.zig");
++const policy = @import("gpu_tokens_policy.zig");
++const kc = @import("kv_compress.zig");
++const Manager = kc.Manager;
++const Decoded = kc.Decoded;
++const min_tail = kc.min_tail;
++const sinkKeep = kc.sinkKeep;
++const targetBudget = kc.targetBudget;
++const indexSegments = kc.indexSegments;
++const finalQuery = kc.finalQuery;
++const stripTemplate = kc.stripTemplate;
++
++const Fake = struct {
++    const mtl = @import("metal");
++    gpa: std.mem.Allocator,
++    model: struct { device: mtl.Device, queue: mtl.Queue, weight_plan: @import("../plan.zig").Plan },
++    options: policy.Options,
++    published: usize = 0,
++
++    /// Ids decode by range: `noise_base` three base64 bytes, `punct_base` "!? ", `word_base` `words`, else "w{d} ".
++    const noise_base: u32 = 1 << 30;
++    const punct_base: u32 = 1 << 29;
++    const word_base: u32 = 1 << 28;
++    const words = [_][]const u8{ "keep", " old", "\n", "alpine", "router", " " };
++    var unused_ctx: u8 = 0;
++    fn keep(_: *anyopaque) void {}
++    fn decode(_: *anyopaque, a: std.mem.Allocator, ids: []const u32, text: *std.ArrayList(u8), ends: *std.ArrayList(u32)) anyerror!void {
++        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++        for (ids) |id| {
++            if (id >= noise_base) {
++                const h = std.hash.Wyhash.hash(7, std.mem.asBytes(&id));
++                for (0..3) |k| try text.append(a, alphabet[(h >> @intCast(k * 6)) & 63]);
++            } else if (id >= punct_base) {
++                try text.appendSlice(a, "!? ");
++            } else if (id >= word_base) try text.appendSlice(a, words[id - word_base]) else try text.print(a, "w{d} ", .{id});
++            try ends.append(a, @intCast(text.items.len));
++        }
++    }
++
++    fn init(capacity: usize, mode: policy.KvCompress, budget: usize) !Fake {
++        const device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer device.deinit();
++        return .{ .gpa = std.testing.allocator, .model = .{ .device = device, .queue = try device.queue(), .weight_plan = snapshot.miniTestPlan() }, .options = .{
++            .capacity = capacity,
++            .budget = 0,
++            .kv_compress = mode,
++            .kv_budget = budget,
++            .kv_decoder = .{ .ctx = &unused_ctx, .decode = decode, .deinit = keep },
++        } };
++    }
++
++    fn deinit(f: *Fake) void {
++        f.model.queue.deinit();
++        f.model.device.deinit();
++    }
++
++    pub fn publishMemory(f: *Fake) void {
++        f.published += 1;
++    }
++
++    /// Prefill like `prefill.feedChunk`, without a forward: compaction only moves rows, so their values do not matter.
++    fn prefill(f: *Fake, m: *Manager, stream: *lanes.Stream, cache: *st.Cache, ids: []const u32, rows: usize) !void {
++        var at: usize = 0;
++        while (at < ids.len) {
++            const end = m.chunkCap(f, cache, @min(rows, ids.len - at), ids.len - at);
++            const final = at + end == ids.len;
++            try m.beforeChunk(f, stream, cache, end, final);
++            try std.testing.expect(cache.len + end <= cache.capacity);
++            cache.len += end;
++            try m.afterChunk(f, stream, cache, ids[at..][0..end], final);
++            at += end;
++            const s = m.stateOf(stream).?;
++            try std.testing.expect(s.live_tokens.items.len == cache.len and s.logical_pos == at);
++        }
++        if (f.options.kv_compress == .budget_splice) try std.testing.expect(cache.len <= targetBudget(f, cache));
++    }
++};
++
++fn testStream() lanes.Stream {
++    var stream: lanes.Stream = undefined;
++    stream.message_starts = &.{};
++    return stream;
++}
++
++test "kv_compress: budget-splice rolls a long prompt through a fixed cache and keeps sink, tail and logical positions" {
++    var f = try Fake.init(3072, .budget_splice, 2048);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var m: Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var stream = testStream();
++    var ids: [8192]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    ids[ids.len - 3] = 300;
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    const s = m.stateOf(&stream).?;
++    try std.testing.expect(cache.len <= 2048 and s.splice_count >= 2 and s.evicted_noise_tokens == 0 and f.published > 0);
++    try std.testing.expectEqual(ids.len, cache.len + s.evicted());
++    try std.testing.expectEqual(ids.len, m.logicalPosOf(&stream, &cache));
++    const sink = sinkKeep(2048);
++    try std.testing.expectEqual(@as(usize, 127), sink);
++    try std.testing.expectEqualSlices(u32, ids[0..sink], s.live_tokens.items[0..sink]);
++    try std.testing.expectEqualSlices(u32, ids[ids.len - min_tail ..], s.live_tokens.items[s.live_tokens.items.len - min_tail ..]);
++    // ~6K evicted ids pass the 50% fuse, so the hit fails closed as saturated while still matching w300.
++    try std.testing.expect(s.verdict.hit and s.verdict.matched > 0 and s.guard.saturated == (s.verdict.reason == .saturated_fail_closed));
++    for (0..1200) |i| {
++        try m.beforeDecode(&f, &stream, &cache, 1);
++        cache.len += 1;
++        m.onDecodeCommit(&f, &stream, &.{@intCast(20000 + i)});
++        try std.testing.expect(cache.len <= cache.capacity and s.live_tokens.items.len == cache.len);
++    }
++    try std.testing.expectEqual(ids.len + 1200, m.logicalPosOf(&stream, &cache));
++    try std.testing.expectEqual(@as(u32, 21199), s.live_tokens.items[s.live_tokens.items.len - 1]);
++    m.release(std.testing.allocator, &stream);
++    try std.testing.expectEqual(@as(usize, 0), m.evictedOf(&stream));
++}
++
++test "kv_compress: budget-splice ends every prompt at or under its budget, at 256- and 1024-row chunks" {
++    const Case = struct { prompt: usize, capacity: usize, budget: usize, rows: usize };
++    const cases = [_]Case{
++        .{ .prompt = 4352, .capacity = 4096, .budget = 2048, .rows = 256 },
++        .{ .prompt = 4096, .capacity = 4096, .budget = 1091, .rows = 256 },
++        .{ .prompt = 4096, .capacity = 4096, .budget = 1091, .rows = 1024 },
++        .{ .prompt = 6000, .capacity = 2048, .budget = 0, .rows = 1024 },
++    };
++    const ids = try std.testing.allocator.alloc(u32, 6000);
++    defer std.testing.allocator.free(ids);
++    for (ids, 0..) |*id, i| id.* = @intCast(i);
++    for (cases) |c| {
++        var f = try Fake.init(c.capacity, .budget_splice, c.budget);
++        defer f.deinit();
++        var cache = try st.Cache.init(f.model.device, c.capacity, &f.model.weight_plan);
++        defer cache.deinit();
++        var m: Manager = .{};
++        defer m.deinit(std.testing.allocator);
++        var stream = testStream();
++        try f.prefill(&m, &stream, &cache, ids[0..c.prompt], c.rows);
++        try std.testing.expectEqual(c.prompt, m.logicalPosOf(&stream, &cache));
++        try std.testing.expectEqualSlices(u32, ids[c.prompt - min_tail .. c.prompt], m.stateOf(&stream).?.live_tokens.items[cache.len - min_tail ..]);
++    }
++}
++
++test "kv_compress: one-row decode only splices once the fixed cache is full" {
++    var f = try Fake.init(2048, .budget_splice, 1091);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 2048, &f.model.weight_plan);
++    defer cache.deinit();
++    var m: Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var stream = testStream();
++    var ids: [1500]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    const s = m.stateOf(&stream).?;
++    const splices = s.splice_count;
++    while (cache.len < cache.capacity) {
++        try m.beforeDecode(&f, &stream, &cache, 1);
++        try std.testing.expectEqual(splices, s.splice_count);
++        cache.len += 1;
++        m.onDecodeCommit(&f, &stream, &.{7});
++    }
++    try m.beforeDecode(&f, &stream, &cache, 1);
++    try std.testing.expect(s.splice_count == splices + 1 and cache.len <= 1091);
++}
++
++test "kv_compress: a clean unindexable stretch merged into a budget hole beside noise still fails closed" {
++    var f = try Fake.init(3072, .budget_splice, 2048);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var m: Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var stream = testStream();
++    var ids: [4096]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    for (ids[127..191]) |*id| id.* += Fake.punct_base;
++    for (ids[191..491]) |*id| id.* += Fake.noise_base;
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    const s = m.stateOf(&stream).?;
++    try std.testing.expect(s.evicted_noise_tokens >= 290 and s.evicted_budget_tokens > 0);
++    try std.testing.expect(s.guard.unindexed_non_noise_evicted and s.verdict.hit and s.verdict.reason == .unindexed_fail_closed);
++}
++
++test "kv_compress: noise-shed splices only the noise blob and leaves clean prompts untouched" {
++    var f = try Fake.init(8192, .noise_shed, 0);
++    defer f.deinit();
++    var m: Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var ids: [4096]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    {
++        var cache = try st.Cache.init(f.model.device, 8192, &f.model.weight_plan);
++        defer cache.deinit();
++        var clean = testStream();
++        try f.prefill(&m, &clean, &cache, &ids, 256);
++        const s = m.stateOf(&clean).?;
++        try std.testing.expect(s.splice_count == 0 and s.evicted() == 0 and cache.len == ids.len);
++        try std.testing.expect(!s.verdict.hit and s.verdict.reason == .clean);
++        m.release(std.testing.allocator, &clean);
++    }
++    for (ids[1000..1300]) |*id| id.* += Fake.noise_base;
++    var cache = try st.Cache.init(f.model.device, 8192, &f.model.weight_plan);
++    defer cache.deinit();
++    var noisy = testStream();
++    try f.prefill(&m, &noisy, &cache, &ids, 256);
++    const s = m.stateOf(&noisy).?;
++    try std.testing.expect(s.splice_count == 1 and s.evicted_budget_tokens == 0);
++    try std.testing.expect(s.evicted_noise_tokens >= 290 and s.evicted_noise_tokens <= 300);
++    for (s.live_tokens.items) |id| try std.testing.expect(id < Fake.noise_base or id == ids[1000] or id == ids[1299]);
++    try std.testing.expectEqualSlices(u32, ids[0..1000], s.live_tokens.items[0..1000]);
++    try std.testing.expectEqual(ids.len, cache.len + s.evicted());
++}
++
++test "kv_compress: the query suffix drops template markers and only role words that end a header" {
++    var text = "<|message_user|>user\nWhere is amber_falcon?<|message_model|>assistant".*;
++    try std.testing.expectEqualStrings(" \nWhere is amber_falcon? ", stripTemplate(&text));
++    var q = "<|message_user|><|content_text|>model? where is amber_falcon?<|end_message|>".*;
++    try std.testing.expectEqualStrings("model? where is amber_falcon?", finalQuery(&q, false));
++    var spoken = "<|content_text|>user names amber_falcon".*;
++    try std.testing.expectEqualStrings(" user names amber_falcon", stripTemplate(&spoken));
++}
++
++test "kv_compress: the guard query is the final user turn's last paragraph" {
++    const head = "<|message_user|><|content_text|>Old turn names alpha_key.<|end_message|><|message_model|><|content_text|>ok";
++    const open_turn = "<|end_message|><|message_user|><|content_text|>";
++    const close_turn = "<|end_message|><|message_model|><|content_text|>";
++    var long = (head ++ open_turn ++ "Body text about delta_doc.\n\nWhat is the vault code for amber_falcon?" ++ close_turn).*;
++    try std.testing.expectEqualStrings("What is the vault code for amber_falcon?", finalQuery(&long, true));
++    var short = (head ++ open_turn ++ "Body names amber_falcon.\n\nWhy?" ++ close_turn).*;
++    try std.testing.expectEqualStrings("Body names amber_falcon.\n\nWhy?", finalQuery(&short, true));
++    var bare = "plain prompt without markers about amber_falcon".*;
++    try std.testing.expectEqualStrings("plain prompt without markers about amber_falcon", finalQuery(&bare, true));
++    var literal = (open_turn ++ "Explain the <|message_user|> marker and amber_falcon" ++ close_turn).*;
++    const from_start = finalQuery(&literal, false);
++    try std.testing.expect(std.mem.startsWith(u8, from_start, "Explain the") and std.mem.endsWith(u8, from_start, "amber_falcon"));
++}
++
++test "kv_compress: an identifier cut across two clean evictions is indexed whole" {
++    const a = std.testing.allocator;
++    var g: evict.Guard = .{};
++    const none: gate.Plan = .{};
++    var hole: gate.Plan = .{ .holes_len = 1, .deleted_budget = 1 };
++    hole.holes_buf[0] = .{ 1, 2 };
++    hole.kinds_buf[0] = .budget;
++    var first: Decoded = .{};
++    defer first.deinit(a);
++    try first.text.appendSlice(a, "keep alpinerouter tail");
++    try first.ends.appendSlice(a, &.{ 5, 11, 17, 22 }); // "keep ", "alpine", "router", " tail": "alpine" leaves first
++    indexSegments(&g, &hole, &none, &first);
++    var second: Decoded = .{};
++    defer second.deinit(a);
++    try second.text.appendSlice(a, "keep router tail");
++    try second.ends.appendSlice(a, &.{ 5, 11, 16 });
++    indexSegments(&g, &hole, &none, &second);
++    try std.testing.expect(g.queryText("alpinerouter").hit and !g.queryText("keep").hit);
++}
++
++/// Splice 1 drops " old\n" from "keep old\nalpinerouter ...", then splice 2 drops `second`; returns the guard.
++fn glued(second: gate.Hole) !evict.Guard {
++    var f = try Fake.init(2048, .budget_splice, 0);
++    defer f.deinit();
++    const a = std.testing.allocator;
++    var cache = try st.Cache.init(f.model.device, 2048, &f.model.weight_plan);
++    defer cache.deinit();
++    var s: kc.StreamState = .{};
++    defer s.live_tokens.deinit(a);
++    defer s.cut_before.deinit(a);
++    for (0..Fake.words.len) |i| try s.live_tokens.append(a, Fake.word_base + @as(u32, @intCast(i)));
++    for (0..1100) |i| try s.live_tokens.append(a, @intCast(i));
++    try s.cut_before.appendNTimes(a, 0, s.live_tokens.items.len);
++    cache.len = s.live_tokens.items.len;
++    const none: gate.Plan = .{};
++    for ([_]gate.Hole{ .{ 1, 3 }, second }) |h| {
++        var plan: gate.Plan = .{ .holes_len = 1, .deleted_budget = h[1] - h[0] };
++        plan.holes_buf[0] = h;
++        plan.kinds_buf[0] = .budget;
++        var d = try Decoded.of(&f, s.live_tokens.items, s.cut_before.items);
++        defer d.deinit(a);
++        try kc.compact(&f, &s, &cache, &plan, &none, 0, &d);
++    }
++    try std.testing.expect(s.cut_before.items.len == cache.len and s.cut_before.items[second[0]] == 1);
++    return s.guard;
++}
++
++test "kv_compress: text a past splice glued together is never indexed as one word" {
++    for ([_]gate.Hole{ .{ 1, 3 }, .{ 0, 3 } }) |second| {
++        const g = try glued(second);
++        const v = g.queryText("alpinerouter");
++        try std.testing.expect(v.hit and v.reason == .bloom_hit);
++        try std.testing.expect(!g.queryText("keepalpinerouter").hit);
++        try std.testing.expectEqual(second[0] == 0, g.queryText("keep").hit);
++    }
++}
++
++test "kv_compress: noise-shed keeps the configured window's sink whatever capacity a request's cache got" {
++    var ids: [1500]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    for (ids[64..400]) |*id| id.* += Fake.noise_base;
++    var kept: [2][]u32 = undefined;
++    for ([_]usize{ 1536, 1552 }, 0..) |capacity, run| {
++        var f = try Fake.init(4096, .noise_shed, 0);
++        defer f.deinit();
++        var cache = try st.Cache.init(f.model.device, capacity, &f.model.weight_plan);
++        defer cache.deinit();
++        var m: Manager = .{};
++        defer m.deinit(std.testing.allocator);
++        var stream = testStream();
++        try f.prefill(&m, &stream, &cache, &ids, 256);
++        const s = m.stateOf(&stream).?;
++        try std.testing.expect(s.splice_count >= 1);
++        try std.testing.expectEqualSlices(u32, ids[0..sinkKeep(4096)], s.live_tokens.items[0..sinkKeep(4096)]);
++        kept[run] = try std.testing.allocator.dupe(u32, s.live_tokens.items);
++    }
++    defer for (kept) |k| std.testing.allocator.free(k);
++    try std.testing.expectEqualSlices(u32, kept[0], kept[1]);
++}
++
++test "kv_compress: noise-shed caches take exactly their rows, so two 4096-row streams fit a two-cache budget" {
++    const rows = @import("prefill.zig").cacheRows;
++    const two = 2 * st.cacheBytes(4096);
++    const shed: policy.Options = .{ .capacity = 4096, .budget = two, .kv_compress = .noise_shed };
++    try std.testing.expect(rows(shed, 0, 4096) == 4096 and rows(shed, st.cacheBytes(4096), 4096) == 4096);
++    const off: policy.Options = .{ .capacity = 4096, .budget = two, .kv_compress = .off };
++    try std.testing.expectEqual(@as(usize, 4096 + st.window_rows), rows(off, 0, 4096));
++    try std.testing.expect(st.cacheBytes(rows(off, 0, 4096)) + st.cacheBytes(4096) > two);
++    const fixed: policy.Options = .{ .capacity = 4096, .budget = two, .kv_compress = .budget_splice };
++    try std.testing.expectEqual(@as(usize, 4096), rows(fixed, 0, 10));
++}
++
++test "kv_compress: noise-shed decodes one row at a time to the last row of an exact 4032 + 64 cache" {
++    var f = try Fake.init(4096, .noise_shed, 0);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 4032 + 64, &f.model.weight_plan);
++    defer cache.deinit();
++    var m: Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var stream = testStream();
++    var ids: [4032]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    for (0..64) |i| {
++        try m.beforeDecode(&f, &stream, &cache, 1);
++        try cache.beginStage(1);
++        cache.finishCommitPath(&.{0});
++        m.onDecodeCommit(&f, &stream, &.{@intCast(9000 + i)});
++    }
++    try std.testing.expect(cache.len == cache.capacity and m.logicalPosOf(&stream, &cache) == 4096);
++    try std.testing.expectError(error.Inkling2CacheTransaction, cache.beginStage(1));
++}
++
++test "kv_compress: a clean stretch past an earlier cut with no identifier still fails closed" {
++    const a = std.testing.allocator;
++    const none: gate.Plan = .{};
++    var hole: gate.Plan = .{ .holes_len = 1, .deleted_budget = 2 };
++    hole.holes_buf[0] = .{ 0, 2 };
++    hole.kinds_buf[0] = .budget;
++    for ([_][]const u8{ &.{ 0, 1, 0 }, &.{ 0, 0, 0 } }) |cuts| {
++        var d: Decoded = .{ .cuts = cuts };
++        defer d.deinit(a);
++        try d.text.appendSlice(a, "keep !!! tail");
++        try d.ends.appendSlice(a, &.{ 4, 8, 13 }); // "keep", " !!!", " tail": a cut before " !!!" when cuts[1] is set
++        var g: evict.Guard = .{};
++        indexSegments(&g, &hole, &none, &d);
++        const split = cuts[1] != 0;
++        try std.testing.expect(g.unindexed_non_noise_evicted == split and g.queryText("keep").hit);
++        const v = g.queryText("unrelated");
++        try std.testing.expect(v.hit == split and v.reason == if (split) evict.Reason.unindexed_fail_closed else evict.Reason.clean);
++    }
++}
+diff --git a/zig/src/families/inkling2/metal/prefill.zig b/zig/src/families/inkling2/metal/prefill.zig
+index 374f756c9..4fcd54d4f 100644
+--- a/zig/src/families/inkling2/metal/prefill.zig
++++ b/zig/src/families/inkling2/metal/prefill.zig
+@@ -9,13 +9,14 @@ const SavedSnap = @import("drafter_snap.zig").Saved;
+ 
+ pub fn feed(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !void {
+     // TF_INKLING2_PREFILL_CHUNKS=1 keeps main's queued chunks with stable inputs, as it is on main.
+-    if (self.prefill_chunks) return @import("prefill_feed.zig").feed(self, cache, ids, stream, pictures);
++    if (self.prefill_chunks and self.options.kv_compress == .off) return @import("prefill_feed.zig").feed(self, cache, ids, stream, pictures);
+     var at: usize = 0;
+     while (at < ids.len) at += try feedChunk(self, cache, ids[at..], stream, pictures, 0);
+ }
+ 
+ pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows, cap: u32) !usize {
+-    const base = cache.len;
++    // The prompt position: rows in the cache plus any --kv-compress eviction.
++    const base = if (stream) |sm| self.kv_comp.logicalPosOf(sm, cache) else cache.len;
+     if (stream) |sm| std.debug.assert(sm.prompt().len >= base + ids.len);
+     var end: usize = @min(ids.len, if (cap > 0) @min(self.prefill_rows, cap) else self.prefill_rows);
+     if (stream) |sm| {
+@@ -27,6 +28,9 @@ pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*la
+             end = x - base;
+         };
+     }
++    if (stream != null) end = self.kv_comp.chunkCap(self, cache, end, ids.len);
++    const final = if (stream) |sm| base + end == sm.prompt().len else false;
++    if (stream) |sm| try self.kv_comp.beforeChunk(self, sm, cache, end, final);
+     const s = if (end > st.batch_rows) &self.prompt else &self.scratch;
+     if (s == &self.scratch) _ = self.nextVerifyGeneration();
+     const capture = self.prepared and stream != null;
+@@ -46,7 +50,7 @@ pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*la
+         }, @intCast(cache.len)) else {
+             cache.fill_tap = .{ .buf = s.taps, .start = @intCast(base), .rows = end, .gen = self.tap_gen };
+         }
+-        if (base + end == stream.?.prompt().len) {
++        if (final) {
+             if (cache.last_tap == null) {
+                 cache.last_tap = try self.model.device.buffer(st.feature_row_bytes, mtl.ResourceOptions.shared);
+                 if (cache.follow) |f| f.join(f.ctx, cache.last_tap.?);
+@@ -58,20 +62,28 @@ pub fn feedChunk(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*la
+     }
+     cache.len += end;
+     if (stream) |sm| {
++        try self.kv_comp.afterChunk(self, sm, cache, ids[0..end], final);
+         lanes.prefill_widths.completed(self.gpa, sm, end);
+-        sm.fill_at.store(@intCast(cache.len), .monotonic);
+-        if (std.mem.indexOfScalar(u32, sm.reuse.marks, @intCast(cache.len)) != null) if (sm.reuse.hook) |k| k.at(k.ptr, sm, @intCast(cache.len));
++        sm.fill_at.store(@intCast(base + end), .monotonic);
++        if (self.kv_comp.evictedOf(sm) == 0 and std.mem.indexOfScalar(u32, sm.reuse.marks, @intCast(cache.len)) != null) if (sm.reuse.hook) |k| k.at(k.ptr, sm, @intCast(cache.len));
+     }
+     return end;
+ }
+ 
++/// A new stream's cache rows: budget-splice the fixed window, noise-shed exactly `rows`, off a window more if it fits.
++pub fn cacheRows(options: anytype, held: u64, rows: usize) usize {
++    if (options.kv_compress == .budget_splice) return options.capacity;
++    const padded = @min(@as(usize, 1048576), rows + st.window_rows);
++    return if (options.kv_compress == .off and held + st.cacheBytes(padded) <= options.budget) padded else rows;
++}
++
+ pub fn opening(self: anytype, stream: *lanes.Stream) !*st.Cache {
+     try self.ring.drain();
+     const ids = stream.prompt();
+-    if (ids.len == 0 or ids.len + stream.max_new > self.options.capacity or self.caches.contains(stream)) return error.InvalidInklingPrompt;
+-    const min_cap = ids.len + stream.max_new;
+-    const padded = @min(@as(usize, 1048576), min_cap + st.window_rows);
+-    const cap = if (self.held + st.cacheBytes(padded) <= self.options.budget) padded else min_cap;
++    // budget-splice serves any prompt length from one fixed cache of the window; the rest size a cache to fit.
++    const fixed = self.options.kv_compress == .budget_splice;
++    if (ids.len == 0 or (!fixed and ids.len + stream.max_new > self.options.capacity) or self.caches.contains(stream)) return error.InvalidInklingPrompt;
++    const cap = cacheRows(self.options, self.held, ids.len + stream.max_new);
+     const need = st.cacheBytes(cap);
+     if (self.held + need > self.options.budget) {
+         std.log.warn("inkling2_loop: a stream needs {d:.1} GiB of state; {d:.1} of {d:.1} GiB are held", .{ gib(need), gib(self.held), gib(self.options.budget) });
+@@ -88,7 +100,7 @@ pub fn opening(self: anytype, stream: *lanes.Stream) !*st.Cache {
+     stream.cached = 0;
+     if (stream.reuse.saved) |saved| {
+         const snap: *const SavedSnap = @ptrCast(@alignCast(saved));
+-        if (snap.target.at < ids.len) {
++        if (snap.target.at < ids.len and snap.target.at < cap) {
+             if (self.restoreSnap(cache, stream, snap)) {
+                 stream.cached = @intCast(snap.target.at);
+             } else |_| {
+@@ -98,23 +110,29 @@ pub fn opening(self: anytype, stream: *lanes.Stream) !*st.Cache {
+             }
+         } else stream.reuse_failed = true;
+     }
++    self.publishMemory();
+     return cache;
+ }
+ 
+ pub fn drop(self: anytype, stream: *lanes.Stream) void {
+     if (self.drafter) |d| d.releasePreopened(stream);
++    self.kv_comp.release(self.gpa, stream);
+     const entry = self.caches.fetchRemove(stream) orelse return;
+     self.held -= st.cacheBytes(entry.value.capacity);
+     entry.value.deinit();
+     self.gpa.destroy(entry.value);
++    self.publishMemory();
+ }
+ 
+ pub fn whole(self: anytype, stream: *lanes.Stream) !void {
+     const cache = try opening(self, stream);
+     errdefer drop(self, stream);
+-    var pictures = try img.Rows.init(self.gpa, self.options.images, stream, cache.len);
+-    defer pictures.deinit();
+-    try feed(self, cache, stream.prompt()[cache.len..], stream, &pictures);
++    {
++        var pictures = try img.Rows.init(self.gpa, self.options.images, stream, cache.len);
++        defer pictures.deinit();
++        try feed(self, cache, stream.prompt()[self.kv_comp.logicalPosOf(stream, cache)..], stream, &pictures);
++    }
++    if (stream.images.len > 0) self.publishMemory(); // once the pictures' Metal buffers are released
+ }
+ 
+ pub fn step(self: anytype, stream: *lanes.Stream, max_rows: u32) !bool {
+@@ -126,11 +144,11 @@ pub fn step(self: anytype, stream: *lanes.Stream, max_rows: u32) !bool {
+     const cache = self.caches.get(stream) orelse try opening(self, stream);
+     errdefer drop(self, stream);
+     const ids = stream.prompt();
+-    // Beside other streams a chunk is at most 256 rows, so their rounds wait no longer than a short chunk.
+-    const busy: u32 = if (self.caches.count() > 1) 256 else 0;
++    // Beside other streams a chunk is at most 256 rows (not with --kv-compress, whose splices must not vary with load).
++    const busy: u32 = if (self.caches.count() > 1 and self.options.kv_compress == .off) 256 else 0;
+     const cap = if (max_rows > 0 and busy > 0) @min(max_rows, busy) else @max(max_rows, busy);
+-    _ = try feedChunk(self, cache, ids[cache.len..], stream, null, cap);
+-    return cache.len == ids.len;
++    _ = try feedChunk(self, cache, ids[self.kv_comp.logicalPosOf(stream, cache)..], stream, null, cap);
++    return self.kv_comp.logicalPosOf(stream, cache) == ids.len;
+ }
+ 
+ fn gib(bytes: u64) f64 {
+diff --git a/zig/src/families/inkling2/metal/prefill_feed.zig b/zig/src/families/inkling2/metal/prefill_feed.zig
+index 8488ac3cf..db19987b1 100644
+--- a/zig/src/families/inkling2/metal/prefill_feed.zig
++++ b/zig/src/families/inkling2/metal/prefill_feed.zig
+@@ -8,6 +8,11 @@ const img = @import("images.zig");
+ const chunks = @import("prefill_chunks.zig");
+ 
+ pub fn feed(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !void {
++    try feedBatch(self, cache, ids, stream, pictures);
++    self.publishMemory(); // once feedBatch's deferred batch.deinit has freed its Metal input buffers
++}
++
++fn feedBatch(self: anytype, cache: *st.Cache, ids: []const u32, stream: ?*lanes.Stream, pictures: ?*img.Rows) !void {
+     var batch: chunks.Batch(mtl, st.Scratch) = .{ .gpa = self.gpa };
+     defer batch.deinit();
+     const enabled = self.prefill_chunks;
+diff --git a/zig/src/families/inkling2/metal/snapshot.zig b/zig/src/families/inkling2/metal/snapshot.zig
+index 0cfea1d9e..ba976ed26 100644
+--- a/zig/src/families/inkling2/metal/snapshot.zig
++++ b/zig/src/families/inkling2/metal/snapshot.zig
+@@ -193,7 +193,7 @@ pub fn splice(
+     return .{ .buf = dst_buf, .at = new_at, .bytes = dst_size };
+ }
+ 
+-fn miniTestPlan() plan.Plan {
++pub fn miniTestPlan() plan.Plan {
+     const config = @import("../config.zig");
+     var p: plan.Plan = undefined;
+     p.n = 24;
+diff --git a/zig/src/inkling2_v6p_metal_host_test.zig b/zig/src/inkling2_v6p_metal_host_test.zig
+index 610213943..89a27a308 100644
+--- a/zig/src/inkling2_v6p_metal_host_test.zig
++++ b/zig/src/inkling2_v6p_metal_host_test.zig
+@@ -1,4 +1,4 @@
+-//! Host-side tests for Inkling 2 Mini Metal v6p port: suffix-lookup hybrid spec,
++//! Host-side tests for Inkling 2 Mini Metal v6p port: suffix-lookup hybrid spec, KV compaction (--kv-compress),
+ //! DFlash2 suffix/B3 guard, and persistent NVMe KV cache (`--prompt-cache-disk`).
+ test {
+     _ = @import("families/inkling2/suffix_lookup.zig");
+@@ -11,4 +11,7 @@ test {
+     _ = @import("native/inkling2.zig");
+     _ = @import("native/inkling2_disk.zig");
+     _ = @import("native/inkling2_admit_test.zig");
++    _ = @import("families/inkling2/metal/kv_compress.zig");
++    _ = @import("families/inkling2/metal/kv_compress_test.zig");
++    _ = @import("native/inkling2_kv_helper.zig");
+ }
+diff --git a/zig/src/native/inkling2.zig b/zig/src/native/inkling2.zig
+index 115e1b87e..9f15e1e17 100644
+--- a/zig/src/native/inkling2.zig
++++ b/zig/src/native/inkling2.zig
+@@ -16,6 +16,7 @@ const dflash2_state = @import("../families/inkling2/metal/dflash2_state.zig");
+ const dflash2_weights = @import("../families/inkling2/metal/dflash2_weights.zig");
+ const snapshot = @import("../families/inkling2/metal/snapshot.zig");
+ const inkling2_disk = @import("inkling2_disk.zig");
++const kv = @import("inkling2_kv_helper.zig");
+ 
+ const AttachedDrafter = union(enum) {
+     dspark: *dspark.Drafter,
+@@ -94,6 +95,8 @@ const Host = struct {
+     host: api.LaneHost,
+     cache: ?api.prompt_cache.Store = null,
+     cache_cap: u64 = 0,
++    kv_decoder: ?api.KvDecoder = null, // --kv-compress: the opener's tokenizer, owned once open succeeds
++    mem: kv.Memory = undefined,
+ 
+     fn close(ctx: *anyopaque) void {
+         const h: *Host = @ptrCast(@alignCast(ctx));
+@@ -108,6 +111,7 @@ const Host = struct {
+         h.metal.deinit();
+         if (h.vision) |v| v.deinit();
+         h.model.deinit();
++        if (h.kv_decoder) |d| d.deinit(d.ctx);
+         h.gpa.destroy(h);
+     }
+ 
+@@ -132,7 +136,7 @@ pub fn refusal(o: api.Open) ?[]const u8 {
+     if (o.speed_up != null) return "inkling2_loop: this Metal engine serves one Mac; --speed-up is unsupported";
+     if ((o.learn != null) != o.learn_conversations) return "inkling2_loop: learned disk states are not implemented; serve without --learn and --learn-conversations";
+     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g > 1024 * 1024) return "inkling2_loop: --prompt-cache-gib must be a finite, nonnegative budget";
+-    return null;
++    return kv.refusal(o, drafterDirectory(o) != null);
+ }
+ 
+ fn drafterDirectory(o: api.Open) ?[]const u8 {
+@@ -147,7 +151,10 @@ fn contextProblem(window: i64, fits: usize) ?[]const u8 {
+ 
+ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+     const inkling2_exl3 = @import("inkling2_exl3.zig");
+-    if (inkling2_exl3.shouldHandle(a, io, o.dir, o)) return inkling2_exl3.open(a, gpa, io, o, problem);
++    if (inkling2_exl3.shouldHandle(a, io, o.dir, o)) {
++        problem.* = kv.exl3Refusal(o) orelse return inkling2_exl3.open(a, gpa, io, o, problem);
++        return null;
++    }
+     if (refusal(o)) |why| {
+         problem.* = why;
+         return null;
+@@ -238,11 +245,11 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+         problem.* = "INKLING2_LOAD_LIMIT_GB is not a load limit: give a number of GB above 0, or unset it for 75% of RAM";
+         return null;
+     };
+-    const selected = admission.plan(budget, model.config.text.max_context, o, draft_fixed, draft_token, draft_shared_token);
++    const selected = kv.admit(budget, model.config.text.max_context, o, draft_fixed, draft_token, draft_shared_token);
+     const streams = selected.streams;
+     const fits = selected.fits;
+     const window = selected.window;
+-    if (contextProblem(window, fits)) |why| {
++    if (contextProblem(window, fits) orelse kv.windowRefusal(o, window, streams, budget)) |why| {
+         if (tower) |t| t.deinit();
+         if (drafter) |d| d.deinit();
+         model.deinit();
+@@ -265,7 +272,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+     h.markers = .{model.config.image_token};
+     const reserved = if (drafter) |d| d.reservedBytes(streams, @intCast(window)) else 0;
+     if (reserved > budget) return error.DSparkReservationExceeded;
+-    h.metal = try backend.Metal.init(gpa, model, .{ .capacity = @intCast(window), .streams = @intCast(streams), .budget = budget - reserved, .gpu_tokens = gpu_tokens, .images = if (tower != null) .{ .ctx = h, .encode = Host.encode } else null });
++    h.metal = try backend.Metal.init(gpa, model, .{ .capacity = @intCast(window), .streams = @intCast(streams), .budget = budget - reserved - kv.spliceReserve(o, @intCast(window)), .gpu_tokens = gpu_tokens, .images = if (tower != null) .{ .ctx = h, .encode = Host.encode } else null, .kv_compress = o.kv_compress, .kv_budget = o.kv_budget orelse 0, .kv_decoder = o.kv_decoder });
+     errdefer h.metal.deinit();
+     try h.metal.warm();
+     h.drafted = null;
+@@ -285,15 +292,17 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+     }
+     errdefer if (h.drafted) |*d| d.deinit();
+     const facts = if (h.drafted) |*d| d.facts(h.metal.facts()) else h.metal.facts();
+-    h.config = try lanes.Config.init(gpa, facts, st.window_rows, st.window_rows - 1);
++    h.config = try lanes.Config.init(gpa, facts, kv.laneRows(o, st.window_rows), st.window_rows - 1);
+     errdefer h.config.deinit(gpa);
+     h.clock = .{ .io = io };
+     h.core = lanes.Engine.init(gpa, &h.config, if (h.drafted) |*d| d.backend() else h.metal.backend(), h.clock.clock());
+     errdefer h.core.deinit();
+-    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = @intCast(streams), .context_window = @intCast(window), .prefill_step = h.metal.prefill_rows, .decode_share = o.decode_share, .structures = true, .logprobs = true, .draft_sources = .{ .drafter = if (drafter) |d| .{ .kind = d.kind(), .name = o.drafter_name orelse drafter_dir.? } else null } });
++    // budget-splice admits any prompt length into its fixed window, so the server checks none and reports the model's.
++    const fixed = o.kv_compress == .budget_splice;
++    h.host = api.LaneHost.init(gpa, io, &h.core, .{ .lanes = @intCast(streams), .context_window = if (fixed) 0 else @intCast(window), .reported_context_window = if (fixed) @intCast(model.config.text.max_context) else null, .prefill_step = h.metal.prefill_rows, .decode_share = o.decode_share, .structures = true, .logprobs = true, .draft_sources = .{ .drafter = if (drafter) |d| .{ .kind = d.kind(), .name = o.drafter_name orelse drafter_dir.? } else null } });
+     if (o.vision) |v| h.host.info_.vision = .{ .ctx = h, .prepare = Host.prepare, .image_token = model.config.image_token, .markers = &h.markers, .part_type = "image", .image_tokens = v.image_tokens, .max_images = v.max_images, .explain = vision.problem };
+     h.cache = null;
+-    h.cache_cap = promptCacheCap(o.prompt_cache_gib, budget);
++    h.cache_cap = if (o.kv_compress != .off) 0 else promptCacheCap(o.prompt_cache_gib, budget);
+     if (h.cache_cap > 0) {
+         const disk_on = o.learn != null and o.learn_conversations;
+         const kv_splice = try @import("sys").environment.read(bool, "TF_INK2_KV_SPLICE", true);
+@@ -335,8 +344,13 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+         if (h.cache) |*store| store.deinit();
+         if (disk) |r| r.deinit();
+     }
++    h.mem = .{ .store = if (h.cache) |*c| &c.held else null, .limit = budget + resident + image_bytes + load_margin };
++    h.host.memory = h.mem.source();
++    h.metal.on_memory = h.mem.sink();
++    h.metal.publishMemory();
+     h.host.keepalive_target = .{ .ctx = &h.warm, .tick = mtl.keepalive.Target.tick };
+     try h.host.start();
++    h.kv_decoder = o.kv_decoder;
+     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+ }
+ 
+@@ -344,6 +358,9 @@ fn inGib(bytes: u64) f64 {
+     return @as(f64, @floatFromInt(bytes)) / (1 << 30);
+ }
+ 
++/// Kept free of the load limit beside the resident weights and the state budget.
++const load_margin: u64 = 2 << 30;
++
+ pub fn cacheBudget(ram: u64, working_set: u64, text: ?[]const u8, resident: u64) error{BadLoadLimit}!u64 {
+     var limit: u64 = @intFromFloat(@as(f64, @floatFromInt(ram)) * 0.75);
+     const value = std.mem.trim(u8, text orelse "", " \t");
+@@ -354,8 +371,7 @@ pub fn cacheBudget(ram: u64, working_set: u64, text: ?[]const u8, resident: u64)
+         const bytes = gb * 1e9;
+         limit = if (bytes >= @as(f64, @floatFromInt(cap))) cap else @intFromFloat(bytes);
+     }
+-    const margin: u64 = 2 << 30;
+-    return if (limit > resident + margin) limit - resident - margin else 0;
++    return if (limit > resident + load_margin) limit - resident - load_margin else 0;
+ }
+ 
+ const admission = @import("inkling2_admission.zig");
+@@ -375,7 +391,7 @@ pub fn snapshotVTable(disk_on: bool, kv_splice: bool) *const api.prompt_cache.Sn
+     switch (disk_on) {
+         inline else => |disk| switch (kv_splice) {
+             inline else => |splice| return &struct {
+-                const vtable: api.prompt_cache.Snapshots.VTable = .{ .bytes = M.snapBytes, .save = M.snapSave, .restore = M.snapRestore, .drop = M.snapDrop, .rows = if (disk) &inkling2_disk.image else null, .splice = if (splice) M.snapSplice else null };
++                const vtable: api.prompt_cache.Snapshots.VTable = .{ .bytes = M.snapBytes, .save = M.snapSave, .restore = M.snapRestore, .drop = M.snapDrop, .trim = M.snapTrim, .rows = if (disk) &inkling2_disk.image else null, .splice = if (splice) M.snapSplice else null };
+             }.vtable,
+         },
+     }
+diff --git a/zig/src/native/inkling2_admission.zig b/zig/src/native/inkling2_admission.zig
+index 50b9b0c25..9b9e95f4a 100644
+--- a/zig/src/native/inkling2_admission.zig
++++ b/zig/src/native/inkling2_admission.zig
+@@ -8,27 +8,52 @@ pub fn contextStateBytes(window: usize, streams: u64, draft_fixed: u64, draft_to
+ }
+ 
+ pub fn longest(bytes: u64, most: u32, streams: u64, draft_fixed: u64, draft_token: u64, draft_shared_token: u64) usize {
+-    if (streams == 0 or contextStateBytes(1, streams, draft_fixed, draft_token, draft_shared_token) > bytes) return 0;
++    return longestWith(bytes, most, streams, draft_fixed, draft_token, draft_shared_token, .{});
++}
++
++/// Bytes held beside the stream caches that grow with the window (--kv-compress: one splice's snapshot pair).
++pub const Reserve = struct {
++    o: api.Open = .{ .dir = "", .model_type = "" },
++    of: ?*const fn (o: api.Open, window: usize) u64 = null,
++
++    fn at(r: Reserve, window: usize) u64 {
++        return if (r.of) |f| f(r.o, window) else 0;
++    }
++};
++
++/// The longest window whose stream state and `reserve` fit `bytes`; 0 when not even one token does.
++pub fn longestWith(bytes: u64, most: u32, streams: u64, draft_fixed: u64, draft_token: u64, draft_shared_token: u64, reserve: Reserve) usize {
++    const S = struct {
++        fn fits(w: usize, b: u64, n: u64, f: u64, t: u64, sh: u64, r: Reserve) bool {
++            return contextStateBytes(w, n, f, t, sh) + r.at(w) <= b;
++        }
++    };
++    if (streams == 0 or !S.fits(1, bytes, streams, draft_fixed, draft_token, draft_shared_token, reserve)) return 0;
+     var lo: usize = 1;
+     var hi: usize = most;
+     while (lo < hi) {
+         const mid = lo + (hi - lo + 1) / 2;
+-        if (contextStateBytes(mid, streams, draft_fixed, draft_token, draft_shared_token) <= bytes) lo = mid else hi = mid - 1;
++        if (S.fits(mid, bytes, streams, draft_fixed, draft_token, draft_shared_token, reserve)) lo = mid else hi = mid - 1;
+     }
+     return lo;
+ }
+ 
+ pub const Plan = struct { streams: u64, window: i64, fits: usize };
+ pub fn plan(bytes: u64, most: u32, o: api.Open, draft_fixed: u64, draft_token: u64, shared: u64) Plan {
++    return planWith(bytes, most, o, draft_fixed, draft_token, shared, .{});
++}
++
++/// `plan` with `reserve` held back at every window: the context, the lanes and `fits` all leave room for it.
++pub fn planWith(bytes: u64, most: u32, o: api.Open, draft_fixed: u64, draft_token: u64, shared: u64, reserve: Reserve) Plan {
+     const requested: u64 = @max(1, o.lanes);
+     // Automatic omitted context keeps the former one-target and eight-drafter price before fitting full caches.
+     const default_streams = if (o.lanes_fixed) requested else 1;
+     const draft_count = if (o.lanes_fixed) 1 else @min(requested, 8);
+-    const default_window = longest(bytes, most, default_streams, draft_count * draft_fixed, draft_count * draft_token, shared);
++    const default_window = longestWith(bytes, most, default_streams, draft_count * draft_fixed, draft_count * draft_token, shared, reserve);
+     const window: i64 = o.context orelse @intCast(default_window);
+     const at: usize = if (window >= 1 and window <= most) @intCast(window) else 1;
+-    const streams = @import("automatic_lanes").fitting(bytes, 0, at, requested, o.lanes_fixed, st.cacheBytes(at) + draft_fixed, draft_token, shared);
+-    return .{ .streams = streams, .window = window, .fits = longest(bytes, most, streams, draft_fixed, draft_token, shared) };
++    const streams = @import("automatic_lanes").fitting(bytes -| reserve.at(at), 0, at, requested, o.lanes_fixed, st.cacheBytes(at) + draft_fixed, draft_token, shared);
++    return .{ .streams = streams, .window = window, .fits = longestWith(bytes, most, streams, draft_fixed, draft_token, shared, reserve) };
+ }
+ 
+ test "Inkling native automatic admission preserves the omitted context before fitting streams" {
+diff --git a/zig/src/native/inkling2_kv_helper.zig b/zig/src/native/inkling2_kv_helper.zig
+new file mode 100644
+index 000000000..4a2540c0c
+--- /dev/null
++++ b/zig/src/native/inkling2_kv_helper.zig
+@@ -0,0 +1,263 @@
++//! Inkling 2 Mini native glue for --kv-compress: admission and the engine-published Metal memory for /health.
++const std = @import("std");
++const api = @import("engine_api");
++const snapshot = @import("../families/inkling2/metal/snapshot.zig");
++const st = @import("../families/inkling2/metal/state.zig");
++const kvc = @import("../families/inkling2/metal/kv_compress.zig");
++const MemorySink = @import("../families/inkling2/metal/gpu_tokens_policy.zig").MemorySink;
++const admission = @import("inkling2_admission.zig");
++
++/// Refused before the checkpoint loads: a drafter's state or a kept prompt state cannot follow spliced rows.
++pub fn refusal(o: api.Open, drafter: bool) ?[]const u8 {
++    if (o.kv_compress != .off and drafter) return "inkling2_loop: --kv-compress requires --no-drafts (drafter state is incompatible with in-flight KV splicing)";
++    if (o.kv_compress != .off and (o.learn != null or o.learn_conversations)) return "inkling2_loop: --kv-compress cannot be combined with --prompt-cache-disk / --learn";
++    return null;
++}
++
++/// Admission with one splice's snapshot pair held back at every window: the context and lanes shrink to fit it.
++pub fn admit(budget: u64, most: u32, o: api.Open, draft_fixed: u64, draft_token: u64, shared: u64) admission.Plan {
++    return admission.planWith(budget, most, o, draft_fixed, draft_token, shared, .{ .o = o, .of = spliceReserve });
++}
++
++/// EXL3 checkpoints open through another engine, which has no in-flight KV splicing.
++pub fn exl3Refusal(o: api.Open) ?[]const u8 {
++    return if (o.kv_compress != .off) "inkling2_loop: --kv-compress is not supported on EXL3 checkpoints" else null;
++}
++
++/// Budget splicing keeps the tail, the sink and one 256-row prefill chunk in the fixed window: 1,411 tokens.
++pub const min_splice_window = snapshot.min_splice_tail + 128 + 256;
++
++/// Compressed modes verify one row at a time: no splice to undo mid-window, and no +16 cache padding to spill into.
++pub fn laneRows(o: api.Open, rows: u32) u32 {
++    return if (o.kv_compress != .off) 1 else rows;
++}
++
++/// One splice's source and spliced snapshots, which coexist beside every stream's cache (one splice at a time).
++pub fn spliceReserve(o: api.Open, window: usize) u64 {
++    if (o.kv_compress == .off) return 0;
++    const target = if (o.kv_compress == .budget_splice) kvc.budgetOf(o.kv_budget orelse 0, window) else window;
++    return snapshot.bytes(window) + snapshot.bytes(target);
++}
++
++/// The tokenizer, the window and budget floors, and room for `streams` caches beside one splice's snapshots.
++pub fn windowRefusal(o: api.Open, window: i64, streams: u64, budget: u64) ?[]const u8 {
++    if (o.kv_compress == .off) return null;
++    if (o.kv_decoder == null) return "inkling2_loop: --kv-compress needs the checkpoint's tokenizer.json, which this opener did not load";
++    if (o.kv_compress == .budget_splice and window < min_splice_window) return "inkling2_loop: --kv-compress=budget-splice needs --context of at least 1411 tokens (splice tail, sink and one prefill chunk)";
++    if (o.kv_budget) |b| if (b < snapshot.min_splice_tail + 64 or b >= window) return "inkling2_loop: --kv-budget must be at least 1091 tokens and below the --context window";
++    const w: usize = @intCast(@max(window, 1));
++    if (streams * st.cacheBytes(w) + spliceReserve(o, w) > budget) return "inkling2_loop: --kv-compress needs room for one splice's two KV snapshots beside every stream; lower --context or --lanes";
++    return null;
++}
++
++/// Metal memory for `GET /health`: the engine thread publishes, HTTP threads only load atomics.
++pub const Memory = struct {
++    active: std.atomic.Value(u64) = .init(0),
++    cache: std.atomic.Value(u64) = .init(0),
++    peak: std.atomic.Value(u64) = .init(0),
++    /// The whole load limit: weights, scratch and state.
++    limit: u64 = 0,
++    /// The prompt-cache store's held bytes, read on the engine thread that changes them.
++    store: ?*const u64 = null,
++
++    /// Engine thread only: `active` is Metal's allocated bytes, `cache` the state held beside the weights.
++    pub fn publish(m: *Memory, active: u64, cache: u64) void {
++        m.active.store(active, .monotonic);
++        m.cache.store(cache, .monotonic);
++        _ = m.peak.fetchMax(active, .monotonic);
++    }
++
++    fn sample(ctx: *anyopaque, active: u64, held: u64) void {
++        const m: *Memory = @ptrCast(@alignCast(ctx));
++        m.publish(active, held + if (m.store) |s| s.* else 0);
++    }
++
++    pub fn sink(m: *Memory) MemorySink {
++        return .{ .ctx = m, .sample = sample };
++    }
++
++    /// HTTP threads: loads only, so no device call and no race with the engine's writers.
++    pub fn read(ctx: ?*anyopaque, reset_peak: bool) ?api.Memory {
++        const m: *Memory = @ptrCast(@alignCast(ctx orelse return null));
++        const active = m.active.load(.monotonic);
++        if (reset_peak) m.peak.store(active, .monotonic);
++        return .{ .active = active, .cache = m.cache.load(.monotonic), .peak = @max(active, m.peak.load(.monotonic)), .limit = m.limit };
++    }
++
++    pub fn source(m: *Memory) api.MemorySource {
++        return .{ .ctx = m, .read = read };
++    }
++};
++
++test "Inkling native kv-compress admission: drafts refused, budget floor and window" {
++    var o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop" };
++    try std.testing.expect(refusal(o, true) == null and windowRefusal(o, 4096, 1, 0) == null and laneRows(o, 8) == 8);
++    o.kv_compress = .budget_splice;
++    try std.testing.expectStringStartsWith(refusal(o, true).?, "inkling2_loop: --kv-compress requires --no-drafts");
++    try std.testing.expect(refusal(o, false) == null and laneRows(o, 8) == 1);
++    o.kv_compress = .noise_shed;
++    try std.testing.expect(laneRows(o, 16) == 1);
++    o.kv_compress = .budget_splice;
++    o.learn_conversations = true;
++    try std.testing.expectStringStartsWith(refusal(o, false).?, "inkling2_loop: --kv-compress cannot be combined");
++    o.kv_compress = .noise_shed;
++    try std.testing.expectStringStartsWith(refusal(o, false).?, "inkling2_loop: --kv-compress cannot be combined");
++    o.kv_compress = .budget_splice;
++    o.learn_conversations = false;
++    const roomy: u64 = 1 << 40;
++    try std.testing.expectStringStartsWith(windowRefusal(o, 4096, 1, roomy).?, "inkling2_loop: --kv-compress needs the checkpoint's");
++    var unused: u8 = 0;
++    o.kv_decoder = .{ .ctx = &unused, .decode = undefined, .deinit = undefined };
++    o.kv_budget = 1091;
++    try std.testing.expect(windowRefusal(o, 4096, 1, roomy) == null);
++    try std.testing.expect(windowRefusal(o, 1091, 1, roomy) != null);
++    o.kv_budget = 1090;
++    try std.testing.expect(windowRefusal(o, 4096, 1, roomy) != null);
++}
++
++test "Inkling native kv-compress admission: EXL3, small windows and the splice snapshot pair are refused" {
++    var o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop" };
++    try std.testing.expect(exl3Refusal(o) == null and spliceReserve(o, 4096) == 0);
++    var unused: u8 = 0;
++    o.kv_decoder = .{ .ctx = &unused, .decode = undefined, .deinit = undefined };
++    o.kv_compress = .noise_shed;
++    try std.testing.expectStringStartsWith(exl3Refusal(o).?, "inkling2_loop: --kv-compress is not supported on EXL3");
++    try std.testing.expect(windowRefusal(o, 512, 1, 1 << 40) == null);
++    o.kv_compress = .budget_splice;
++    try std.testing.expectEqual(@as(usize, 1411), min_splice_window);
++    try std.testing.expectStringStartsWith(windowRefusal(o, 1410, 1, 1 << 40).?, "inkling2_loop: --kv-compress=budget-splice needs --context");
++    try std.testing.expect(windowRefusal(o, 1411, 1, 1 << 40) == null);
++    const reserve = spliceReserve(o, 4096);
++    try std.testing.expectEqual(snapshot.bytes(4096) + snapshot.bytes(2048), reserve);
++    const state = 2 * st.cacheBytes(4096);
++    try std.testing.expect(windowRefusal(o, 4096, 2, state + reserve) == null);
++    try std.testing.expectStringStartsWith(windowRefusal(o, 4096, 2, state + reserve - 1).?, "inkling2_loop: --kv-compress needs room");
++}
++
++test "Inkling native kv-compress /health memory: HTTP-thread reads only load what the engine thread publishes" {
++    var held: u64 = 7;
++    var m: Memory = .{ .limit = 1 << 30, .store = &held };
++    const Reader = struct {
++        fn run(mem: *Memory, done: *std.atomic.Value(bool), bad: *std.atomic.Value(bool)) void {
++            while (!done.load(.acquire)) {
++                const r = Memory.read(mem, false).?;
++                if (r.peak < r.active or r.limit != 1 << 30) bad.store(true, .release);
++            }
++            _ = Memory.read(mem, true);
++        }
++    };
++    var done: std.atomic.Value(bool) = .init(false);
++    var bad: std.atomic.Value(bool) = .init(false);
++    const t = try std.Thread.spawn(.{}, Reader.run, .{ &m, &done, &bad });
++    const s = m.sink();
++    for (0..20_000) |i| s.sample(s.ctx, (i * 7919) % 100_000, i);
++    done.store(true, .release);
++    t.join();
++    try std.testing.expect(!bad.load(.acquire));
++    s.sample(s.ctx, 500, 3);
++    const r = Memory.read(&m, false).?;
++    try std.testing.expect(r.active == 500 and r.cache == 10 and r.peak >= 500);
++    try std.testing.expectEqual(@as(u64, 500), Memory.read(&m, true).?.peak);
++}
++
++test "Inkling native kv-compress admission: automatic lanes shrink to leave room for one splice's snapshots" {
++    var unused: u8 = 0;
++    const o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .lanes = 2, .context = 4096, .kv_compress = .budget_splice, .kv_decoder = .{ .ctx = &unused, .decode = undefined, .deinit = undefined } };
++    const cache = st.cacheBytes(4096);
++    const reserve = spliceReserve(o, 4096);
++    const budget = @max(2 * cache, cache + reserve);
++    try std.testing.expectEqual(@as(u64, 2), admission.plan(budget, 32768, o, 0, 0, 0).streams);
++    const p = admit(budget, 32768, o, 0, 0, 0);
++    try std.testing.expect(p.streams == 1 and p.window == 4096 and p.fits >= 4096);
++    try std.testing.expect(windowRefusal(o, p.window, p.streams, budget) == null);
++    try std.testing.expect(windowRefusal(o, p.window, 2, budget) != null);
++}
++
++test "Inkling native kv-compress admission: omitted --context fits the window and the splice pair jointly" {
++    var unused: u8 = 0;
++    const budget: u64 = 2 << 30;
++    const Case = struct { mode: api.KvCompress, window: usize };
++    for ([_]Case{ .{ .mode = .noise_shed, .window = 14794 }, .{ .mode = .budget_splice, .window = 17763 } }) |c| {
++        const o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .lanes = 64, .kv_compress = c.mode, .kv_decoder = .{ .ctx = &unused, .decode = undefined, .deinit = undefined } };
++        const p = admit(budget, 32768, o, 0, 0, 0);
++        try std.testing.expect(p.window == @as(i64, @intCast(c.window)) and p.streams == 1 and p.fits == c.window);
++        try std.testing.expect(windowRefusal(o, p.window, p.streams, budget) == null);
++        try std.testing.expect(st.cacheBytes(c.window + 1) + spliceReserve(o, c.window + 1) > budget);
++    }
++    const tiny: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = .noise_shed };
++    const none = admit(st.cacheBytes(1) + spliceReserve(tiny, 1) - 1, 32768, tiny, 0, 0, 0);
++    try std.testing.expect(none.window == 0 and none.fits == 0);
++}
++
++test "Inkling native kv-compress lanes: one-row config verifies forced, copied and drafted windows one row at a time" {
++    const lanes = @import("lanes");
++    const a = std.testing.allocator;
++    for ([_]api.KvCompress{ .noise_shed, .budget_splice }) |mode| {
++        const o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = mode };
++        var conf = try lanes.Config.init(a, .{ .exact_width = st.window_rows, .batch_rows = 32, .hidden_rows = true, .drafts = st.window_rows - 1 }, laneRows(o, st.window_rows), st.window_rows - 1);
++        defer conf.deinit(a);
++        try std.testing.expect(conf.base_width == 1 and conf.max_copy == 0 and conf.most_drafts == 0 and conf.fill_lanes == 0);
++        var target: lanes.fake.Fake = .{ .gpa = a };
++        defer target.deinit();
++        var clock: lanes.fake.FixedClock = .{};
++        var core = lanes.Engine.init(a, &conf, target.backend(), clock.clock());
++        defer core.deinit();
++        var stream = try lanes.Stream.init(a, .{ .id = "kv-one-row", .prompt = &.{ 1, 2, 3 }, .max_new = 32 });
++        defer stream.deinit(a);
++        var forced: [16]u32 = undefined;
++        for (&forced, 0..) |*t, i| t.* = @intCast(100 + i);
++        try stream.force.appendSlice(a, &forced);
++        const p = try lanes.windows.plan(&core, &stream, .{ .tokens = &forced });
++        try std.testing.expect(p.count() == 0);
++    }
++    try std.testing.expectEqual(@as(u32, st.window_rows), laneRows(.{ .dir = "d", .model_type = "inkling2_loop" }, st.window_rows));
++}
++
++const SharedWatch = struct {
++    const be = @import("lanes").backend;
++    var inner: *const fn (*anyopaque, []const be.Window, []be.Verified) anyerror!void = undefined;
++    var widest: usize = 0;
++    var wide_rows: bool = false;
++    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
++        widest = @max(widest, windows.len);
++        for (windows) |w| wide_rows = wide_rows or w.rows() != 1;
++        try inner(ptr, windows, out);
++    }
++};
++
++test "Inkling native kv-compress lanes: one-row streams still share a verify round" {
++    const lanes = @import("lanes");
++    const a = std.testing.allocator;
++    for ([_]api.KvCompress{ .noise_shed, .budget_splice }) |mode| {
++        const o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = mode };
++        const model: lanes.Model = .{ .exact_width = st.window_rows, .hidden_rows = true, .batch_rows = 32, .mtp = false, .speculate = false, .speculate_early = false, .drafts = 1, .max_streams = 2, .streams_exact = true, .plain_share = true };
++        var conf = try lanes.Config.init(a, model, laneRows(o, st.window_rows), st.window_rows - 1);
++        defer conf.deinit(a);
++        try std.testing.expect(conf.family_streams and conf.batch_streams == 2 and conf.family_width == 1);
++        try std.testing.expect(conf.base_width == 1 and conf.max_copy == 0 and conf.most_drafts == 0);
++        var target: lanes.fake.Fake = .{ .gpa = a };
++        defer target.deinit();
++        var backend = target.backend();
++        var hooks = backend.vtable.*;
++        SharedWatch.inner = hooks.verify;
++        SharedWatch.widest = 0;
++        SharedWatch.wide_rows = false;
++        hooks.verify = SharedWatch.verify;
++        backend.vtable = &hooks;
++        var clock: lanes.fake.FixedClock = .{};
++        var core = lanes.Engine.init(a, &conf, backend, clock.clock());
++        defer core.deinit();
++        var streams: [2]lanes.Stream = undefined;
++        const prompt = [_]u32{ 1, 5, 9, 2 };
++        for (&streams, 0..) |*s, i| s.* = try lanes.Stream.init(a, .{ .id = "kv-shared", .prompt = prompt[0 .. 3 + i], .max_new = 16 });
++        defer for (&streams) |*s| s.deinit(a);
++        for (&streams) |*s| try core.addStream(s);
++        var steps: usize = 0;
++        while (core.activeCount() > 0) : (steps += 1) {
++            if (steps > 256) return error.RoundLoopDidNotFinish;
++            try core.step();
++        }
++        try std.testing.expect(SharedWatch.widest == 2 and !SharedWatch.wide_rows);
++        for (&streams) |*s| try std.testing.expectEqual(@as(usize, 16), s.emitted().len);
++    }
++}
+diff --git a/zig/src/native/inkling2_kv_text.zig b/zig/src/native/inkling2_kv_text.zig
+new file mode 100644
+index 000000000..5401bf6f9
+--- /dev/null
++++ b/zig/src/native/inkling2_kv_text.zig
+@@ -0,0 +1,46 @@
++//! The Inkling 2 opener's tokenizer for --kv-compress, loaded beside the engine module, which has no tokenizer.
++const std = @import("std");
++const api = @import("engine_api");
++const tokenizer = @import("tokenizer");
++
++/// Decodes each id alone, so every token's end byte in the text is exact.
++const Text = struct {
++    gpa: std.mem.Allocator,
++    tok: tokenizer.Tokenizer,
++
++    fn decode(ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32, text: *std.ArrayList(u8), ends: *std.ArrayList(u32)) anyerror!void {
++        const t: *Text = @ptrCast(@alignCast(ctx));
++        for (ids) |id| {
++            const piece = try t.tok.tokenBytes(a, id) orelse try t.tok.decode(a, &.{id}, false);
++            defer a.free(piece);
++            try text.appendSlice(a, piece);
++            try ends.append(a, @intCast(text.items.len));
++        }
++    }
++
++    fn deinit(ctx: *anyopaque) void {
++        const t: *Text = @ptrCast(@alignCast(ctx));
++        t.tok.deinit();
++        t.gpa.destroy(t);
++    }
++};
++
++/// Opens Inkling 2 Mini, handing it the checkpoint's tokenizer when --kv-compress is on; the engine owns it once open.
++pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
++    const inkling2 = @import("tensorfold").inkling2_native;
++    if (o.kv_compress == .off or o.kv_decoder != null) return inkling2.open(a, gpa, io, o, problem);
++    const t = try gpa.create(Text);
++    t.* = .{ .gpa = gpa, .tok = tokenizer.loadTokenizer(io, gpa, o.dir) catch |err| {
++        gpa.destroy(t);
++        problem.* = try std.fmt.allocPrint(a, "inkling2_loop: --kv-compress cannot load the checkpoint's tokenizer ({s})", .{@errorName(err)});
++        return null;
++    } };
++    var with = o;
++    with.kv_decoder = .{ .ctx = t, .decode = Text.decode, .deinit = Text.deinit };
++    const opened = inkling2.open(a, gpa, io, with, problem) catch |err| {
++        Text.deinit(t);
++        return err;
++    };
++    if (opened == null) Text.deinit(t);
++    return opened;
++}
+diff --git a/zig/src/native/metal.zig b/zig/src/native/metal.zig
+index af18fe7a2..23d602ed9 100644
+--- a/zig/src/native/metal.zig
++++ b/zig/src/native/metal.zig
+@@ -154,7 +154,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
+     if (std.mem.eql(u8, o.model_type, "qwen3_5")) return @import("qwen35.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "step5_vl")) return @import("step5.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "spark2_5")) return @import("spark25.zig").open(a, gpa, io, o, problem);
+-    if (std.mem.eql(u8, o.model_type, "inkling2_loop")) return @import("tensorfold").inkling2_native.open(a, gpa, io, o, problem);
++    if (std.mem.eql(u8, o.model_type, "inkling2_loop")) return @import("inkling2_kv_text.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "inkling2")) return @import("tensorfold").inkling2_small_native.open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "minimax_m3_vl")) return @import("minimax_m3.zig").open(a, gpa, io, o, problem);
+     if (std.mem.eql(u8, o.model_type, "llama") or std.mem.eql(u8, o.model_type, "mistral") or std.mem.eql(u8, o.model_type, "qwen2")) return @import("llama.zig").open(a, gpa, io, o, problem);
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index feb68ed92..afa206ad9 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -41,7 +41,7 @@ pub const flags = [_]Flag{
+     .{ .name = "--chat-template", .path = true, .native = true },
+     .{ .name = "--voices", .path = true, .native = true },
+     .{ .name = "--default-voice", .native = true },
+-} ++ @import("zonos_steer.zig").flags ++ @import("drama_cfg.zig").flags ++ @import("admission_cli.zig").flags ++ @import("connection_cli.zig").flags ++ @import("voice_cli.zig").flags ++ @import("speech_cli.zig").flags ++ @import("hc_cascade_cli.zig").flags ++ glp_startup.flags ++ [_]Flag{
++} ++ @import("zonos_steer.zig").flags ++ @import("drama_cfg.zig").flags ++ @import("admission_cli.zig").flags ++ @import("connection_cli.zig").flags ++ @import("voice_cli.zig").flags ++ @import("speech_cli.zig").flags ++ @import("hc_cascade_cli.zig").flags ++ @import("kv_compress_cli.zig").flags ++ glp_startup.flags ++ [_]Flag{
+     .{ .name = "--alias", .kind = .append, .native = true },
+     .{ .name = "--name-priority", .kind = .append, .native = true },
+     .{ .name = "--api-key", .kind = .append, .native = true },
+@@ -266,7 +266,7 @@ pub fn parse(a: Allocator, argv: []const []const u8, u: *Usage) error{ Usage, Ou
+     if (out.handover and out.remote_prefill.url != null) return fail(u, a, "--handover with --prefill-from is not supported yet", .{});
+     if (out.vision_image_cache_mib > 0 and !out.vision) return fail(u, a, "--vision-image-cache-mib needs --vision", .{});
+     if (out.handover and !out.learn_conversations) return fail(u, a, "--handover needs --prompt-cache-disk DIR (or --learn-conversations)", .{});
+-    try @import("cli_late.zig").check(a, out, &repeated, u);
++    try @import("cli_late.zig").checkMerged(a, out, &repeated, u);
+     if (out.stall_exit and out.stall_ns == 0) return fail(u, a, "--stall-exit needs --stall-seconds greater than 0", .{});
+     out.alias = repeated.alias.items;
+     out.name_priority = repeated.priorities.items;
+@@ -389,7 +389,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+     if (out.cfg.set(name, v) catch return fail(u, a, "--cfg-gamma must be 0 (off) or 1 (unguided) through 5", .{})) return;
+     if (@import("cli_fsr.zig").apply(out, name, v) catch |err| return fail(u, a, "argument {s}: {s}", .{ name, @errorName(err) })) return;
+     if (@import("voice_cli.zig").value(out, name, v) catch return fail(u, a, "invalid --default-voice: {s}", .{v})) return;
+-    if (@import("zonos_steer.zig").flag(out, name, v) or try @import("hc_cascade_cli.zig").apply(a, out, name, v, u)) return;
++    if (@import("zonos_steer.zig").flag(out, name, v) or try @import("hc_cascade_cli.zig").apply(a, out, name, v, u) or try @import("kv_compress_cli.zig").apply(a, out, name, v, u)) return;
+     if (is(name, "--chat-template")) {
+         out.chat_template = v;
+         return;
+@@ -502,7 +502,7 @@ pub const parallelFixed = @import("cli_parallel.zig").parallelFixed;
+ /// What a server asks of its engine, from its flags.
+ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args) !api.Open {
+     const reclaim = try @import("sys").environment.read(bool, "TENSORFOLD_LEARN_RECLAIM_OTHERS", false);
+-    return @import("hc_cascade_cli.zig").withCascade(args, try @import("drama_cfg.zig").withGuidance(args.cfg, .{
++    return @import("kv_compress_cli.zig").withKvCompress(args, try @import("hc_cascade_cli.zig").withCascade(args, try @import("drama_cfg.zig").withGuidance(args.cfg, .{
+         .dir = dir,
+         .model_type = model_type,
+         .context = args.context,
+@@ -565,7 +565,7 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
+         .myelin_cache_dir = args.myelin_cache_dir,
+         .myelin_no_cache = args.myelin_no_cache,
+         .myelin_day0 = args.myelin_day0,
+-    }));
++    })));
+ }
+ /// --vision-video-tokens' floor: the fewest visual tokens a request's videos may share.
+ pub const video_floor: u32 = 64;
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index d141340d3..73e9f1826 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -114,6 +114,8 @@ pub const Args = struct {
+     loop_cd_omega: ?f32 = null, // its LoopCD-Hidden weight (null: the sidecar's loop_cd_omega, 0 without one)
+     hc_cascade: ?[]const u8 = null, // standalone HC-Cascade v4.0 adapter file/dir, or "off"/"none"
+     hc_cascade_phase_gated: ?bool = null, // true: phase-gated inside <think> (default), false: uniform cascade
++    kv_compress: api.KvCompress = .off, // --kv-compress: in-flight delete-only KV compaction
++    kv_budget: ?u32 = null, // --kv-budget: budget-splice's physical KV token target
+     precision: ?api.Precision = null, // an NVFP4 checkpoint's math on CUDA: NVIDIA's own (checkpoint) or full precision
+     embedding_residency: ?api.EmbeddingResidency = null,
+     mtp_drafts: ?u32 = null,
+diff --git a/zig/src/server/cli_late.zig b/zig/src/server/cli_late.zig
+index dadb82fdb..270ff51de 100644
+--- a/zig/src/server/cli_late.zig
++++ b/zig/src/server/cli_late.zig
+@@ -16,3 +16,9 @@ pub fn check(a: std.mem.Allocator, out: cli.Args, repeated: *const cli.Repeated,
+     if (repeated.hosts.items.len > 64 or repeated.origins.items.len > 64) return cli.fail(u, a, "at most 64 --allowed-host and 64 --allowed-origin entries are allowed", .{});
+     if (repeated.cors.items.len > 64) return cli.fail(u, a, "at most 64 --cors-origin entries are allowed", .{});
+ }
++
++/// `check`, then pairs of flags that only make sense together, once the command line and a config file are merged.
++pub fn checkMerged(a: std.mem.Allocator, out: cli.Args, repeated: *const cli.Repeated, u: *cli.Usage) error{ Usage, OutOfMemory }!void {
++    try check(a, out, repeated, u);
++    try @import("kv_compress_cli.zig").pairing(a, out, u);
++}
+diff --git a/zig/src/server/engines.zig b/zig/src/server/engines.zig
+index e8d5fca33..e1a195c68 100644
+--- a/zig/src/server/engines.zig
++++ b/zig/src/server/engines.zig
+@@ -82,7 +82,12 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
+         problem.* = "--record writes rows from the CUDA engine only so far: serve without --record";
+         return null;
+     }
+-    const opened = (try native.open(a, gpa, io, try released(a, io, dir, model_type, args), problem)) orelse return null;
++    const request = try released(a, io, dir, model_type, args);
++    if (kvCompressRefusal(request)) |why| {
++        problem.* = why;
++        return null;
++    }
++    const opened = (try native.open(a, gpa, io, request, problem)) orelse return null;
+     errdefer opened.close(opened.ctx);
+     if (args.stall_ns > 0) {
+         const configure = opened.engine.vtable.configure_stall orelse {
+@@ -101,11 +106,21 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_t
+         problem.* = why;
+         return false;
+     }
++    const request = try released(a, io, dir, model_type, args);
++    if (kvCompressRefusal(request)) |why| {
++        problem.* = why;
++        return false;
++    }
+     if (!@hasDecl(native, "follow")) {
+         problem.* = "this build has no tensor-parallel ranks";
+         return false;
+     }
+-    return native.follow(a, gpa, io, try released(a, io, dir, model_type, args), problem);
++    return native.follow(a, gpa, io, request, problem);
++}
++
++/// Every backend and rank refuses --kv-compress except native Inkling 2 Mini on Metal, rather than serving without it.
++fn kvCompressRefusal(request: api.Open) ?[]const u8 {
++    return @import("kv_compress_cli.zig").dispatchRefusal(request, native.backends);
+ }
+ 
+ /// The engine's request with this build's release, by which a CUDA family's rank aliases retire.
+diff --git a/zig/src/server/kv_compress_cli.zig b/zig/src/server/kv_compress_cli.zig
+new file mode 100644
+index 000000000..29c29d63c
+--- /dev/null
++++ b/zig/src/server/kv_compress_cli.zig
+@@ -0,0 +1,116 @@
++//! CLI flags for in-flight delete-only KV compaction: --kv-compress and --kv-budget.
++const std = @import("std");
++const api = @import("engine_api");
++const Flag = @import("cli_flag.zig").Flag;
++
++/// Inkling 2's 1,027-token splice tail plus 64; the engine checks the exact floor and the window again at open.
++pub const min_budget: u32 = 1091;
++
++pub const flags = [_]Flag{
++    .{ .name = "--kv-compress", .choices = &.{ "off", "noise-shed", "budget-splice" }, .native = true },
++    .{ .name = "--kv-budget", .native = true },
++};
++
++pub fn apply(a: std.mem.Allocator, out: anytype, name: []const u8, v: []const u8, u: anytype) error{ Usage, OutOfMemory }!bool {
++    if (std.mem.eql(u8, name, "--kv-compress")) {
++        out.kv_compress = if (std.mem.eql(u8, v, "noise-shed")) .noise_shed else if (std.mem.eql(u8, v, "budget-splice")) .budget_splice else .off;
++        return true;
++    }
++    if (!std.mem.eql(u8, name, "--kv-budget")) return false;
++    const n = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10) catch 0;
++    if (n < min_budget) {
++        u.message = try std.fmt.allocPrint(a, "argument --kv-budget: expected an integer of at least {d} tokens: '{s}'", .{ min_budget, v });
++        return error.Usage;
++    }
++    out.kv_budget = n;
++    return true;
++}
++
++/// Run on the merged flags (a config file's keys each pass alone first): a budget needs budget-splice.
++pub fn pairing(a: std.mem.Allocator, out: anytype, u: anytype) error{ Usage, OutOfMemory }!void {
++    if (out.kv_budget == null or out.kv_compress == .budget_splice) return;
++    u.message = try std.fmt.allocPrint(a, "argument --kv-budget: requires --kv-compress=budget-splice", .{});
++    return error.Usage;
++}
++
++/// The dispatch refusal for rank 0 and every follower: only the Metal backend serves --kv-compress (on inkling2_loop).
++pub fn dispatchRefusal(request: api.Open, backends: []const []const u8) ?[]const u8 {
++    return request.kvCompressRefusal(backends.len > 0 and std.mem.eql(u8, backends[0], "metal"));
++}
++
++/// Carry the compaction mode and budget onto `api.Open`.
++pub fn withKvCompress(args: anytype, request: api.Open) api.Open {
++    var out = request;
++    out.kv_compress = args.kv_compress;
++    out.kv_budget = args.kv_budget;
++    return out;
++}
++
++test "kv_compress CLI: modes, budget floor and request forwarding" {
++    const cli = @import("cli.zig");
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++
++    const plain = try cli.parse(a, &.{"m"}, &u);
++    try std.testing.expect(plain.kv_compress == .off and plain.kv_budget == null);
++    const plain_req = try cli.request(a, "d", "inkling2_loop", plain);
++    try std.testing.expect(plain_req.kv_compress == .off and plain_req.kv_budget == null);
++
++    const shed = try cli.parse(a, &.{ "m", "--kv-compress", "noise-shed" }, &u);
++    try std.testing.expectEqual(api.KvCompress.noise_shed, shed.kv_compress);
++
++    const splice = try cli.parse(a, &.{ "m", "--kv-compress=budget-splice", "--kv-budget", "4096" }, &u);
++    try std.testing.expectEqual(api.KvCompress.budget_splice, splice.kv_compress);
++    try std.testing.expectEqual(@as(?u32, 4096), splice.kv_budget);
++    const req = try cli.request(a, "d", "inkling2_loop", splice);
++    try std.testing.expectEqual(api.KvCompress.budget_splice, req.kv_compress);
++    try std.testing.expectEqual(@as(?u32, 4096), req.kv_budget);
++
++    const floor = try cli.parse(a, &.{ "m", "--kv-budget=1091", "--kv-compress=budget-splice" }, &u);
++    try std.testing.expectEqual(@as(?u32, 1091), floor.kv_budget);
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-budget=4096" }, &u));
++    try std.testing.expectStringStartsWith(u.message, "argument --kv-budget: requires --kv-compress=budget-splice");
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-compress=noise-shed", "--kv-budget=4096" }, &u));
++    var other: api.Open = .{ .dir = "d", .model_type = "qwen3", .kv_compress = .noise_shed };
++    const refused = "--kv-compress is supported only on inkling2_loop checkpoints with the Metal engine";
++    try std.testing.expectEqualStrings(refused, other.kvCompressRefusal(true).?);
++    other.model_type = "inkling2_loop";
++    try std.testing.expect(other.kvCompressRefusal(true) == null);
++    try std.testing.expectEqualStrings(refused, other.kvCompressRefusal(false).?);
++    const off = try cli.parse(a, &.{ "m", "--kv-compress", "off" }, &u);
++    try std.testing.expectEqual(api.KvCompress.off, off.kv_compress);
++
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-compress=bad" }, &u));
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-budget=1090" }, &u));
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-budget=lots" }, &u));
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-budget=-5" }, &u));
++}
++
++test "kv_compress CLI: a config file pairs kv_compress and kv_budget in either order" {
++    const cli = @import("cli.zig");
++    const cli_config = @import("cli_config.zig");
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++    const argv: []const []const u8 = &.{ "--config", "serve.toml" };
++    const found = (try cli_config.locate(a, argv, &u)).?;
++    for ([_][]const u8{ "model = \"m\"\nkv_compress = \"budget-splice\"\nkv_budget = 2048\n", "model = \"m\"\nkv_budget = 2048\nkv_compress = \"budget-splice\"\n" }) |text| {
++        const parsed = try cli.parse(a, (try cli_config.merge(a, argv, found, text, &u)).argv, &u);
++        try std.testing.expect(parsed.kv_compress == .budget_splice and parsed.kv_budget.? == 2048);
++    }
++    const lone = try cli_config.merge(a, argv, found, "model = \"m\"\nkv_budget = 2048\n", &u);
++    try std.testing.expectError(error.Usage, cli.parse(a, lone.argv, &u));
++}
++
++test "kv_compress CLI: dispatch (rank 0 and every follower) refuses --kv-compress off Metal Inkling 2 Mini" {
++    const o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = .noise_shed };
++    try std.testing.expect(dispatchRefusal(o, &.{"metal"}) == null);
++    for ([_][]const []const u8{ &.{"cuda"}, &.{}, &.{ "cpu", "metal" } }) |backends| {
++        try std.testing.expectStringStartsWith(dispatchRefusal(o, backends).?, "--kv-compress is supported only");
++    }
++    try std.testing.expect(dispatchRefusal(.{ .dir = "d", .model_type = "qwen3", .kv_budget = 2048 }, &.{"metal"}) != null);
++    try std.testing.expect(dispatchRefusal(.{ .dir = "d", .model_type = "qwen3" }, &.{"cuda"}) == null);
++}
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 739d84e05..faca49896 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -32,6 +32,7 @@ const usage_line = "usage: dunno serve [-h] [--config FILE.toml] [--host HOST] [
+     " [--max-inflight N] [--max-inflight-per-key N] [--requests-per-second N] [--request-burst N]" ++
+     " [--max-connections N] [--max-connections-per-address N] [--trusted-proxy ADDRESS]" ++
+     " [--context CONTEXT] [--profile stable] [--speed-up SETTINGS] [--prompt-cache-gib PROMPT_CACHE_GIB] [--prompt-cache-disk DIR]" ++
++    " [--kv-compress {off,noise-shed,budget-splice}] [--kv-budget KV_BUDGET]" ++
+     " [--workspace DIR --workspace-state DIR]" ++
+     " [--prompt-cache-over-cap] [--cache-salt-per-key] [--learn] [--learn-dir LEARN_DIR] [--learn-gib LEARN_GIB] [--learn-reclaim-others]" ++
+     " [--learn-conversations] [--handover] [--learn-daily-gib LEARN_DAILY_GIB] [--spill-max-age DAYS] [--recall] [--recall-dir RECALL_DIR]" ++
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 4e49ad83d..0c1fc7cbe 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -167,6 +167,7 @@ test {
+     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_sequence_progress_test.zig"); // the same
+     _ = @import("drama_cfg.zig");
+     _ = @import("hc_cascade_cli.zig");
++    _ = @import("kv_compress_cli.zig");
+     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_cfg_test.zig");
+     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_stream_test.zig"); // over a Unix socket pair
+     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_tempo_http_test.zig");
+diff --git a/zig/src/tensorfold.zig b/zig/src/tensorfold.zig
+index b1e05bc5c..4c12a98fb 100644
+--- a/zig/src/tensorfold.zig
++++ b/zig/src/tensorfold.zig
+@@ -209,6 +209,8 @@ pub const shared_kv = @import("core/shared_kv.zig");
+ 
+ pub const kv_pool = @import("core/kv_pool.zig");
+ pub const kv_prompts = @import("core/kv_prompts.zig");
++pub const kv_noise_gate = @import("core/kv_noise_gate.zig");
++pub const kv_evict_guard = @import("core/kv_evict_guard.zig");
+ 
+ pub const rope_freq = @import("rope_freq");
+ 

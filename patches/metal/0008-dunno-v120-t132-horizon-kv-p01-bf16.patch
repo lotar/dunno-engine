@@ -1,0 +1,3241 @@
+diff --git a/zig/build/inkling2_host.zig b/zig/build/inkling2_host.zig
+index 61fa552a6..0cac8d72c 100644
+--- a/zig/build/inkling2_host.zig
++++ b/zig/build/inkling2_host.zig
+@@ -127,6 +127,7 @@ pub fn tests(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.Bu
+                 "Inkling native snapshot vtable",
+                 "kv_compress:",
+                 "Inkling native kv-compress",
++                "horizon_kv:",
+             },
+         }));
+         const v6p_lanes_run = b.addRunArtifact(b.addTest(.{ .root_module = v6p_mod.import_table.get("lanes").? }));
+diff --git a/zig/inkling2_recording_metal.zig b/zig/inkling2_recording_metal.zig
+index a4b57daf3..b703f49b7 100644
+--- a/zig/inkling2_recording_metal.zig
++++ b/zig/inkling2_recording_metal.zig
+@@ -162,6 +162,9 @@ pub const Buffer = struct {
+     pub fn slice(b: Buffer, comptime T: type, n: usize) []T {
+         return @as([*]T, @ptrCast(@alignCast(b.contents())))[0..n];
+     }
++    pub fn gpuAddress(b: Buffer) u64 {
++        return @intFromPtr(b.id.data.ptr);
++    }
+     pub fn deinit(b: Buffer) void {
+         if (!b.id.alive or b.id.enrolled) b.id.record.bad += 1;
+         if (b.id.alive) b.id.record.gpa.free(b.id.data);
+@@ -348,6 +351,7 @@ pub const ComputeEncoder = struct {
+         e.record.commands.items[e.index].buffers[slot] = .{ .buf = b, .off = off };
+     }
+     pub fn setValue(_: ComputeEncoder, _: anytype, _: usize) void {}
++    pub fn useResources(_: ComputeEncoder, _: anytype, _: usize) void {}
+     pub fn setBytes(e: ComputeEncoder, bytes: []const u8, slot: usize) void {
+         e.record.commands.items[e.index].setBytes(bytes, slot);
+     }
+diff --git a/zig/kernels/metal/inkling2/attention_sources.zig b/zig/kernels/metal/inkling2/attention_sources.zig
+index d3f50e55d..ae4a097d6 100644
+--- a/zig/kernels/metal/inkling2/attention_sources.zig
++++ b/zig/kernels/metal/inkling2/attention_sources.zig
+@@ -4,3 +4,6 @@ const guard = @import("../threadgroup_source.zig");
+ pub const attention = guard.normalize(@embedFile("attention.metal") ++ @embedFile("decode_fast.metal"));
+ pub const prompt_attention = guard.normalize(@embedFile("../nax.h") ++ @embedFile("prompt_attention.metal") ++ @embedFile("decode_depth.metal"));
+ pub const prompt_attention_pre_m5 = guard.normalize("#define TF_SIMD_FRAGS 1\n" ++ prompt_attention);
++/// --horizon-kv's cold-slab kernels: their own library, so the pinned attention texts above stay byte-identical.
++pub const horizon_kv = guard.normalize(@embedFile("../nax.h") ++ @embedFile("horizon_kv.metal"));
++pub const horizon_kv_pre_m5 = guard.normalize("#define TF_SIMD_FRAGS 1\n" ++ horizon_kv);
+diff --git a/zig/kernels/metal/inkling2/horizon_kv.metal b/zig/kernels/metal/inkling2/horizon_kv.metal
+new file mode 100644
+index 000000000..60671f3ce
+--- /dev/null
++++ b/zig/kernels/metal/inkling2/horizon_kv.metal
+@@ -0,0 +1,330 @@
++//! Inkling 2 Mini --horizon-kv: global-visit attention over RAM cold slabs folded exactly into the hot partials.
++#include <metal_stdlib>
++using namespace metal;
++#pragma METAL fp contract(off)
++
++constant constexpr uint D = 128, REL = 16, EXTENT = 1024, KEYS = 64, PAIRS = 128, GQA = 3;
++constant constexpr float LOG2E = 1.4426950408889634f;
++
++struct InkSeg {
++  int row0, n, p0, pad;
++  long off;
++};
++struct InkPrepHorizonArgs {
++  uint heads, kv_heads, ring, global;
++  float qk_clip, rel_clip, floor_pos, alpha, eps;
++  uint tau_offset;
++};
++// One sealed slab: [visit][K, V][kv head][token][D] BF16 at `kv`, each token's original position at `pos`.
++struct HorizonSlab {
++  const device bfloat* kv;
++  const device uint* pos;
++  uint count, max_pos, visit_elems, head_elems;
++};
++struct HorizonColdArgs {
++  uint heads, kv_heads, visit, n_slabs, cold_chunks, query_pos_offset, rows;
++  float scale;
++};
++struct InkMergeHorizonArgs {
++  uint heads, window, chunk, c0, chunks, subs, cold_chunks, pad;
++};
++
++inline float hkv_warp_sum(float v) {
++  for (uint o = 16; o; o >>= 1) v += simd_shuffle_xor(v, ushort(o));
++  return v;
++}
++inline float hkv_clip(float ss, float threshold) {
++  return fmin(threshold / (precise::sqrt(ss) + 1e-6f), 1.0f);
++}
++// The contiguous slab range [lo, hi) a cold chunk folds.
++inline uint2 hkv_slabs(constant HorizonColdArgs& a, uint chunk) {
++  const uint per = (a.n_slabs + a.cold_chunks - 1) / a.cold_chunks;
++  const uint lo = min(a.n_slabs, chunk * per);
++  return uint2(lo, min(a.n_slabs, lo + per));
++}
++
++// tf_ink2_prep's arithmetic with the query temperature taken at `pos + tau_offset`: archived tokens still count.
++[[max_total_threads_per_threadgroup(32)]]
++kernel void tf_ink2_prep_horizon(const device bfloat* q_raw [[buffer(0)]], const device bfloat* k_raw [[buffer(1)]],
++    const device bfloat* v_raw [[buffer(2)]], const device bfloat* rel_raw [[buffer(3)]],
++    const device bfloat* q_scale [[buffer(4)]], const device bfloat* rel_scale [[buffer(5)]],
++    const device int* rpos [[buffer(6)]], const device int* rseg [[buffer(7)]],
++    const device InkSeg* segs [[buffer(8)]], device bfloat* q_out [[buffer(9)]],
++    device bfloat* rel_out [[buffer(10)]], device bfloat* kc [[buffer(11)]], device bfloat* vc [[buffer(12)]],
++    constant InkPrepHorizonArgs& a [[buffer(13)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint lane [[thread_index_in_threadgroup]]) {
++  const uint row = tg.x, unit = tg.y, pos = uint(rpos[row]);
++  const float tau = a.global ? 1.0f + a.alpha * precise::log(max(float(pos + a.tau_offset + 1) / a.floor_pos, 1.0f)) : 1.0f;
++  float x[4];
++  if (unit < a.heads) {
++    const size_t rh = size_t(row) * a.heads + unit;
++    for (uint i = 0; i < 4; ++i) x[i] = float(q_raw[rh * D + lane * 4 + i]) * float(q_scale[unit * D + lane * 4 + i]);
++    float ss = ((x[0] * x[0] + x[1] * x[1]) + x[2] * x[2]) + x[3] * x[3];
++    const float f = hkv_clip(hkv_warp_sum(ss), a.qk_clip);
++    for (uint i = 0; i < 4; ++i) {
++      x[i] *= f;
++      const bfloat once = bfloat(x[i]);
++      q_out[rh * D + lane * 4 + i] = a.global ? bfloat(float(once) * tau) : once;
++    }
++    const float r = lane < REL ? float(rel_raw[rh * REL + lane]) * float(rel_scale[unit * REL + lane]) : 0.0f;
++    const float rf = hkv_clip(hkv_warp_sum(r * r), a.rel_clip);
++    if (lane < REL) {
++      const bfloat once = bfloat(r * rf);
++      rel_out[rh * REL + lane] = a.global ? bfloat(float(once) * tau) : once;
++    }
++    return;
++  }
++  const bool key = unit < a.heads + a.kv_heads;
++  const uint h = key ? unit - a.heads : unit - a.heads - a.kv_heads;
++  const device bfloat* src = (key ? k_raw : v_raw) + (size_t(row) * a.kv_heads + h) * D;
++  for (uint i = 0; i < 4; ++i) x[i] = float(src[lane * 4 + i]);
++  const float ss = ((x[0] * x[0] + x[1] * x[1]) + x[2] * x[2]) + x[3] * x[3];
++  const float scale = key ? hkv_clip(hkv_warp_sum(ss), a.qk_clip) : precise::rsqrt(hkv_warp_sum(ss) / float(D) + a.eps);
++  const InkSeg s = segs[rseg[row]];
++  device bfloat* dst = (key ? kc : vc) + s.off + (size_t(h) * a.ring + pos % a.ring) * D;
++  for (uint i = 0; i < 4; ++i) dst[lane * 4 + i] = bfloat(x[i] * scale);
++}
++
++// A (row, kv head, slab range) a simdgroup over its three query heads; a slab ending EXTENT before the row is unbiased.
++[[max_total_threads_per_threadgroup(32)]]
++kernel void tf_ink2_horizon_cold_decode(const device bfloat* q [[buffer(0)]], const device bfloat* rel [[buffer(1)]],
++    const device bfloat* proj [[buffer(2)]], const device HorizonSlab* slabs [[buffer(3)]],
++    device float* cold_o [[buffer(4)]], device float2* cold_ml [[buffer(5)]], const device int* rpos [[buffer(6)]],
++    constant HorizonColdArgs& a [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
++    uint lane [[thread_index_in_simdgroup]]) {
++  const uint row = tg.x / a.kv_heads, kvh = tg.x % a.kv_heads, chunk = tg.y;
++  const uint2 range = hkv_slabs(a, chunk);
++  const uint q_log = uint(rpos[row]) + a.query_pos_offset;
++  const size_t prow0 = size_t(row) * a.heads + size_t(kvh) * GQA;
++  float4 qv[GQA];
++  float r_lane[GQA];
++  for (uint g = 0; g < GQA; ++g) {
++    qv[g] = float4(*(const device bfloat4*)(q + (prow0 + g) * D + lane * 4));
++    r_lane[g] = lane < REL ? float(rel[(prow0 + g) * REL + lane]) : 0.0f;
++  }
++  float acc[GQA][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
++  float top[GQA] = {-INFINITY, -INFINITY, -INFINITY};
++  float total[GQA] = {0.0f, 0.0f, 0.0f};
++  for (uint s = range.x; s < range.y; ++s) {
++    const HorizonSlab d = slabs[s];
++    const device bfloat* kb = d.kv + size_t(a.visit) * d.visit_elems + size_t(kvh) * d.head_elems;
++    const device bfloat* vb = kb + size_t(a.kv_heads) * d.head_elems;
++    const bool needs_check = (d.max_pos > q_log) || ((q_log - d.max_pos) < EXTENT);
++    for (uint t0 = 0; t0 < d.count; t0 += 32) {
++      const uint n = min(32u, d.count - t0);
++      float bias_lane[GQA] = {0.0f, 0.0f, 0.0f};
++      uint live_lane = lane < n ? 1u : 0u;
++      if (needs_check) {
++        const uint kp = live_lane ? d.pos[t0 + lane] : 0u;
++        live_lane = live_lane && kp <= q_log ? 1u : 0u;
++        const bool need_bias = live_lane && (q_log - kp) < EXTENT;
++        const uint dist_safe = need_bias ? q_log - kp : 0u;
++        float acc_b[GQA] = {0.0f, 0.0f, 0.0f};
++        for (uint j = 0; j < REL; ++j) {
++          const float pj = need_bias ? float(proj[j * EXTENT + dist_safe]) : 0.0f;
++          for (uint g = 0; g < GQA; ++g) acc_b[g] += simd_shuffle(r_lane[g], ushort(j)) * pj;
++        }
++        for (uint g = 0; g < GQA; ++g) bias_lane[g] = need_bias ? float(bfloat(acc_b[g])) : 0.0f;
++      }
++      for (uint t = 0; t < n; ++t) {
++        if (simd_shuffle(live_lane, ushort(t)) == 0u) continue;
++        const size_t at = size_t(t0 + t) * D + lane * 4;
++        const float4 kv = float4(*(const device bfloat4*)(kb + at));
++        const float4 vv = float4(*(const device bfloat4*)(vb + at));
++        for (uint g = 0; g < GQA; ++g) {
++          const float bias = simd_shuffle(bias_lane[g], ushort(t));
++          const float score = (hkv_warp_sum(dot(qv[g], kv)) * a.scale + bias) * LOG2E;
++          const float next = max(top[g], score), a0 = precise::exp2(top[g] - next), b0 = precise::exp2(score - next);
++          const bfloat p = bfloat(b0);
++          total[g] = total[g] * a0 + float(p);
++          for (uint i = 0; i < 4; ++i) acc[g][i] = acc[g][i] * a0 + float(p) * vv[i];
++          top[g] = next;
++        }
++      }
++    }
++  }
++  for (uint g = 0; g < GQA; ++g) {
++    const size_t slot = (prow0 + g) * a.cold_chunks + chunk;
++    if (lane == 0) cold_ml[slot] = float2(top[g], total[g]);
++    for (uint i = 0; i < 4; ++i) cold_o[slot * D + lane * 4 + i] = acc[g][i];
++  }
++}
++
++inline void hkv_rows(thread const tfp::frag<float>* s, thread float (&r)[2], bool maximum) {
++  for (uint f = 0; f < 4; ++f) for (uint h = 0; h < 2; ++h) {
++    const uint b = 4 * h;
++    float v = maximum ? max(max(s[f][b], s[f][b + 1]), max(s[f][b + 2], s[f][b + 3]))
++                      : (s[f][b] + s[f][b + 1]) + (s[f][b + 2] + s[f][b + 3]);
++    const float x = simd_shuffle_xor(v, ushort(1));
++    v = maximum ? max(v, x) : v + x;
++    const float y = simd_shuffle_xor(v, ushort(8));
++    v = maximum ? max(v, y) : v + y;
++    r[h] = maximum ? max(r[h], v) : r[h] + v;
++  }
++}
++
++// 128 (row, head) pairs, one kv head and slab range a 256-thread group: 64-key slab tiles staged, tensor-unit scores.
++[[max_total_threads_per_threadgroup(256)]]
++kernel void tf_ink2_horizon_cold_prompt(const device bfloat* q [[buffer(0)]], const device bfloat* rel [[buffer(1)]],
++    const device bfloat* proj [[buffer(2)]], const device HorizonSlab* slabs [[buffer(3)]],
++    device float* cold_o [[buffer(4)]], device float2* cold_ml [[buffer(5)]], const device int* rpos [[buffer(6)]],
++    constant HorizonColdArgs& a [[buffer(7)]], uint3 tg [[threadgroup_position_in_grid]],
++    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint t [[thread_index_in_threadgroup]]) {
++  alignas(8) threadgroup bfloat ks[KEYS * D], vs[KEYS * D];
++  const uint total = a.rows * GQA, m0 = tg.x * PAIRS;
++  if (m0 >= total) return;
++  const uint kvh = tg.y, chunk = tg.z, m = m0 + 16 * sg;
++  const uint2 range = hkv_slabs(a, chunk);
++  const short2 home = tfp::frag_home(ushort(lane));
++  const uint pair[2] = {m + uint(home.y), m + uint(home.y) + 8};
++  const bool live_row[2] = {pair[0] < total, pair[1] < total};
++  size_t prow[2];
++  uint q_log[2];
++  for (uint h = 0; h < 2; ++h) {
++    const uint p = min(pair[h], total - 1);
++    prow[h] = size_t(p / GQA) * a.heads + kvh * GQA + p % GQA;
++    q_log[h] = uint(rpos[p / GQA]) + a.query_pos_offset;
++  }
++  const device bfloat* qb0 = q + prow[0] * D;
++  const device bfloat* qb1 = q + prow[1] * D;
++  const uint far_q = min(q_log[0], q_log[1]);
++  tfp::frag<float> acc[8];
++  for (uint d = 0; d < 8; ++d) acc[d] = tfp::frag<float>(0);
++  float top[2] = {-INFINITY, -INFINITY}, mass[2] = {0.0f, 0.0f};
++  for (uint s = range.x; s < range.y; ++s) {
++    const HorizonSlab sl = slabs[s];
++    const device bfloat* kb = sl.kv + size_t(a.visit) * sl.visit_elems + size_t(kvh) * sl.head_elems;
++    const device bfloat* vb = kb + size_t(a.kv_heads) * sl.head_elems;
++    const bool unbiased = (sl.max_pos <= far_q) && ((far_q - sl.max_pos) >= EXTENT);
++    for (uint kt = 0; kt < sl.count; kt += KEYS) {
++      const uint keys = min(KEYS, sl.count - kt);
++      for (uint e = t; e < KEYS * D / 4; e += 256) {
++        const uint key = e / (D / 4);
++        const size_t at = size_t(kt + (key < keys ? key : 0u)) * D + (e % (D / 4)) * 4;
++        ((threadgroup bfloat4*)ks)[e] = key < keys ? *(const device bfloat4*)(kb + at) : bfloat4(0);
++        ((threadgroup bfloat4*)vs)[e] = key < keys ? *(const device bfloat4*)(vb + at) : bfloat4(0);
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      if (m < total) {
++        tfp::frag<float> score[4] = {tfp::frag<float>(0), tfp::frag<float>(0), tfp::frag<float>(0), tfp::frag<float>(0)};
++        for (uint d = 0; d < 8; ++d) {
++          tfp::frag<bfloat> qa, kb0, kb1, kb2, kb3;
++          tfp::frag_get_rows(qa, qb0, qb1, 16 * d, home, live_row[0], live_row[1]);
++          tfp::frag_get_t(kb0, (const threadgroup bfloat*)ks, D, 0, 16 * d, home);
++          tfp::frag_get_t(kb1, (const threadgroup bfloat*)ks, D, 16, 16 * d, home);
++          tfp::frag_get_t(kb2, (const threadgroup bfloat*)ks, D, 32, 16 * d, home);
++          tfp::frag_get_t(kb3, (const threadgroup bfloat*)ks, D, 48, 16 * d, home);
++          tfp::mma_16x32<false, true>(score[0], score[1], qa, kb0, kb1);
++          tfp::mma_16x32<false, true>(score[2], score[3], qa, kb2, kb3);
++        }
++        if (unbiased) {
++          for (uint f = 0; f < 4; ++f) for (uint e = 0; e < 8; ++e) {
++            const bool live = live_row[e >> 2] && 16 * f + uint(home.x) + TF_COL(e) < keys;
++            score[f][e] = live ? (score[f][e] * a.scale + 0.0f) * LOG2E : -INFINITY;
++          }
++        } else for (uint h = 0; h < 2; ++h) {
++          float r[REL];
++          TF_UNROLL
++          for (uint j = 0; j < REL; ++j) r[j] = live_row[h] ? float(rel[prow[h] * REL + j]) : 0.0f;
++          for (uint f = 0; f < 4; ++f) for (uint ce = 0; ce < 4; ++ce) {
++            const uint e = 4 * h + ce, key = 16 * f + uint(home.x) + TF_COL(e);
++            const uint kp = key < keys ? sl.pos[kt + key] : 0u;
++            const bool live = live_row[h] && key < keys && kp <= q_log[h];
++            const uint dist = live ? q_log[h] - kp : 0u;
++            float bias = 0.0f;
++            if (live && dist < EXTENT) {
++              float acc_b = 0.0f;
++              TF_UNROLL
++              for (uint j = 0; j < REL; ++j) acc_b += r[j] * float(proj[j * EXTENT + dist]);
++              bias = float(bfloat(acc_b));
++            }
++            score[f][e] = live ? (score[f][e] * a.scale + bias) * LOG2E : -INFINITY;
++          }
++        }
++        float peak[2] = {top[0], top[1]};
++        hkv_rows(score, peak, true);
++        float keep[2];
++        for (uint h = 0; h < 2; ++h) {
++          const float mu = peak[h] == -INFINITY ? 0.0f : peak[h];
++          keep[h] = precise::exp2(top[h] - mu);
++          top[h] = peak[h];
++          mass[h] *= keep[h];
++        }
++        tfp::frag<bfloat> p[4];
++        tfp::frag<float> rounded[4];
++        for (uint f = 0; f < 4; ++f) for (uint e = 0; e < 8; ++e) {
++          const float mu = peak[e >> 2] == -INFINITY ? 0.0f : peak[e >> 2];
++          p[f][e] = bfloat(precise::exp2(score[f][e] - mu));
++          rounded[f][e] = float(p[f][e]);
++        }
++        hkv_rows(rounded, mass, false);
++        for (uint d = 0; d < 8; ++d) for (uint e = 0; e < 8; ++e) acc[d][e] *= keep[e >> 2];
++        for (uint f = 0; f < 4; ++f) for (uint d = 0; d < 8; d += 2) {
++          tfp::frag<bfloat> v0, v1;
++          tfp::frag_get(v0, (const threadgroup bfloat*)vs, D, 16 * f, 16 * d, home);
++          tfp::frag_get(v1, (const threadgroup bfloat*)vs, D, 16 * f, 16 * d + 16, home);
++          tfp::mma_16x32<false, false>(acc[d], acc[d + 1], p[f], v0, v1);
++        }
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++  }
++  if (m >= total) return;
++  for (uint h = 0; h < 2; ++h) {
++    if (!live_row[h]) continue;
++    const size_t slot = prow[h] * a.cold_chunks + chunk;
++    for (uint d = 0; d < 8; ++d) for (uint e = 4 * h; e < 4 * h + 4; ++e)
++      cold_o[slot * D + 16 * d + uint(home.x) + TF_COL(e)] = acc[d][e];
++    if (home.x == 0) cold_ml[slot] = float2(top[h], mass[h]);
++  }
++}
++
++// Fold the cold chunks, then the hot chunks exactly as tf_ink2_merge does, then the sink and gate once in FP32.
++[[max_total_threads_per_threadgroup(128)]]
++kernel void tf_ink2_merge_horizon(const device float* part_o [[buffer(0)]], const device float2* part_ml [[buffer(1)]],
++    const device bfloat* sink [[buffer(2)]], const device bfloat* gate [[buffer(3)]], const device int* rpos [[buffer(4)]],
++    device bfloat* out [[buffer(5)]], const device float* cold_o [[buffer(6)]], const device float2* cold_ml [[buffer(7)]],
++    constant InkMergeHorizonArgs& a [[buffer(8)]], uint rh [[threadgroup_position_in_grid]],
++    uint d [[thread_index_in_threadgroup]]) {
++  const uint row = rh / a.heads, pos = uint(rpos[row]);
++  const uint lo = a.window && pos + 1 > a.window ? pos + 1 - a.window : 0;
++  float mm = -INFINITY, ll = 0.0f, o = 0.0f;
++  for (uint c = 0; c < a.cold_chunks; ++c) {
++    const size_t at = size_t(rh) * a.cold_chunks + c;
++    const float2 ml = cold_ml[at];
++    if (ml.x == -INFINITY || ml.y == 0.0f) continue;
++    const float mn = max(mm, ml.x), x = precise::exp2(mm - mn), y = precise::exp2(ml.x - mn);
++    ll = ll * x + ml.y * y;
++    o = o * x + cold_o[at * D + d] * y;
++    mm = mn;
++  }
++  for (uint c = lo / a.chunk; c <= pos / a.chunk; ++c) {
++    float cm, cl, co;
++    if (a.subs > 1) {
++      float sm = -INFINITY, sl = 0.0f, so = 0.0f;
++      const uint last = min(a.subs - 1, (pos - c * a.chunk) / 1024);
++      for (uint u = 0; u <= last; ++u) {
++        const size_t at = size_t(rh) * a.chunks + (c - a.c0) * a.subs + u;
++        const float2 ml = part_ml[at];
++        const float mn = max(sm, ml.x);
++        const float x = precise::exp2(sm - mn), y = precise::exp2(ml.x - mn);
++        sl = sl * x + ml.y * y;
++        so = so * x + part_o[at * D + d] * y;
++        sm = mn;
++      }
++      cm = sm; cl = sl; co = so;
++    } else {
++      const size_t at = size_t(rh) * a.chunks + c - (a.window ? lo / a.chunk : a.c0);
++      const float2 ml = part_ml[at];
++      cm = ml.x; cl = ml.y; co = part_o[at * D + d];
++    }
++    const float mn = max(mm, cm), x = precise::exp2(mm - mn), y = precise::exp2(cm - mn);
++    ll = ll * x + cl * y;
++    o = o * x + co * y;
++    mm = mn;
++  }
++  const float sk = float(sink[rh]) * LOG2E, mf = max(mm, sk), a0 = precise::exp2(mm - mf);
++  const float y = o * a0 / (ll * a0 + precise::exp2(sk - mf));
++  const float gv = float(gate[rh * D + d]);
++  out[rh * D + d] = bfloat(y * (1.0f / (1.0f + precise::exp(-gv))));
++}
+diff --git a/zig/kernels/metal/inkling2_facade.zig b/zig/kernels/metal/inkling2_facade.zig
+index 2b26b6ab3..25498ef98 100644
+--- a/zig/kernels/metal/inkling2_facade.zig
++++ b/zig/kernels/metal/inkling2_facade.zig
+@@ -4,6 +4,8 @@ const owner = @import("kernel_sources").inkling2;
+ pub const attention = owner.attention;
+ pub const prompt_attention = owner.prompt_attention;
+ pub const prompt_attention_pre_m5 = owner.prompt_attention_pre_m5;
++pub const horizon_kv = owner.horizon_kv;
++pub const horizon_kv_pre_m5 = owner.horizon_kv_pre_m5;
+ pub const glue = owner.glue;
+ pub const affine4 = owner.affine4;
+ pub const experts = owner.experts;
+diff --git a/zig/kernels/metal/inkling2_sources.zig b/zig/kernels/metal/inkling2_sources.zig
+index 05ea4fa62..2a4dc5e00 100644
+--- a/zig/kernels/metal/inkling2_sources.zig
++++ b/zig/kernels/metal/inkling2_sources.zig
+@@ -3,6 +3,8 @@
+ pub const attention = @import("inkling2/attention_sources.zig").attention;
+ pub const prompt_attention = @import("inkling2/attention_sources.zig").prompt_attention;
+ pub const prompt_attention_pre_m5 = @import("inkling2/attention_sources.zig").prompt_attention_pre_m5;
++pub const horizon_kv = @import("inkling2/attention_sources.zig").horizon_kv;
++pub const horizon_kv_pre_m5 = @import("inkling2/attention_sources.zig").horizon_kv_pre_m5;
+ pub const glue = @import("inkling2/glue_sources.zig").glue;
+ pub const affine4 = @import("inkling2/affine4_sources.zig").affine4;
+ pub const experts = @import("inkling2/experts_sources.zig").experts;
+diff --git a/zig/src/core/contract/inkling2_attention_metal_records.zig b/zig/src/core/contract/inkling2_attention_metal_records.zig
+index 5d3b24449..3157ab4f8 100644
+--- a/zig/src/core/contract/inkling2_attention_metal_records.zig
++++ b/zig/src/core/contract/inkling2_attention_metal_records.zig
+@@ -13,6 +13,10 @@ pub const records = [_]M{
+     .{ .name = "metal inkling2 attention scalar gqa batched tf_ink2_attn_scalar_gqa_batched", .threads = 32, .tg_memory = 0, .reserved = 32 },
+     .{ .name = "metal inkling2 attention sliding prompt tf_ink2_attn_sliding_prompt", .threads = 256, .tg_memory = 16384, .reserved = 256 },
+     .{ .name = "metal inkling2 attention merge tf_ink2_merge", .threads = 128, .tg_memory = 0, .reserved = 128 },
++    .{ .name = "metal inkling2 horizon prep tf_ink2_prep_horizon", .threads = 32, .tg_memory = 0, .reserved = 32 },
++    .{ .name = "metal inkling2 horizon cold decode tf_ink2_horizon_cold_decode", .threads = 32, .tg_memory = 0, .reserved = 32 },
++    .{ .name = "metal inkling2 horizon cold prompt tf_ink2_horizon_cold_prompt", .threads = 256, .tg_memory = 32768, .reserved = 256 },
++    .{ .name = "metal inkling2 horizon merge tf_ink2_merge_horizon", .threads = 128, .tg_memory = 0, .reserved = 128 },
+     .{ .name = "metal inkling2 prompt m5 tf_ink2_attn_prompt", .threads = 256, .tg_memory = 32768, .reserved = 256, .offline = false },
+     .{ .name = "metal inkling2 prompt pre-m5 tf_ink2_attn_prompt", .threads = 256, .tg_memory = 32768, .reserved = 256, .offline = false },
+     .{ .name = "metal inkling2 prompt m5 depth raw tf_ink2_attn_depth_raw", .threads = 256, .tg_memory = 32768, .reserved = 256, .offline = false },
+diff --git a/zig/src/core/engine_open.zig b/zig/src/core/engine_open.zig
+index fc36597df..c05f2f574 100644
+--- a/zig/src/core/engine_open.zig
++++ b/zig/src/core/engine_open.zig
+@@ -37,10 +37,15 @@ pub const Open = struct {
+     pub const slideRefusal = @import("engine_slide.zig").refusal;
+     pub const fsrRefusal = @import("engine_fsr.zig").refusal;
+     pub const hcCascadeRefusal = @import("engine_hc_cascade.zig").refusal;
+-    /// --kv-compress and --kv-budget splice the native Inkling 2 Mini Metal engine's KV cache only.
++    /// --horizon-kv-ram-mib's default: 16 GiB of unified memory for every stream's cold archive together.
++    pub const default_horizon_ram_mib: u32 = 16384;
++    /// --kv-compress, --kv-budget and --horizon-kv splice the native Inkling 2 Mini Metal engine's KV cache only.
+     pub fn kvCompressRefusal(o: Open, on_metal: bool) ?[]const u8 {
+         const on = o.kv_compress != .off or o.kv_budget != null;
+         const served = on_metal and @import("std").mem.eql(u8, o.model_type, "inkling2_loop");
++        if ((o.horizon_kv or o.horizon_kv_ram_mib != null) and !served) return "--horizon-kv is supported only on inkling2_loop checkpoints with the Metal engine";
++        if (o.horizon_kv and o.kv_compress != .budget_splice) return "--horizon-kv requires --kv-compress=budget-splice";
++        if (o.horizon_kv_ram_mib != null and !o.horizon_kv) return "--horizon-kv-ram-mib requires --horizon-kv";
+         return if (on and !served) "--kv-compress is supported only on inkling2_loop checkpoints with the Metal engine" else null;
+     }
+     dir: []const u8,
+@@ -149,4 +154,8 @@ pub const Open = struct {
+     kv_budget: ?u32 = null,
+     /// The tokenizer text compaction reads, set by the opener that holds a tokenizer (not a flag); the engine owns it.
+     kv_decoder: ?KvDecoder = null,
++    /// --horizon-kv: budget-splice keeps the clean global-visit KV it evicts in RAM and attends to it exactly.
++    horizon_kv: bool = false,
++    /// --horizon-kv-ram-mib: the cap on that archive's unified memory (null: `default_horizon_ram_mib`).
++    horizon_kv_ram_mib: ?u32 = null,
+ };
+diff --git a/zig/src/core/engine_status.zig b/zig/src/core/engine_status.zig
+index 438ffa802..f47dbc9b6 100644
+--- a/zig/src/core/engine_status.zig
++++ b/zig/src/core/engine_status.zig
+@@ -18,7 +18,8 @@ pub const FsrSource = struct {
+     read: *const fn (*anyopaque) ?Status.FsrCache,
+ };
+ 
+-pub const Memory = struct { active: u64 = 0, cache: u64 = 0, peak: u64 = 0, pinned: u64 = 0, limit: ?u64 = null };
++/// `horizon_kv_*`: --horizon-kv's archived tokens and unified-memory bytes (null when the archive is off).
++pub const Memory = struct { active: u64 = 0, cache: u64 = 0, peak: u64 = 0, pinned: u64 = 0, limit: ?u64 = null, horizon_kv_archived_tokens: ?u64 = null, horizon_kv_ram_bytes: ?u64 = null };
+ 
+ /// A backend's own memory counts for LaneHost; read from HTTP threads, so it must not touch the GPU.
+ pub const MemorySource = struct {
+diff --git a/zig/src/families/inkling2/metal/backend.zig b/zig/src/families/inkling2/metal/backend.zig
+index b48728ddc..58d39bf3a 100644
+--- a/zig/src/families/inkling2/metal/backend.zig
++++ b/zig/src/families/inkling2/metal/backend.zig
+@@ -18,6 +18,7 @@ const be = lanes.backend;
+ const decode_steps = @import("backend_decode.zig");
+ const prof = @import("profile.zig");
+ const kv_compress = @import("kv_compress.zig");
++const horizon_kv = @import("horizon_kv.zig");
+ 
+ pub const DrafterHandle = drafter_snap.Drafter;
+ pub const SavedSnap = drafter_snap.Saved;
+@@ -59,6 +60,8 @@ pub const Metal = struct {
+     kv_comp: kv_compress.Manager = .{},
+     /// `/health` memory, sampled on the engine thread at each allocation, splice and release.
+     on_memory: ?policy.MemorySink = null,
++    /// --horizon-kv's cold kernels and scratch (null, no library or buffers, when off).
++    horizon_rt: ?horizon_kv.Runtime = null,
+     pub var fail_first_draw_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+ 
+     fn profilingEnabled() !bool {
+@@ -78,10 +81,15 @@ pub const Metal = struct {
+         var ring_state = try flight.Ring.init(gpa, model.device);
+         errdefer ring_state.deinit();
+         const values = try gpa.alloc(f32, model.config.text.unpadded_vocab);
++        errdefer gpa.free(values);
+         // Async token flights read the fed token on the GPU; compaction mirrors every fed token on the host.
+         var opts = options;
+         if (opts.kv_compress != .off) opts.gpu_tokens = false;
+         out.* = .{ .gpa = gpa, .model = model, .options = opts, .scratch = scratch, .prompt = prompt, .ring = ring_state, .values = values, .profile = if (profiling) .{ .queue = model.queue } else null, .prefill_chunks = prefill_chunks, .prefill_rows = prefill_rows };
++        if (opts.horizon_kv) {
++            out.horizon_rt = try horizon_kv.Runtime.init(model.device);
++            out.kv_comp.horizon = .{ .budget = .{ .cap_bytes = opts.horizon_kv_ram_bytes }, .rt = &out.horizon_rt.? };
++        }
+         return out;
+     }
+ 
+@@ -95,6 +103,7 @@ pub const Metal = struct {
+         }
+         self.caches.deinit(self.gpa);
+         self.kv_comp.deinit(self.gpa);
++        if (self.horizon_rt) |*rt| rt.deinit();
+         self.scratch.deinit();
+         self.prompt.deinit();
+         self.gpa.free(self.values);
+@@ -162,8 +171,26 @@ pub const Metal = struct {
+         return self.verify_gen;
+     }
+ 
++    const vtable: be.Backend.VTable = .{ .prefill = prefillFn, .prefill_step = prefillStepFn, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn };
++    /// --horizon-kv adds `grow`: a decode splice past the archive's RAM cap ends its own stream, not the round.
++    const horizon_vtable: be.Backend.VTable = blk: {
++        var v = vtable;
++        v.grow = growFn;
++        break :blk v;
++    };
++
+     pub fn backend(self: *Metal) be.Backend {
+-        return .{ .keep_full_lone = true, .chunk_invariant = self.model.experts.units != null and self.options.kv_compress == .off, .ptr = self, .vtable = &.{ .prefill = prefillFn, .prefill_step = prefillStepFn, .reports_fill = true, .prepare_features = prepareFn, .features = featuresFn, .prefill_features = prefillFeaturesFn, .first = firstFn, .first_masked = firstMaskedFn, .queue = queueFn, .read = readFn, .verify = verifyFn, .keep = keepFn, .draft = draftFn, .release = releaseFn, .first_row = firstRowFn, .held = heldFn } };
++        return .{ .keep_full_lone = true, .chunk_invariant = self.model.experts.units != null and self.options.kv_compress == .off, .ptr = self, .vtable = if (self.options.horizon_kv) &horizon_vtable else &vtable };
++    }
++
++    /// Before a verify forward: make a full cache's room now, so `HorizonKvRamFull` cuts only this window's stream.
++    fn growFn(ptr: *anyopaque, w: be.Window) bool {
++        const self = cast(ptr);
++        const cache = self.caches.get(w.stream) orelse return true;
++        if (cache.len + w.rows() <= cache.capacity) return true;
++        self.ring.drain() catch return true; // verify drains again and fails the round as before
++        std.debug.assert(!self.backend().canPreempt()); // false from grow always cuts: growDecode frees its archive
++        return self.kv_comp.growDecode(self, w.stream, cache, w.rows());
+     }
+ 
+     fn cast(ptr: *anyopaque) *Metal {
+@@ -433,7 +460,8 @@ pub const Metal = struct {
+ 
+     /// Engine thread only: HTTP threads read the published copy and never touch the device.
+     pub fn publishMemory(self: *Metal) void {
+-        if (self.on_memory) |m| m.sample(m.ctx, self.model.device.allocated(), self.held);
++        const b = self.kv_comp.horizon.budget;
++        if (self.on_memory) |m| m.sample(m.ctx, self.model.device.allocated(), self.held, if (self.options.horizon_kv) .{ .tokens = b.archived_tokens, .bytes = b.used_bytes } else null);
+     }
+ 
+     pub fn snapBytes(ptr: *anyopaque, at: u32) u64 {
+diff --git a/zig/src/families/inkling2/metal/forward_attention.zig b/zig/src/families/inkling2/metal/forward_attention.zig
+index 619d85db3..fa12fa279 100644
+--- a/zig/src/families/inkling2/metal/forward_attention.zig
++++ b/zig/src/families/inkling2/metal/forward_attention.zig
+@@ -4,6 +4,7 @@ const ck = @import("../../../core/checkpoint_metal.zig");
+ const layer_plan = @import("../plan.zig");
+ const ap = @import("attention_plan.zig");
+ const attention = @import("attention.zig");
++const horizon_kv = @import("horizon_kv.zig");
+ const glue = @import("glue.zig");
+ const tree = @import("tree.zig");
+ const conv = @import("forward_conv.zig");
+@@ -104,6 +105,10 @@ pub fn attendEach(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v:
+     var kvs: [state.max_segments]attention.Cache = undefined;
+     var bases: [state.max_segments]usize = undefined;
+     var starts: [state.max_segments]u32 = undefined;
++    // --horizon-kv: a global visit's segments with archived tokens also attend to their cold slabs
++    var hkvs: [state.max_segments]?*const horizon_kv.StreamArchive = @splat(null);
++    var colds: [state.max_segments][2]u32 = undefined; // (first scratch slot, chunks), fixed by the segment alone
++    var cold_slots: horizon_kv.ColdSlots = .{};
+     var base: usize = 0;
+     for (segments, 0..) |seg, si| {
+         const rows = seg.rows;
+@@ -121,6 +126,11 @@ pub fn attendEach(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v:
+             .prompt_segs = a(at(s.segs, si * @sizeOf(ap.Seg))),
+         };
+         kvs[si] = .{ .k = a(cache.keys(v.cache_slot)), .v = a(cache.values(v.cache_slot)) };
++        hkvs[si] = if (layer0.window == 0) cache.activeHorizon() else null;
++        if (hkvs[si]) |h| {
++            if (seg_meta[si].is_tree) return error.Inkling2HorizonTree;
++            colds[si] = try cold_slots.take(h.slabs.items.len, rows);
++        }
+         base += rows;
+     }
+     for (seg_meta, 0..) |sm, si| {
+@@ -133,7 +143,9 @@ pub fn attendEach(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v:
+         } else {
+             strides[si] = ap.slotsFor(layers[si], @as(usize, specs[si].last_pos) + 1);
+             if (strides[si] > state.max_attention_stride) return error.Inkling2Partials;
+-            attention.prep(&m.attention, e, rrs[si], layers[si], prep_cfg, metas[si], raw_refs, scale_refs, q_ref, rel_ref, kvs[si]);
++            if (hkvs[si]) |h| {
++                horizon_kv.prep(h.runtime.?, e, rrs[si], layers[si], prep_cfg, metas[si], raw_refs, scale_refs, q_ref, rel_ref, kvs[si], h.tau_offset);
++            } else attention.prep(&m.attention, e, rrs[si], layers[si], prep_cfg, metas[si], raw_refs, scale_refs, q_ref, rel_ref, kvs[si]);
+         }
+     }
+     e.barrier();
+@@ -160,6 +172,11 @@ pub fn attendEach(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v:
+             const sink_ref = a(at(s.sink, b * 24 * 2));
+             const gate_ref = a(at(s.gate, b * state.query_width * 2));
+             const att_ref = a(at(s.att, b * state.query_width * 2));
++            if (hkvs[si]) |h| {
++                launches[si] = try attention.partialsReusable(&m.attention, e, rrs[si], layers[si], @intCast(strides[si]), 0, metas[si], q_ref, kvs[si], rel_ref, proj_ref, po_ref, pml_ref, m.relbias_min, segments.len, false, decode, a(at(s.rel_bias, 0)));
++                horizon_kv.coldPartials(h.runtime.?, e, h, horizon_kv.globalVisit(segments[si].cache, v.cache_slot), rrs[si], metas[si].pos, q_ref, rel_ref, proj_ref, colds[si][0], colds[si][1]);
++                continue;
++            }
+             // main's depth path, as attendSegments takes it: raw states, fold and merge in one call, so no merge below
+             depths[si] = attention.attendDepth(&m.attention, e, .{ .decode = decode, .pending_rows = segments[si].cache.pending, .original = original, .segments = segments.len }, rrs[si], layers[si], @intCast(strides[si]), s.depthStride(segments[si].cache.capacity), metas[si], q_ref, kvs[si], rel_ref, proj_ref, po_ref, pml_ref, sink_ref, gate_ref, att_ref);
+             if (!depths[si]) launches[si] = try attention.partialsReusable(&m.attention, e, rrs[si], layers[si], @intCast(strides[si]), 0, metas[si], q_ref, kvs[si], rel_ref, proj_ref, po_ref, pml_ref, m.relbias_min, segments.len, false, decode, a(at(s.rel_bias, 0)));
+@@ -171,6 +188,10 @@ pub fn attendEach(m: *const Model, e: mtl.ComputeEncoder, s: *state.Scratch, v:
+         const b = bases[si];
+         const partials_rh = if (sm.is_tree) tree_launches[si].partials_rh else launches[si].partials_rh;
+         const subs = if (sm.is_tree) @as(u32, 1) else launches[si].subs;
++        if (hkvs[si]) |h| {
++            horizon_kv.merge(h.runtime.?, e, rrs[si], layers[si], partials_rh, subs, metas[si].pos, a(at(s.part_o, b * 24 * state.max_attention_stride * ap.head_dim * 4)), a(at(s.part_ml, b * 24 * state.max_attention_stride * 8)), a(at(s.sink, b * 24 * 2)), a(at(s.gate, b * state.query_width * 2)), a(at(s.att, b * state.query_width * 2)), colds[si][0], colds[si][1]);
++            continue;
++        }
+         attention.mergeRaw(&m.attention, e, rrs[si], layers[si], partials_rh, subs, metas[si], a(at(s.part_o, b * 24 * state.max_attention_stride * ap.head_dim * 4)), a(at(s.part_ml, b * 24 * state.max_attention_stride * 8)), a(at(s.sink, b * 24 * 2)), a(at(s.gate, b * state.query_width * 2)), a(at(s.att, b * state.query_width * 2)));
+     }
+     e.barrier();
+diff --git a/zig/src/families/inkling2/metal/forward_visit.zig b/zig/src/families/inkling2/metal/forward_visit.zig
+index ce69e8fc8..59e0cf91c 100644
+--- a/zig/src/families/inkling2/metal/forward_visit.zig
++++ b/zig/src/families/inkling2/metal/forward_visit.zig
+@@ -64,7 +64,11 @@ pub fn attendSegments(m: *const Model, e: *mtl.ComputeEncoder, s: *state.Scratch
+         const last_pos: u32 = @intCast(seg.cache.len + (if (sm.is_tree) sm.max_depth else seg.rows - 1));
+         specs[si] = .{ .rows = @intCast(seg.rows), .last_pos = last_pos, .layer = layer, .is_tree = sm.is_tree };
+     }
+-    if (ap.planBatched(specs[0..segments.len], 24, 8, state.max_attention_stride, 0)) |batch| {
++    // --horizon-kv: a global visit over archived tokens attends per segment, where the cold slabs fold in
++    const cold = specs[0].layer.window == 0 and for (segments) |seg| {
++        if (seg.cache.activeHorizon() != null) break true;
++    } else false;
++    if (if (cold) null else ap.planBatched(specs[0..segments.len], 24, 8, state.max_attention_stride, 0)) |batch| {
+         var caches: [state.max_segments]attention.BatchedCache = undefined;
+         var base: usize = 0;
+         if (!fused) try transition(m, s, segments, fused, trace, scope, e, .conv, visit_index);
+diff --git a/zig/src/families/inkling2/metal/gpu_tokens_policy.zig b/zig/src/families/inkling2/metal/gpu_tokens_policy.zig
+index 31cf7eae5..1ca7fceda 100644
+--- a/zig/src/families/inkling2/metal/gpu_tokens_policy.zig
++++ b/zig/src/families/inkling2/metal/gpu_tokens_policy.zig
+@@ -6,8 +6,10 @@ const lanes = @import("lanes");
+ 
+ pub const KvCompress = @import("engine_api").KvCompress;
+ pub const TokenDecoder = @import("engine_api").KvDecoder;
+-/// Engine-thread memory samples for `/health`: Metal's allocated bytes and the state bytes it holds.
+-pub const MemorySink = struct { ctx: *anyopaque, sample: *const fn (ctx: *anyopaque, active: u64, held: u64) void };
++/// --horizon-kv's archive for `/health`: archived tokens and the unified-memory bytes their slabs take.
++pub const Horizon = struct { tokens: u64, bytes: u64 };
++/// Engine-thread `/health` samples: Metal's allocated bytes, the state bytes it holds and the archive (or null).
++pub const MemorySink = struct { ctx: *anyopaque, sample: *const fn (ctx: *anyopaque, active: u64, held: u64, horizon: ?Horizon) void };
+ 
+ /// `kv_budget` 0: budget-splice compacts to half the capacity; `kv_decoder` is required when `kv_compress` is on.
+ pub const Options = struct {
+@@ -19,6 +21,9 @@ pub const Options = struct {
+     kv_compress: KvCompress = .off,
+     kv_budget: usize = 0,
+     kv_decoder: ?TokenDecoder = null,
++    /// --horizon-kv (budget-splice only): clean evicted global-visit KV kept in RAM, capped at `horizon_kv_ram_bytes`.
++    horizon_kv: bool = false,
++    horizon_kv_ram_bytes: u64 = @as(u64, @import("engine_api").Open.default_horizon_ram_mib) << 20,
+ };
+ 
+ /// Mini's DSpark ABI is fixed: four visit taps in checkpoint order.
+diff --git a/zig/src/families/inkling2/metal/horizon_kv.zig b/zig/src/families/inkling2/metal/horizon_kv.zig
+new file mode 100644
+index 000000000..2131ab4af
+--- /dev/null
++++ b/zig/src/families/inkling2/metal/horizon_kv.zig
+@@ -0,0 +1,342 @@
++//! --horizon-kv: RAM-only BF16 slabs of budget-splice's clean global-visit evictions, attended to exactly.
++const std = @import("std");
++const mtl = @import("metal");
++const src = @import("inkling2_metal");
++const st = @import("state.zig");
++const ap = @import("attention_plan.zig");
++const attention = @import("attention.zig");
++const Ref = attention.Ref;
++
++/// Inkling 2 Mini's global visits sit at cache slots 5, 11, ..., 47 (slot % 6 == 5); visit `g` is slot / 6.
++pub const global_visits = 8;
++pub const kv_heads = 8;
++pub const head_dim = 128;
++pub const max_slab_tokens = 1024;
++/// Every global visit's K and V row of one token: 8 x 2 x 8 x 128 BF16 values.
++pub const kv_bytes_per_token = global_visits * 2 * kv_heads * head_dim * 2;
++pub const pos_bytes_per_token = 4;
++/// Cold partials of one visit's segments together: at most 1,024 rows of 24 query heads.
++pub const max_partial_slots = st.max_rows * 24;
++/// Rows up to this attend with the per-simdgroup decode kernel; wider chunks with the tensor-unit prompt kernel.
++pub const decode_rows = 4;
++/// Decode cold chunks, fixed per segment (never by who shares it): 32 rows x 24 heads x 32 = every scratch slot.
++pub const max_decode_chunks = 32;
++pub const max_prompt_chunks = 4;
++/// The cold partial scratch, made on the first archived splice: [slot][128] FP32 and [slot] (max, sum).
++pub const scratch_bytes = max_partial_slots * (head_dim * 4 + 8);
++
++comptime {
++    if (kv_bytes_per_token != 32768 or kv_heads * head_dim != st.kv_width) @compileError("horizon_kv geometry drift");
++}
++
++/// One slab's bytes: K/V rows then each token's original position, 16-byte aligned.
++pub fn slabBytes(count: usize) usize {
++    return std.mem.alignForward(usize, count * (kv_bytes_per_token + pos_bytes_per_token), 16);
++}
++
++/// Metal backs each shared buffer with whole 16 KiB pages: the archive is priced in what it really allocates.
++pub const metal_page: usize = 16384;
++
++pub fn allocBytes(len: usize) usize {
++    return if (len == 0) 0 else std.mem.alignForward(usize, len, metal_page);
++}
++
++pub fn slabAllocBytes(count: usize) usize {
++    return allocBytes(slabBytes(count));
++}
++
++/// The allocated bytes `tokens` archived tokens take, sealed in slabs of up to `max_slab_tokens`.
++pub fn neededBytes(tokens: usize) u64 {
++    const rest = tokens % max_slab_tokens;
++    return (tokens / max_slab_tokens) * slabAllocBytes(max_slab_tokens) + if (rest > 0) slabAllocBytes(rest) else 0;
++}
++
++/// The global visit a global cache slot serves, checked against the plan's layer kinds the cache recorded.
++pub fn globalVisit(cache: *const st.Cache, slot: usize) u32 {
++    std.debug.assert(cache.globals[slot] == (slot % 6 == 5));
++    return @intCast(slot / 6);
++}
++
++/// A slab as `horizon_kv.metal`'s HorizonSlab reads it: K/V and position addresses, then counts in elements.
++pub const ColdSlabDesc = extern struct { kv_addr: u64, pos_addr: u64, count: u32, max_pos: u32, visit_elems: u32, head_elems: u32 };
++comptime {
++    if (@sizeOf(ColdSlabDesc) != 32 or @offsetOf(ColdSlabDesc, "pos_addr") != 8 or @offsetOf(ColdSlabDesc, "count") != 16 or @offsetOf(ColdSlabDesc, "head_elems") != 28)
++        @compileError("ColdSlabDesc must match horizon_kv.metal's HorizonSlab");
++}
++
++/// A sealed, immutable slab in shared (unified RAM) memory: never written after its staging blit.
++pub const ColdSlab = struct { buf: mtl.Buffer, desc: ColdSlabDesc };
++
++pub fn descAllocBytes(n_slabs: usize) u64 {
++    return allocBytes(n_slabs * @sizeOf(ColdSlabDesc));
++}
++
++/// The least archive that stages anything: one full slab and its one-entry table.
++pub fn minArchiveBytes() u64 {
++    return slabAllocBytes(max_slab_tokens) + descAllocBytes(1);
++}
++
++/// Archive RAM all streams share (slabs, descriptor tables); a splice past `cap_bytes` fails before allocating.
++pub const GlobalBudget = struct {
++    cap_bytes: u64,
++    used_bytes: u64 = 0,
++    archived_tokens: u64 = 0,
++
++    /// `tokens` new slab bytes and a `slabs`-entry descriptor table, live beside the old table until commit frees it.
++    pub fn check(b: *const GlobalBudget, tokens: usize, slabs: usize) error{HorizonKvRamFull}!u64 {
++        const need = neededBytes(tokens) + descAllocBytes(slabs);
++        if (need > b.cap_bytes -| b.used_bytes) return error.HorizonKvRamFull;
++        return need;
++    }
++};
++
++/// Slabs a splice copied out before it ran; sealed into the archive only once the splice commits.
++pub const Staged = struct {
++    slabs: std.ArrayList(ColdSlab) = .empty,
++    desc_buf: ?mtl.Buffer = null,
++    tokens: u32 = 0,
++    bytes: u64 = 0,
++
++    pub fn deinit(sg: *Staged, gpa: std.mem.Allocator) void {
++        for (sg.slabs.items) |sl| sl.buf.deinit();
++        sg.slabs.deinit(gpa);
++        if (sg.desc_buf) |b| b.deinit();
++        sg.* = .{};
++    }
++};
++
++/// One stream's cold tokens in original order, and the offsets its queries and temperatures take past them.
++pub const StreamArchive = struct {
++    slabs: std.ArrayList(ColdSlab) = .empty,
++    slab_ids: std.ArrayList(@FieldType(mtl.Buffer, "id")) = .empty,
++    desc_buf: ?mtl.Buffer = null,
++    archived_tokens: u32 = 0,
++    /// Allocated (page-rounded) slab bytes plus the live descriptor table's: what Metal holds for this archive.
++    ram_bytes: u64 = 0,
++    /// Physical row + every evicted token: the logical position archived positions compare against.
++    query_pos_offset: u32 = 0,
++    /// Physical row + archived tokens: the position the global query temperature is taken at.
++    tau_offset: u32 = 0,
++    runtime: ?*const Runtime = null,
++
++    pub fn deinit(ar: *StreamArchive, gpa: std.mem.Allocator, budget: *GlobalBudget) void {
++        for (ar.slabs.items) |sl| sl.buf.deinit();
++        ar.slabs.deinit(gpa);
++        ar.slab_ids.deinit(gpa);
++        if (ar.desc_buf) |b| b.deinit();
++        budget.used_bytes -= ar.ram_bytes;
++        budget.archived_tokens -= ar.archived_tokens;
++        ar.* = .{};
++    }
++
++    /// Seal staged slabs (room reserved by `stage`), so nothing here can fail after the splice committed.
++    pub fn commit(ar: *StreamArchive, budget: *GlobalBudget, sg: *Staged) void {
++        if (sg.slabs.items.len == 0) return;
++        const old_desc = descAllocBytes(ar.slabs.items.len);
++        for (sg.slabs.items) |sl| {
++            ar.slabs.appendAssumeCapacity(sl);
++            ar.slab_ids.appendAssumeCapacity(sl.buf.id);
++        }
++        if (ar.desc_buf) |b| b.deinit();
++        ar.ram_bytes -= old_desc;
++        budget.used_bytes -= old_desc;
++        ar.desc_buf = sg.desc_buf;
++        for (ar.slabs.items, ar.desc_buf.?.slice(ColdSlabDesc, ar.slabs.items.len)) |sl, *d| d.* = sl.desc;
++        ar.archived_tokens += sg.tokens;
++        ar.ram_bytes += sg.bytes;
++        budget.archived_tokens += sg.tokens;
++        budget.used_bytes += sg.bytes;
++        sg.slabs.clearRetainingCapacity();
++        sg.desc_buf = null;
++    }
++};
++
++/// The next contiguous run of live rows in `spans`, at most `most` long.
++const Cursor = struct {
++    spans: []const [2]u32,
++    i: usize = 0,
++    at: usize,
++
++    fn next(c: *Cursor, most: usize) [2]usize {
++        while (c.at == c.spans[c.i][1]) {
++            c.i += 1;
++            c.at = c.spans[c.i][0];
++        }
++        const run = @min(most, c.spans[c.i][1] - c.at);
++        defer c.at += run;
++        return .{ c.at, run };
++    }
++};
++
++/// Copy live rows `spans` (original positions `pos_orig`) of every global visit into new slabs; the RAM cap goes first.
++pub fn stage(gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, cache: *const st.Cache, ar: *StreamArchive, budget: *const GlobalBudget, spans: []const [2]u32, pos_orig: []const u32) !Staged {
++    var tokens: usize = 0;
++    for (spans) |sp| tokens += sp[1] - sp[0];
++    if (tokens == 0) return .{};
++    const n_slabs = std.math.divCeil(usize, tokens, max_slab_tokens) catch unreachable;
++    const need = try budget.check(tokens, ar.slabs.items.len + n_slabs);
++    try ar.slabs.ensureUnusedCapacity(gpa, n_slabs);
++    try ar.slab_ids.ensureUnusedCapacity(gpa, n_slabs);
++    var out: Staged = .{ .tokens = @intCast(tokens), .bytes = need };
++    errdefer out.deinit(gpa);
++    try out.slabs.ensureTotalCapacity(gpa, n_slabs);
++    out.desc_buf = try device.buffer((ar.slabs.items.len + n_slabs) * @sizeOf(ColdSlabDesc), mtl.ResourceOptions.shared);
++    // Every buffer first, so no error leaves a blit encoder open.
++    var fill: Cursor = .{ .spans = spans, .at = spans[0][0] };
++    var left = tokens;
++    while (left > 0) : (left -= out.slabs.items[out.slabs.items.len - 1].desc.count) {
++        const count: usize = @min(left, max_slab_tokens);
++        const buf = try device.buffer(slabBytes(count), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
++        const pos = @as([*]u32, @ptrCast(@alignCast(buf.contents() + count * kv_bytes_per_token)))[0..count];
++        var t: usize = 0;
++        while (t < count) {
++            const r = fill.next(count - t);
++            @memcpy(pos[t..][0..r[1]], pos_orig[r[0]..][0..r[1]]);
++            t += r[1];
++        }
++        var max_pos: u32 = 0;
++        for (pos) |p| max_pos = @max(max_pos, p);
++        const addr = buf.gpuAddress();
++        out.slabs.appendAssumeCapacity(.{ .buf = buf, .desc = .{
++            .kv_addr = addr,
++            .pos_addr = addr + count * kv_bytes_per_token,
++            .count = @intCast(count),
++            .max_pos = max_pos,
++            .visit_elems = @intCast(2 * kv_heads * count * head_dim),
++            .head_elems = @intCast(count * head_dim),
++        } });
++    }
++    var slots: [global_visits]usize = undefined;
++    var g: usize = 0;
++    for (cache.globals, 0..) |global, slot| if (global) {
++        slots[g] = slot;
++        g += 1;
++    };
++    std.debug.assert(g == global_visits);
++    const pool = mtl.objc.Pool.push();
++    defer pool.pop();
++    const cb = queue.commandBuffer();
++    const e = cb.blit();
++    var copy: Cursor = .{ .spans = spans, .at = spans[0][0] };
++    for (out.slabs.items) |sl| {
++        const count: usize = sl.desc.count;
++        var t: usize = 0;
++        while (t < count) {
++            const r = copy.next(count - t);
++            for (slots, 0..) |slot, v| for (0..2) |side| for (0..kv_heads) |h| {
++                const base = if (side == 0) cache.key_at[slot] else cache.value_at[slot];
++                const from = base + (h * cache.ring(slot) + r[0]) * head_dim * 2;
++                const to = (((v * 2 + side) * kv_heads + h) * count + t) * head_dim * 2;
++                e.copy(cache.kv, from, sl.buf, to, r[1] * head_dim * 2);
++            };
++            t += r[1];
++        }
++    }
++    e.end();
++    cb.commit();
++    cb.wait();
++    if (cb.failure()) |msg| {
++        std.log.err("inkling2_loop horizon_kv stage: {s}", .{msg});
++        return error.GpuFailed;
++    }
++    return out;
++}
++
++/// The cold kernels, compiled at open with --horizon-kv (off: no library); scratch only once a splice archives.
++pub const Runtime = struct {
++    lib: mtl.Library,
++    prep: mtl.Pipeline,
++    decode: mtl.Pipeline,
++    prompt: mtl.Pipeline,
++    merge: mtl.Pipeline,
++    /// Private cold partials (`scratch_bytes`, which admission reserves), null until `ensureScratch`.
++    cold_o: ?mtl.Buffer = null,
++    cold_ml: ?mtl.Buffer = null,
++
++    pub fn init(device: mtl.Device) !Runtime {
++        var lib = try mtl.Library.fromSource(device, if (device.tensorUnits()) src.horizon_kv else src.horizon_kv_pre_m5, mtl.CompileOptions.mlx());
++        errdefer lib.deinit();
++        const names = [_][]const u8{ "tf_ink2_prep_horizon", "tf_ink2_horizon_cold_decode", "tf_ink2_horizon_cold_prompt", "tf_ink2_merge_horizon" };
++        const reqs = [_]usize{ 32, 32, ap.prompt_threads, ap.merge_threads };
++        var pipes: [names.len]mtl.Pipeline = undefined;
++        var made: usize = 0;
++        errdefer for (pipes[0..made]) |p| p.deinit();
++        for (names, reqs, &pipes) |name, req, *pipe| {
++            pipe.* = try mtl.Pipeline.init(device, lib, name, false);
++            made += 1;
++            if (pipe.maxThreads() < req) return error.AttentionThreads;
++        }
++        return .{ .lib = lib, .prep = pipes[0], .decode = pipes[1], .prompt = pipes[2], .merge = pipes[3] };
++    }
++
++    /// The scratch, before the first archive commits: a failure here leaves the archive and cache untouched.
++    pub fn ensureScratch(rt: *Runtime, device: mtl.Device) !void {
++        if (rt.cold_o != null) return;
++        const cold_o = try device.buffer(max_partial_slots * head_dim * 4, mtl.ResourceOptions.private);
++        errdefer cold_o.deinit();
++        rt.cold_ml = try device.buffer(max_partial_slots * 8, mtl.ResourceOptions.private);
++        rt.cold_o = cold_o;
++    }
++
++    pub fn deinit(rt: *Runtime) void {
++        if (rt.cold_ml) |b| b.deinit();
++        if (rt.cold_o) |b| b.deinit();
++        for ([_]mtl.Pipeline{ rt.merge, rt.prompt, rt.decode, rt.prep }) |p| p.deinit();
++        rt.lib.deinit();
++        rt.* = undefined;
++    }
++};
++
++pub const PrepHorizonArgs = extern struct { base: ap.PrepArgs, tau_offset: u32 };
++pub const ColdArgs = extern struct { heads: u32, kv_heads: u32, visit: u32, n_slabs: u32, cold_chunks: u32, query_pos_offset: u32, rows: u32, scale: f32 };
++pub const MergeHorizonArgs = extern struct { heads: u32, window: u32, chunk: u32, c0: u32, chunks: u32, subs: u32, cold_chunks: u32, pad: u32 = 0 };
++
++/// Cold chunks a segment's slabs split into: a function of its own rows and slabs only (see `max_decode_chunks`).
++pub fn coldChunks(n_slabs: usize, rows: u32) u32 {
++    const most: usize = if (rows <= decode_rows) max_decode_chunks else @max(1, @min(max_prompt_chunks, st.max_rows / rows));
++    return @intCast(@max(1, @min(n_slabs, most)));
++}
++
++/// A visit's cold scratch, handed out segment by segment as (first slot, chunks); past the scratch fails closed.
++pub const ColdSlots = struct {
++    used: usize = 0,
++
++    pub fn take(cs: *ColdSlots, n_slabs: usize, rows: usize) error{Inkling2HorizonScratch}![2]u32 {
++        const chunks = coldChunks(n_slabs, @intCast(rows));
++        const at = cs.used;
++        cs.used += rows * 24 * chunks;
++        if (cs.used > max_partial_slots) return error.Inkling2HorizonScratch;
++        return .{ @intCast(at), chunks };
++    }
++};
++
++/// `attention.prep` with the query temperature taken `tau_offset` positions on.
++pub fn prep(rt: *const Runtime, e: mtl.ComputeEncoder, r: ap.Rows, l: ap.Layer, c: ap.Prep, meta: attention.RowMeta, raw: [4]Ref, scales: [2]Ref, q: Ref, rel: Ref, kv: attention.Cache, tau_offset: u32) void {
++    e.setPipeline(rt.prep);
++    for (raw ++ scales ++ [_]Ref{ meta.pos, meta.seg_of, meta.segs, q, rel, kv.k, kv.v }, 0..) |x, slot| e.setBuffer(x.buf, x.off, slot);
++    e.setValue(PrepHorizonArgs{ .base = .{ .heads = r.heads, .kv_heads = r.kv_heads, .ring = l.ring, .global = @intFromBool(l.tau), .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor_pos = c.floor, .alpha = c.alpha, .eps = c.eps }, .tau_offset = tau_offset }, 13);
++    e.dispatchGroups(mtl.Size.of(r.rows, r.heads + 2 * r.kv_heads, 1), mtl.Size.of(32, 1, 1));
++}
++
++/// Every cold slab against the rows' prepared queries, into `chunks` partials a (row, head) from scratch slot `slot0`.
++pub fn coldPartials(rt: *const Runtime, e: mtl.ComputeEncoder, ar: *const StreamArchive, visit: u32, r: ap.Rows, pos: Ref, q: Ref, rel: Ref, proj: Ref, slot0: usize, chunks: u32) void {
++    e.useResources(ar.slab_ids.items, mtl.ResourceUsage.read);
++    const decode = r.rows <= decode_rows;
++    e.setPipeline(if (decode) rt.decode else rt.prompt);
++    for ([_]Ref{ q, rel, proj, .{ .buf = ar.desc_buf.? }, .{ .buf = rt.cold_o.?, .off = slot0 * head_dim * 4 }, .{ .buf = rt.cold_ml.?, .off = slot0 * 8 }, pos }, 0..) |x, slot| e.setBuffer(x.buf, x.off, slot);
++    e.setValue(ColdArgs{ .heads = r.heads, .kv_heads = r.kv_heads, .visit = visit, .n_slabs = @intCast(ar.slabs.items.len), .cold_chunks = chunks, .query_pos_offset = ar.query_pos_offset, .rows = r.rows, .scale = 1.0 / @sqrt(@as(f32, head_dim)) }, 7);
++    if (decode) {
++        e.dispatchGroups(mtl.Size.of(r.rows * r.kv_heads, chunks, 1), mtl.Size.of(32, 1, 1));
++    } else {
++        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), ap.prompt_pairs) catch unreachable;
++        e.dispatchGroups(mtl.Size.of(blocks, r.kv_heads, chunks), mtl.Size.of(ap.prompt_threads, 1, 1));
++    }
++}
++
++/// `attention.mergeRaw` that first folds the cold partials, then the hot ones, then the sink and gate.
++pub fn merge(rt: *const Runtime, e: mtl.ComputeEncoder, r: ap.Rows, l: ap.Layer, partials_rh: u32, subs: u32, pos: Ref, part_o: Ref, part_ml: Ref, sink: Ref, gate: Ref, out: Ref, slot0: usize, chunks: u32) void {
++    e.setPipeline(rt.merge);
++    for ([_]Ref{ part_o, part_ml, sink, gate, pos, out, .{ .buf = rt.cold_o.?, .off = slot0 * head_dim * 4 }, .{ .buf = rt.cold_ml.?, .off = slot0 * 8 } }, 0..) |x, slot| e.setBuffer(x.buf, x.off, slot);
++    e.setValue(MergeHorizonArgs{ .heads = r.heads, .window = l.window, .chunk = l.chunk, .c0 = 0, .chunks = partials_rh, .subs = subs, .cold_chunks = chunks }, 8);
++    e.dispatchGroups(mtl.Size.of(r.rows * r.heads, 1, 1), mtl.Size.of(ap.merge_threads, 1, 1));
++}
+diff --git a/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig b/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
+new file mode 100644
+index 000000000..9a0398220
+--- /dev/null
++++ b/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
+@@ -0,0 +1,341 @@
++//! GPU tests of horizon_kv's cold attention: cold + hot equals the whole cache; solo and shared bits agree.
++const std = @import("std");
++const mtl = @import("metal");
++const st = @import("state.zig");
++const ap = @import("attention_plan.zig");
++const attention = @import("attention.zig");
++const snapshot = @import("snapshot.zig");
++const hkv = @import("horizon_kv.zig");
++const Ref = attention.Ref;
++const gpa = std.testing.allocator;
++
++fn bf16(x: f32) u16 {
++    return @truncate(@as(u32, @bitCast(x)) >> 16);
++}
++fn f32of(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++/// Shared buffers the test fills and reads; every one is released by `deinit`.
++const Bufs = struct {
++    device: mtl.Device,
++    list: std.ArrayList(mtl.Buffer) = .empty,
++
++    fn make(b: *Bufs, bytes: usize, options: usize) !mtl.Buffer {
++        const buf = try b.device.buffer(@max(bytes, 16), options);
++        errdefer buf.deinit();
++        try b.list.append(gpa, buf);
++        return buf;
++    }
++    fn random(b: *Bufs, rnd: std.Random, n: usize, lo: f32, hi: f32) !Ref {
++        const buf = try b.make(n * 2, mtl.ResourceOptions.shared);
++        for (buf.slice(u16, n)) |*x| x.* = bf16(lo + (hi - lo) * rnd.float(f32));
++        return .{ .buf = buf };
++    }
++    fn deinit(b: *Bufs) void {
++        for (b.list.items) |buf| buf.deinit();
++        b.list.deinit(gpa);
++    }
++};
++
++/// One path's row metadata (positions from `p0`) and outputs.
++const Path = struct {
++    meta: attention.RowMeta,
++    q: Ref,
++    rel: Ref,
++    part_o: Ref,
++    part_ml: Ref,
++    att: mtl.Buffer,
++
++    fn init(b: *Bufs, rows: usize, p0: usize) !Path {
++        const pos = try b.make(rows * 4, mtl.ResourceOptions.shared);
++        for (pos.slice(i32, rows), 0..) |*p, i| p.* = @intCast(p0 + i);
++        const seg_of = try b.make(rows * 4, mtl.ResourceOptions.shared);
++        @memset(seg_of.slice(i32, rows), 0);
++        const segs = try b.make(@sizeOf(ap.Seg), mtl.ResourceOptions.shared);
++        segs.slice(ap.Seg, 1)[0] = .{ .row0 = 0, .n = @intCast(rows), .p0 = @intCast(p0), .off = 0 };
++        return .{
++            .meta = .{ .pos = .{ .buf = pos }, .seg_of = .{ .buf = seg_of }, .segs = .{ .buf = segs }, .prompt_segs = .{ .buf = segs } },
++            .q = .{ .buf = try b.make(rows * st.query_width * 2, mtl.ResourceOptions.shared) },
++            .rel = .{ .buf = try b.make(rows * st.rel_width * 2, mtl.ResourceOptions.shared) },
++            .part_o = .{ .buf = try b.make(rows * 24 * st.max_attention_stride * ap.head_dim * 4, mtl.ResourceOptions.shared) },
++            .part_ml = .{ .buf = try b.make(rows * 24 * st.max_attention_stride * 8, mtl.ResourceOptions.shared) },
++            .att = try b.make(rows * st.query_width * 2, mtl.ResourceOptions.shared),
++        };
++    }
++};
++
++/// The GPU, the attention kernels, the cold runtime with its scratch, and a whole cache of `total` random rows.
++const Rig = struct {
++    device: mtl.Device,
++    queue: mtl.Queue,
++    kernels: attention.Kernels,
++    rt: hkv.Runtime,
++    full: st.Cache,
++    b: Bufs,
++    rnd: std.Random.DefaultPrng,
++    const slot: usize = 23; // global visit 3
++    const head_bytes = ap.head_dim * 2;
++
++    fn init(r: *Rig, total: usize, seed: u64) !void {
++        r.device = mtl.Device.init() catch return error.SkipZigTest;
++        errdefer r.device.deinit();
++        r.queue = try r.device.queue();
++        errdefer r.queue.deinit();
++        r.kernels = try attention.Kernels.init(gpa, r.device);
++        errdefer r.kernels.deinit();
++        r.rt = try hkv.Runtime.init(r.device);
++        errdefer r.rt.deinit();
++        try r.rt.ensureScratch(r.device);
++        const schedule = snapshot.miniTestPlan();
++        r.full = try st.Cache.init(r.device, total, &schedule);
++        errdefer r.full.deinit();
++        r.b = .{ .device = r.device };
++        r.rnd = std.Random.DefaultPrng.init(seed);
++        const ring = r.full.ring(slot);
++        const kv_src = try r.b.random(r.rnd.random(), 2 * 8 * ring * ap.head_dim, -1, 1);
++        try r.blit(&.{ .{ kv_src.buf, 0, r.full.kv, r.full.key_at[slot], 8 * ring * head_bytes }, .{ kv_src.buf, 8 * ring * head_bytes, r.full.kv, r.full.value_at[slot], 8 * ring * head_bytes } });
++    }
++
++    fn deinit(r: *Rig) void {
++        r.b.deinit();
++        r.full.deinit();
++        r.rt.deinit();
++        r.kernels.deinit();
++        r.queue.deinit();
++        r.device.deinit();
++    }
++
++    const Copy = struct { mtl.Buffer, usize, mtl.Buffer, usize, usize };
++    fn blit(r: *Rig, copies: []const Copy) !void {
++        const pool = mtl.objc.Pool.push();
++        defer pool.pop();
++        const cb = r.queue.commandBuffer();
++        const e = cb.blit();
++        for (copies) |c| e.copy(c[0], c[1], c[2], c[3], c[4]);
++        e.end();
++        cb.commit();
++        cb.wait();
++        try std.testing.expect(cb.failure() == null);
++    }
++
++    /// The hot cache budget-splice leaves: rows [0, sink) then [sink + cold, total), packed from row 0.
++    fn hotCache(r: *Rig, total: usize, sink: usize, cold: usize) !attention.Cache {
++        const ring = r.full.ring(slot);
++        const hot_n = total - cold;
++        const ring_hot = std.mem.alignForward(usize, hot_n, ap.tile_keys);
++        const hot = try r.b.make(2 * 8 * ring_hot * head_bytes, mtl.ResourceOptions.private);
++        var copies: std.ArrayList(Copy) = .empty;
++        defer copies.deinit(gpa);
++        for (0..2) |side| for (0..8) |h| {
++            const from = (if (side == 0) r.full.key_at[slot] else r.full.value_at[slot]) + h * ring * head_bytes;
++            const to = (side * 8 * ring_hot + h * ring_hot) * head_bytes;
++            if (sink > 0) try copies.append(gpa, .{ r.full.kv, from, hot, to, sink * head_bytes });
++            try copies.append(gpa, .{ r.full.kv, from + (sink + cold) * head_bytes, hot, to + sink * head_bytes, (hot_n - sink) * head_bytes });
++        };
++        try r.blit(copies.items);
++        return .{ .k = .{ .buf = hot }, .v = .{ .buf = hot, .off = 8 * ring_hot * head_bytes } };
++    }
++
++    /// Archive `spans` of the whole cache (original positions = rows), one stage and commit each.
++    fn archive(r: *Rig, budget: *hkv.GlobalBudget, ar: *hkv.StreamArchive, spans: []const [2]u32, offset: u32) !void {
++        const pos_orig = try gpa.alloc(u32, r.full.capacity);
++        defer gpa.free(pos_orig);
++        for (pos_orig, 0..) |*p, i| p.* = @intCast(i);
++        for (spans) |sp| {
++            var staged = try hkv.stage(gpa, r.device, r.queue, &r.full, ar, budget, &.{sp}, pos_orig);
++            defer staged.deinit(gpa);
++            ar.commit(budget, &staged);
++        }
++        ar.query_pos_offset = offset;
++        ar.tau_offset = offset;
++        ar.runtime = &r.rt;
++    }
++};
++
++/// The rows' raw projections and the layer's constant inputs, drawn once and shared by every path.
++const Inputs = struct {
++    raw: [4]Ref,
++    scales: [2]Ref,
++    proj: Ref,
++    sink: Ref,
++    gate: Ref,
++
++    fn draw(b: *Bufs, rnd: std.Random, rows: usize, gate: [2]f32) !Inputs {
++        return .{
++            .raw = .{ try b.random(rnd, rows * st.query_width, -1, 1), try b.random(rnd, rows * st.kv_width, -1, 1), try b.random(rnd, rows * st.kv_width, -1, 1), try b.random(rnd, rows * st.rel_width, -1, 1) },
++            .scales = .{ try b.random(rnd, st.query_width, 0.5, 1.5), try b.random(rnd, st.rel_width, 0.5, 1.5) },
++            .proj = try b.random(rnd, 16 * ap.extent, -1, 1),
++            .sink = try b.random(rnd, rows * 24, -2, 2),
++            .gate = try b.random(rnd, rows * st.query_width, gate[0], gate[1]),
++        };
++    }
++};
++
++/// Production's hot + cold global visit for one segment of `rows` (as `forward_attention.attendEach` encodes it).
++fn horizonVisit(r: *Rig, e: mtl.ComputeEncoder, ar: *const hkv.StreamArchive, kv: attention.Cache, hot_n: usize, rows: usize, in: Inputs, p: Path, tab: Ref, segments: usize, cold: [2]u32) !void {
++    const l = ap.Layer.global(@intCast(hot_n));
++    const rr = ap.Rows{ .rows = @intCast(rows), .last_pos = @intCast(hot_n - 1) };
++    const decode = rows <= hkv.decode_rows;
++    hkv.prep(&r.rt, e, rr, l, .{}, p.meta, in.raw, in.scales, p.q, p.rel, kv, ar.tau_offset);
++    e.barrier();
++    const launch = try attention.partialsReusable(&r.kernels, e, rr, l, @intCast(ap.slotsFor(l, hot_n)), 0, p.meta, p.q, kv, p.rel, in.proj, p.part_o, p.part_ml, attention.relbias.default_min_context, segments, false, decode, tab);
++    hkv.coldPartials(&r.rt, e, ar, hkv.globalVisit(&r.full, Rig.slot), rr, p.meta.pos, p.q, p.rel, in.proj, cold[0], cold[1]);
++    e.barrier();
++    hkv.merge(&r.rt, e, rr, l, launch.partials_rh, launch.subs, p.meta.pos, p.part_o, p.part_ml, in.sink, in.gate, .{ .buf = p.att }, cold[0], cold[1]);
++}
++
++fn run(r: *Rig, comptime f: anytype, args: anytype) !void {
++    const pool = mtl.objc.Pool.push();
++    defer pool.pop();
++    const cb = r.queue.commandBuffer();
++    const e = cb.compute(.serial);
++    try @call(.auto, f, .{e} ++ args);
++    e.end();
++    cb.commit();
++    cb.wait();
++    if (cb.failure()) |msg| {
++        std.log.err("horizon_kv attention: {s}", .{msg});
++        return error.GpuFailed;
++    }
++}
++
++fn finite(v: []const u16) !void {
++    for (v) |x| if (!std.math.isFinite(f32of(x))) return error.NonFiniteOutput;
++}
++
++const Case = struct { total: usize, sink: usize = 0, cold: usize, rows: usize, gate: [2]f32 = .{ -2, 0 } };
++
++/// Tokens [sink, sink + cold) archived, the rest hot and packed: the last `rows` rows attend as on the whole cache.
++fn parity(c: Case) !void {
++    // budget-splice keeps a long tail past the sink, so packing never puts a sink key in bias range
++    if (c.sink > 0) try std.testing.expect(c.total - c.sink - c.cold - c.rows >= ap.extent);
++    var r: Rig = undefined;
++    try r.init(c.total, c.total * 131 + c.rows + c.sink);
++    defer r.deinit();
++    const hot_n = c.total - c.cold;
++    const kv_hot = try r.hotCache(c.total, c.sink, c.cold);
++    var budget: hkv.GlobalBudget = .{ .cap_bytes = 1 << 40 };
++    var ar: hkv.StreamArchive = .{};
++    defer ar.deinit(gpa, &budget);
++    try r.archive(&budget, &ar, &.{.{ @intCast(c.sink), @intCast(c.sink + c.cold) }}, @intCast(c.cold));
++    const n_slabs = std.math.divCeil(usize, c.cold, hkv.max_slab_tokens) catch unreachable;
++    try std.testing.expectEqual(n_slabs, ar.slabs.items.len);
++    try std.testing.expectEqual(hkv.neededBytes(c.cold) + hkv.descAllocBytes(n_slabs), budget.used_bytes);
++    const in = try Inputs.draw(&r.b, r.rnd.random(), c.rows, c.gate);
++    const want = try Path.init(&r.b, c.rows, c.total - c.rows);
++    const got = try Path.init(&r.b, c.rows, hot_n - c.rows);
++    const hot_only = try Path.init(&r.b, c.rows, hot_n - c.rows);
++    const tab: Ref = .{ .buf = try r.b.make(@as(usize, @min(c.rows, st.batch_rows)) * 24 * ap.extent * 2, mtl.ResourceOptions.private) };
++    var slots: hkv.ColdSlots = .{};
++    const cold = try slots.take(ar.slabs.items.len, c.rows);
++    const Enc = struct {
++        fn go(e: mtl.ComputeEncoder, rig: *Rig, cs: Case, a: *const hkv.StreamArchive, kv: attention.Cache, ins: Inputs, w: Path, g: Path, h: Path, t: Ref, cold_at: [2]u32) !void {
++            var l_full = ap.Layer.global(@intCast(cs.total));
++            l_full.ring = @intCast(rig.full.ring(Rig.slot));
++            const r_full = ap.Rows{ .rows = @intCast(cs.rows), .last_pos = @intCast(cs.total - 1) };
++            const kv_full = attention.Cache{ .k = .{ .buf = rig.full.kv, .off = rig.full.key_at[Rig.slot] }, .v = .{ .buf = rig.full.kv, .off = rig.full.value_at[Rig.slot] } };
++            attention.prep(&rig.kernels, e, r_full, l_full, .{}, w.meta, ins.raw, ins.scales, w.q, w.rel, kv_full);
++            e.barrier();
++            const s_full = ap.slotsFor(l_full, cs.total);
++            const decode = cs.rows <= hkv.decode_rows;
++            const lw = try attention.partials(&rig.kernels, e, r_full, l_full, s_full, if (decode) cs.rows * 24 * s_full * ap.subs else 0, w.meta, w.q, kv_full, w.rel, ins.proj, w.part_o, w.part_ml);
++            e.barrier();
++            attention.mergeRaw(&rig.kernels, e, r_full, l_full, lw.partials_rh, lw.subs, w.meta, w.part_o, w.part_ml, ins.sink, ins.gate, .{ .buf = w.att });
++            e.barrier();
++            try horizonVisit(rig, e, a, kv, cs.total - cs.cold, cs.rows, ins, g, t, 1, cold_at);
++            e.barrier();
++            // The planted control: the same hot rows with no cold slabs (plain merge) must be measurably wrong.
++            const l_hot = ap.Layer.global(@intCast(cs.total - cs.cold));
++            const r_hot = ap.Rows{ .rows = @intCast(cs.rows), .last_pos = @intCast(cs.total - cs.cold - 1) };
++            attention.prep(&rig.kernels, e, r_hot, l_hot, .{}, h.meta, ins.raw, ins.scales, h.q, h.rel, kv);
++            e.barrier();
++            const lh = try attention.partials(&rig.kernels, e, r_hot, l_hot, ap.slotsFor(l_hot, cs.total - cs.cold), if (decode) cs.rows * 24 * ap.slotsFor(l_hot, cs.total - cs.cold) * ap.subs else 0, h.meta, h.q, kv, h.rel, ins.proj, h.part_o, h.part_ml);
++            e.barrier();
++            attention.mergeRaw(&rig.kernels, e, r_hot, l_hot, lh.partials_rh, lh.subs, h.meta, h.part_o, h.part_ml, ins.sink, ins.gate, .{ .buf = h.att });
++        }
++    };
++    try run(&r, Enc.go, .{ &r, c, &ar, kv_hot, in, want, got, hot_only, tab, cold });
++    const n = c.rows * st.query_width;
++    const w = want.att.slice(u16, n);
++    const g = got.att.slice(u16, n);
++    try finite(w);
++    try finite(g);
++    // FP32 sums in other orders, one BF16 rounding: each value within one BF16 step of its head's largest output
++    var head: usize = 0;
++    while (head < n) : (head += ap.head_dim) {
++        var top: f32 = 0;
++        for (w[head..][0..ap.head_dim]) |x| top = @max(top, @abs(f32of(x)));
++        for (w[head..][0..ap.head_dim], g[head..][0..ap.head_dim]) |x, y| if (@abs(f32of(x) - f32of(y)) > top / 128.0) {
++            std.debug.print("horizon_kv parity {any}: {e} vs {e} (head max {e})\n", .{ c, f32of(x), f32of(y), top });
++            return error.TestUnexpectedResult;
++        };
++    }
++    // With gates in [-2, 0] outputs stay under 0.25, where one BF16 step is below the 1e-3 bound.
++    if (c.gate[1] <= 0) for (w, g) |x, y| try std.testing.expect(@abs(f32of(x) - f32of(y)) < 1e-3);
++    try finite(hot_only.att.slice(u16, n));
++    var control: f32 = 0;
++    for (w, hot_only.att.slice(u16, n)) |x, y| control = @max(control, @abs(f32of(x) - f32of(y)));
++    try std.testing.expect(control > 1e-2);
++}
++
++test "horizon_kv: near split (cold [0,256) beside hot [256,512)) matches whole-cache attention, decode and prompt" {
++    for ([_]usize{ 1, 16, 130 }) |rows| try parity(.{ .total = 512, .cold = 256, .rows = rows });
++}
++
++test "horizon_kv: long split (eight cold slabs of 1,024 below 9,216, tau past its floor) matches, decode and prompt" {
++    for ([_]usize{ 1, 16, 130 }) |rows| try parity(.{ .total = 9216, .cold = 8192, .rows = rows });
++}
++
++test "horizon_kv: a sink-kept middle splice (ragged 1,024 + 1,024 + 452 slabs), positive gates, matches" {
++    for ([_]usize{ 1, 16, 130 }) |rows| {
++        try parity(.{ .total = 64 + 2500 + 1100 + rows, .sink = 64, .cold = 2500, .rows = rows });
++        try parity(.{ .total = 64 + 2500 + 1100 + rows, .sink = 64, .cold = 2500, .rows = rows, .gate = .{ -2, 2 } });
++    }
++}
++
++test "horizon_kv: 40 cold slabs give the same bits alone and in a full 32-stream decode round (empty chunks too)" {
++    const total = 640 + 1100;
++    var r: Rig = undefined;
++    try r.init(total, 77);
++    defer r.deinit();
++    const hot_n = total - 640;
++    const kv_hot = try r.hotCache(total, 0, 640);
++    var budget: hkv.GlobalBudget = .{ .cap_bytes = 1 << 40 };
++    var ar: hkv.StreamArchive = .{};
++    defer ar.deinit(gpa, &budget);
++    var spans: [40][2]u32 = undefined;
++    for (&spans, 0..) |*sp, k| sp.* = .{ @intCast(k * 16), @intCast(k * 16 + 16) };
++    try r.archive(&budget, &ar, &spans, 640);
++    try std.testing.expectEqual(@as(usize, 40), ar.slabs.items.len);
++    const in = try Inputs.draw(&r.b, r.rnd.random(), 1, .{ -2, 2 });
++    const tab: Ref = .{ .buf = try r.b.make(24 * ap.extent * 2, mtl.ResourceOptions.private) };
++    // Alone: one 1-row segment. Shared: 32 1-row segments take the scratch in turn, as `attendEach` hands it out.
++    var solo_slots: hkv.ColdSlots = .{};
++    const solo_cold = try solo_slots.take(40, 1);
++    try std.testing.expectEqual(@as(u32, hkv.max_decode_chunks), solo_cold[1]);
++    const solo = try Path.init(&r.b, 1, hot_n - 1);
++    var shared: [st.batch_rows]Path = undefined;
++    var colds: [st.batch_rows][2]u32 = undefined;
++    var slots: hkv.ColdSlots = .{};
++    for (&shared, &colds) |*p, *c| {
++        p.* = try Path.init(&r.b, 1, hot_n - 1);
++        c.* = try slots.take(40, 1);
++        try std.testing.expectEqual(solo_cold[1], c[1]);
++    }
++    try std.testing.expectEqual(hkv.max_partial_slots, slots.used);
++    try std.testing.expectError(error.Inkling2HorizonScratch, slots.take(40, 1));
++    const Enc = struct {
++        fn alone(e: mtl.ComputeEncoder, rig: *Rig, a: *const hkv.StreamArchive, kv: attention.Cache, ins: Inputs, p: Path, t: Ref, c: [2]u32) !void {
++            try horizonVisit(rig, e, a, kv, hot_n, 1, ins, p, t, 1, c);
++        }
++        fn together(e: mtl.ComputeEncoder, rig: *Rig, a: *const hkv.StreamArchive, kv: attention.Cache, ins: Inputs, ps: []const Path, t: Ref, cs: []const [2]u32) !void {
++            for (ps, cs) |p, c| try horizonVisit(rig, e, a, kv, hot_n, 1, ins, p, t, ps.len, c);
++        }
++    };
++    try run(&r, Enc.alone, .{ &r, &ar, kv_hot, in, solo, tab, solo_cold });
++    try run(&r, Enc.together, .{ &r, &ar, kv_hot, in, @as([]const Path, &shared), tab, @as([]const [2]u32, &colds) });
++    const want = solo.att.slice(u16, st.query_width);
++    try finite(want);
++    for (&shared) |p| try std.testing.expectEqualSlices(u16, want, p.att.slice(u16, st.query_width));
++}
+diff --git a/zig/src/families/inkling2/metal/horizon_kv_test.zig b/zig/src/families/inkling2/metal/horizon_kv_test.zig
+new file mode 100644
+index 000000000..38f9ddd2c
+--- /dev/null
++++ b/zig/src/families/inkling2/metal/horizon_kv_test.zig
+@@ -0,0 +1,336 @@
++//! Tests for horizon_kv.zig's splice archive, RAM budget and scratch (its attention: horizon_kv_attn_test.zig).
++const std = @import("std");
++const mtl = @import("metal");
++const st = @import("state.zig");
++const hkv = @import("horizon_kv.zig");
++const kc = @import("kv_compress.zig");
++const kt = @import("kv_compress_test.zig");
++const Fake = kt.Fake;
++
++/// Every archived token's original position, in slab order.
++fn archivedPositions(ar: *const hkv.StreamArchive, out: *std.ArrayList(u32)) !void {
++    for (ar.slabs.items) |sl| {
++        const count: usize = sl.desc.count;
++        try std.testing.expectEqual(sl.desc.pos_addr, sl.desc.kv_addr + count * hkv.kv_bytes_per_token);
++        try std.testing.expectEqual(hkv.slabBytes(count), sl.buf.length());
++        const pos = @as([*]const u32, @ptrCast(@alignCast(sl.buf.contents() + count * hkv.kv_bytes_per_token)))[0..count];
++        try out.appendSlice(std.testing.allocator, pos);
++        try std.testing.expectEqual(pos[count - 1], sl.desc.max_pos);
++    }
++}
++
++fn horizonFake(cap_bytes: u64, m: *kc.Manager) !Fake {
++    var f = try Fake.init(3072, .budget_splice, 2048);
++    f.options.horizon_kv = true;
++    m.horizon = .{ .budget = .{ .cap_bytes = cap_bytes } };
++    return f;
++}
++
++test "horizon_kv: a clean prompt archives every budget-evicted token at 32 KiB with its position; the guard stays clean" {
++    var m: kc.Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var f = try horizonFake(1 << 34, &m);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var stream = kt.testStream();
++    var ids: [8192]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    const s = m.stateOf(&stream).?;
++    try std.testing.expect(s.splice_count >= 2 and s.evicted_noise_tokens == 0 and s.evicted_budget_tokens > 0);
++    try std.testing.expectEqual(s.evicted_budget_tokens, s.archive.archived_tokens);
++    try std.testing.expectEqual(s.archive.ram_bytes, m.horizon.budget.used_bytes);
++    try std.testing.expectEqual(@as(u64, s.archive.archived_tokens), m.horizon.budget.archived_tokens);
++    var bytes: u64 = hkv.descAllocBytes(s.archive.slabs.items.len);
++    for (s.archive.slabs.items) |sl| bytes += hkv.slabAllocBytes(sl.desc.count);
++    try std.testing.expectEqual(bytes, s.archive.ram_bytes);
++    try std.testing.expect(s.archive.ram_bytes >= @as(u64, s.archive.archived_tokens) * 32768);
++    var got: std.ArrayList(u32) = .empty;
++    defer got.deinit(std.testing.allocator);
++    try archivedPositions(&s.archive, &got);
++    var expect: std.ArrayList(u32) = .empty;
++    defer expect.deinit(std.testing.allocator);
++    var live: usize = 0;
++    for (0..ids.len) |p| {
++        if (live < s.live_pos_orig.items.len and s.live_pos_orig.items[live] == p) live += 1 else try expect.append(std.testing.allocator, @intCast(p));
++    }
++    try std.testing.expectEqualSlices(u32, expect.items, got.items);
++    try std.testing.expectEqualSlices(u32, s.live_tokens.items, s.live_pos_orig.items);
++    try std.testing.expect(s.guard.inserted_ids == 0 and s.guard.bits_set == 0 and !s.guard.saturated and s.verdict.reason == .clean);
++    try std.testing.expect(cache.horizon == &s.archive and cache.activeHorizon() == null);
++    try std.testing.expectEqual(@as(u32, @intCast(s.evicted())), s.archive.query_pos_offset);
++    try std.testing.expectEqual(s.archive.archived_tokens, s.archive.tau_offset);
++    m.release(std.testing.allocator, &stream);
++    try std.testing.expect(m.horizon.budget.used_bytes == 0 and m.horizon.budget.archived_tokens == 0);
++}
++
++test "horizon_kv: a noisy prompt sheds noise unarchived, archives only clean budget evictions, and guards only noise" {
++    var m: kc.Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var f = try horizonFake(1 << 34, &m);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var stream = kt.testStream();
++    var ids: [8192]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    for (ids[1000..1300]) |*id| id.* += Fake.noise_base;
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    const s = m.stateOf(&stream).?;
++    try std.testing.expect(s.evicted_noise_tokens >= 290 and s.evicted_budget_tokens > 0);
++    try std.testing.expectEqual(s.evicted_budget_tokens, s.archive.archived_tokens);
++    var got: std.ArrayList(u32) = .empty;
++    defer got.deinit(std.testing.allocator);
++    try archivedPositions(&s.archive, &got);
++    try std.testing.expectEqual(@as(usize, s.archive.archived_tokens), got.items.len);
++    for (got.items, 0..) |p, i| {
++        try std.testing.expect(ids[p] < Fake.noise_base);
++        if (i > 0) try std.testing.expect(p > got.items[i - 1]);
++    }
++    try std.testing.expect(!s.guard.saturated and !s.guard.unindexed_non_noise_evicted);
++    // Clean evicted words stay out of the guard (kept in RAM); without the archive they are indexed.
++    for ([_][]const u8{ "w1500", "w2000", "w3000" }) |word| try std.testing.expect(!s.guard.queryText(word).hit);
++    var plain = try Fake.init(3072, .budget_splice, 2048);
++    defer plain.deinit();
++    var m0: kc.Manager = .{};
++    defer m0.deinit(std.testing.allocator);
++    var cache0 = try st.Cache.init(plain.model.device, 3072, &plain.model.weight_plan);
++    defer cache0.deinit();
++    var stream0 = kt.testStream();
++    try plain.prefill(&m0, &stream0, &cache0, &ids, 256);
++    try std.testing.expect(m0.stateOf(&stream0).?.guard.queryText("w2000").hit and m0.stateOf(&stream0).?.archive.archived_tokens == 0);
++}
++
++test "horizon_kv: a full RAM cap refuses the splice before any cache, mirror or archive change" {
++    var m: kc.Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var f = try horizonFake(1 << 20, &m);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var stream = kt.testStream();
++    var ids: [8192]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    var at: usize = 0;
++    const failed: ?anyerror = while (at < ids.len) {
++        const end = m.chunkCap(&f, &cache, @min(256, ids.len - at), ids.len - at);
++        const before_len = cache.len;
++        const before_live = if (m.stateOf(&stream)) |s| s.live_tokens.items.len else 0;
++        m.beforeChunk(&f, &stream, &cache, end, at + end == ids.len) catch |err| {
++            const s = m.stateOf(&stream).?;
++            try std.testing.expect(cache.len == before_len and s.live_tokens.items.len == before_live and s.live_pos_orig.items.len == before_live);
++            try std.testing.expect(s.splice_count == 0 and s.evicted() == 0 and s.archive.slabs.items.len == 0 and cache.horizon == null);
++            break err;
++        };
++        cache.len += end;
++        try m.afterChunk(&f, &stream, &cache, ids[at..][0..end], at + end == ids.len);
++        at += end;
++    } else null;
++    try std.testing.expectEqual(@as(?anyerror, error.HorizonKvRamFull), failed);
++    try std.testing.expect(m.horizon.budget.used_bytes == 0 and m.horizon.budget.archived_tokens == 0);
++}
++
++test "horizon_kv: a prompt under the budget archives nothing and attaches no archive" {
++    var m: kc.Manager = .{};
++    defer m.deinit(std.testing.allocator);
++    var f = try horizonFake(1 << 34, &m);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var stream = kt.testStream();
++    var ids: [1800]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    const s = m.stateOf(&stream).?;
++    try std.testing.expect(s.evicted() == 0 and s.archive.archived_tokens == 0 and s.archive.ram_bytes == 0);
++    try std.testing.expect(cache.horizon == null and cache.activeHorizon() == null and m.horizon.budget.used_bytes == 0);
++}
++
++test "horizon_kv: slab sizes, the RAM check and cold chunk counts" {
++    try std.testing.expectEqual(@as(usize, 32768), hkv.kv_bytes_per_token);
++    try std.testing.expectEqual(@as(usize, 1024 * 32772), hkv.slabBytes(1024));
++    try std.testing.expectEqual(@as(usize, 32784), hkv.slabBytes(1));
++    // Priced in 16 KiB Metal pages: a full slab is 2,049 pages, the least archive one more for its table.
++    try std.testing.expect(hkv.allocBytes(0) == 0 and hkv.allocBytes(1) == 16384 and hkv.allocBytes(16384) == 16384);
++    try std.testing.expectEqual(@as(usize, 2049 * 16384), hkv.slabAllocBytes(1024));
++    try std.testing.expect(hkv.descAllocBytes(1) == 16384 and hkv.descAllocBytes(512) == 16384 and hkv.descAllocBytes(513) == 32768);
++    try std.testing.expectEqual(@as(u64, 2050 * 16384), hkv.minArchiveBytes());
++    try std.testing.expectEqual(@as(u64, 2 * hkv.slabAllocBytes(1024) + hkv.slabAllocBytes(5)), hkv.neededBytes(2053));
++    const b: hkv.GlobalBudget = .{ .cap_bytes = hkv.neededBytes(2048) + hkv.descAllocBytes(2) };
++    try std.testing.expectEqual(hkv.neededBytes(2048) + hkv.descAllocBytes(2), try b.check(2048, 2));
++    try std.testing.expectError(error.HorizonKvRamFull, b.check(2049, 3));
++    const over: hkv.GlobalBudget = .{ .cap_bytes = 10, .used_bytes = 20 }; // never wraps past the cap
++    try std.testing.expectError(error.HorizonKvRamFull, over.check(1, 1));
++    // A segment's chunks follow its own rows and slabs only, never who else shares the visit.
++    try std.testing.expect(hkv.coldChunks(8, 1) == 8 and hkv.coldChunks(100, 1) == 32 and hkv.coldChunks(100, 4) == 32);
++    try std.testing.expect(hkv.coldChunks(8, 130) == 4 and hkv.coldChunks(8, 512) == 2 and hkv.coldChunks(8, 1024) == 1);
++    try std.testing.expect(st.batch_rows * 24 * hkv.max_decode_chunks == hkv.max_partial_slots);
++    for ([_]usize{ 5, 16, 130, 256, 1000, 1024 }) |rows| try std.testing.expect(rows * 24 * hkv.coldChunks(64, @intCast(rows)) <= hkv.max_partial_slots);
++}
++
++test "horizon_kv: the RAM check counts the new descriptor table beside the old one, so payload-only room fails closed" {
++    const gpa = std.testing.allocator;
++    const device = mtl.Device.init() catch return error.SkipZigTest;
++    defer device.deinit();
++    const queue = try device.queue();
++    defer queue.deinit();
++    const schedule = @import("snapshot.zig").miniTestPlan();
++    var cache = try st.Cache.init(device, 2048, &schedule);
++    defer cache.deinit();
++    const pos = try gpa.alloc(u32, 2048);
++    defer gpa.free(pos);
++    for (pos, 0..) |*p, i| p.* = @intCast(i);
++    var ar: hkv.StreamArchive = .{};
++    // The slabs' pages alone fit with 16 bytes to spare; their one-entry table's page does not.
++    var budget: hkv.GlobalBudget = .{ .cap_bytes = hkv.neededBytes(1000) + 16 };
++    const at_start = device.allocated();
++    defer ar.deinit(gpa, &budget);
++    try std.testing.expectError(error.HorizonKvRamFull, hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 0, 1000 }}, pos));
++    try std.testing.expect(ar.slabs.items.len == 0 and ar.desc_buf == null and budget.used_bytes == 0);
++    budget.cap_bytes = hkv.neededBytes(1000) + hkv.descAllocBytes(1);
++    var first = try hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 0, 1000 }}, pos);
++    defer first.deinit(gpa);
++    try std.testing.expect(device.allocated() - at_start <= budget.cap_bytes); // what Metal took, never past the cap
++    ar.commit(&budget, &first);
++    try std.testing.expectEqual(budget.cap_bytes, budget.used_bytes);
++    // The new table's page lives beside the old one's until commit: one byte short of slab + new table fails
++    const used = budget.used_bytes;
++    budget.cap_bytes = used + hkv.neededBytes(500) + hkv.descAllocBytes(2) - 1;
++    try std.testing.expectError(error.HorizonKvRamFull, hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 1000, 1500 }}, pos));
++    try std.testing.expect(ar.slabs.items.len == 1 and budget.used_bytes == used);
++    budget.cap_bytes = used + hkv.neededBytes(500) + hkv.descAllocBytes(2);
++    var second = try hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 1000, 1500 }}, pos);
++    defer second.deinit(gpa);
++    try std.testing.expect(device.allocated() - at_start <= budget.cap_bytes); // old and new tables both live
++    ar.commit(&budget, &second);
++    try std.testing.expect(device.allocated() - at_start <= budget.used_bytes);
++    // After commit the old table is gone: slabs plus one two-entry table, the same on the archive and the budget.
++    try std.testing.expectEqual(hkv.neededBytes(1000) + hkv.neededBytes(500) + hkv.descAllocBytes(2), budget.used_bytes);
++    try std.testing.expectEqual(budget.used_bytes, ar.ram_bytes);
++}
++
++test "horizon_kv: cold scratch waits for the first archived splice, and without --horizon-kv no positions are mirrored" {
++    const gpa = std.testing.allocator;
++    var m: kc.Manager = .{};
++    defer m.deinit(gpa);
++    var f = try horizonFake(1 << 34, &m);
++    defer f.deinit();
++    var rt = try hkv.Runtime.init(f.model.device);
++    defer rt.deinit();
++    m.horizon.rt = &rt;
++    try std.testing.expect(rt.cold_o == null and rt.cold_ml == null);
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var short = kt.testStream();
++    var ids: [8192]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    try f.prefill(&m, &short, &cache, ids[0..1800], 256);
++    try std.testing.expect(rt.cold_o == null and cache.activeHorizon() == null);
++    m.release(gpa, &short);
++    cache.len = 0;
++    var long = kt.testStream();
++    const before = f.model.device.allocated();
++    try f.prefill(&m, &long, &cache, &ids, 256);
++    try std.testing.expect(rt.cold_o != null and rt.cold_ml != null and cache.activeHorizon() == &m.stateOf(&long).?.archive);
++    try std.testing.expect(f.model.device.allocated() - before >= hkv.scratch_bytes);
++    // budget-splice without --horizon-kv keeps no position mirror at all
++    var plain = try Fake.init(3072, .budget_splice, 2048);
++    defer plain.deinit();
++    var m0: kc.Manager = .{};
++    defer m0.deinit(gpa);
++    var cache0 = try st.Cache.init(plain.model.device, 3072, &plain.model.weight_plan);
++    defer cache0.deinit();
++    var stream0 = kt.testStream();
++    try plain.prefill(&m0, &stream0, &cache0, &ids, 256);
++    const s0 = m0.stateOf(&stream0).?;
++    try std.testing.expect(s0.splice_count > 0 and !s0.track_pos and s0.live_pos_orig.capacity == 0);
++}
++
++/// Decode one row at a time until `cache` is full, committing each like a verify round.
++fn decodeToFull(f: *Fake, m: *kc.Manager, stream: *@import("lanes").Stream, cache: *st.Cache) !void {
++    while (cache.len < cache.capacity) {
++        try m.beforeDecode(f, stream, cache, 1);
++        cache.len += 1;
++        m.onDecodeCommit(f, stream, &.{7});
++    }
++}
++
++test "horizon_kv: a refused decode splice frees its stream's archive at once, so a later stream's splice fits that round" {
++    // lanes grows a shared round's streams in order and cuts one on false (outgrown.zig); Metal never preempts
++    const gpa = std.testing.allocator;
++    var m: kc.Manager = .{};
++    defer m.deinit(gpa);
++    var f = try horizonFake(1 << 34, &m);
++    defer f.deinit();
++    var caches: [3]st.Cache = undefined;
++    for (&caches) |*c| c.* = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer for (&caches) |*c| c.deinit();
++    var streams = [_]@import("lanes").Stream{ kt.testStream(), kt.testStream(), kt.testStream() };
++    var ids: [2600]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    for (&streams, &caches) |*x, *c| {
++        try f.prefill(&m, x, c, &ids, 256);
++        try decodeToFull(&f, &m, x, c);
++    }
++    const sa = m.stateOf(&streams[0]).?;
++    const sb = m.stateOf(&streams[1]).?;
++    const sc = m.stateOf(&streams[2]).?;
++    // The third, identical stream measures one such splice's check: new pages, plus the old table's already in use
++    const before = m.horizon.budget.used_bytes;
++    const old_slabs = sc.archive.slabs.items.len;
++    try std.testing.expect(m.growDecode(&f, &streams[2], &caches[2], 1));
++    const need = m.horizon.budget.used_bytes - before + hkv.descAllocBytes(old_slabs);
++    m.release(gpa, &streams[2]);
++    // Room for one splice less a byte: A (first) is refused and hands its archive back; B's then fits
++    m.horizon.budget.cap_bytes = m.horizon.budget.used_bytes + need - 1;
++    try std.testing.expect(sa.archive.ram_bytes > 0);
++    const published = f.published;
++    try std.testing.expect(!m.growDecode(&f, &streams[0], &caches[0], 1));
++    try std.testing.expect(caches[0].horizon == null and sa.archive.archived_tokens == 0 and sa.archive.ram_bytes == 0 and f.published > published);
++    try std.testing.expect(caches[0].len == caches[0].capacity and sa.live_tokens.items.len == caches[0].len);
++    try std.testing.expectEqual(sb.archive.ram_bytes, m.horizon.budget.used_bytes);
++    try std.testing.expect(m.growDecode(&f, &streams[1], &caches[1], 1));
++    try std.testing.expect(caches[1].len < caches[1].capacity and m.horizon.budget.used_bytes <= m.horizon.budget.cap_bytes);
++    for (0..8) |_| {
++        try m.beforeDecode(&f, &streams[1], &caches[1], 1);
++        caches[1].len += 1;
++        m.onDecodeCommit(&f, &streams[1], &.{7});
++    }
++    // lanes later releases the cut A: nothing is taken off the budget twice
++    m.release(gpa, &streams[0]);
++    try std.testing.expectEqual(sb.archive.ram_bytes, m.horizon.budget.used_bytes);
++    try std.testing.expectEqual(@as(u64, sb.archive.archived_tokens), m.horizon.budget.archived_tokens);
++}
++
++test "horizon_kv: a decode splice that fails for any other reason is verify's error once, never a retried splice" {
++    const gpa = std.testing.allocator;
++    var m: kc.Manager = .{};
++    defer m.deinit(gpa);
++    var f = try horizonFake(1 << 34, &m);
++    defer f.deinit();
++    var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
++    defer cache.deinit();
++    var stream = kt.testStream();
++    var ids: [2600]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(i);
++    try f.prefill(&m, &stream, &cache, &ids, 256);
++    try decodeToFull(&f, &m, &stream, &cache);
++    // The splice's first step fails (restore has no injection seam; any failure takes this same path)
++    const Inject = struct {
++        var calls: usize = 0;
++        var ctx: u8 = 0;
++        fn decode(_: *anyopaque, _: std.mem.Allocator, _: []const u32, _: *std.ArrayList(u8), _: *std.ArrayList(u32)) anyerror!void {
++            calls += 1;
++            return error.InjectedSpliceFailure;
++        }
++        fn keep(_: *anyopaque) void {}
++    };
++    f.options.kv_decoder = .{ .ctx = &Inject.ctx, .decode = Inject.decode, .deinit = Inject.keep };
++    const s = m.stateOf(&stream).?;
++    const splices = s.splice_count;
++    try std.testing.expect(m.growDecode(&f, &stream, &cache, 1)); // not the cap: the round goes on to verify
++    try std.testing.expect(s.pending_err.? == error.InjectedSpliceFailure and Inject.calls == 1);
++    try std.testing.expectError(error.InjectedSpliceFailure, m.beforeDecode(&f, &stream, &cache, 1));
++    try std.testing.expect(Inject.calls == 1 and s.splice_count == splices and s.pending_err == null);
++}
+diff --git a/zig/src/families/inkling2/metal/kv_compress.zig b/zig/src/families/inkling2/metal/kv_compress.zig
+index ea9f21d30..b5e27b686 100644
+--- a/zig/src/families/inkling2/metal/kv_compress.zig
++++ b/zig/src/families/inkling2/metal/kv_compress.zig
+@@ -7,6 +7,7 @@ const evict = core.kv_evict_guard;
+ const st = @import("state.zig");
+ const snapshot = @import("snapshot.zig");
+ const policy = @import("gpu_tokens_policy.zig");
++const horizon_kv = @import("horizon_kv.zig");
+ 
+ pub const min_tail = snapshot.min_splice_tail;
+ /// Noise shedding rescans once this many tokens have arrived since the last scan, and before the final chunk.
+@@ -30,6 +31,13 @@ pub const StreamState = struct {
+     live_tokens: std.ArrayList(u32) = .empty,
+     /// 1 on a live token a splice moved next to an unrelated one, so the guard never glues text across a hole.
+     cut_before: std.ArrayList(u8) = .empty,
++    /// --horizon-kv only (`track_pos`): each live token's original position, in step with `live_tokens`.
++    live_pos_orig: std.ArrayList(u32) = .empty,
++    track_pos: bool = false,
++    /// --horizon-kv: the clean tokens budget-splice evicted, kept in RAM for global visits.
++    archive: horizon_kv.StreamArchive = .{},
++    /// A decode splice `growDecode` saw fail (cache maybe half written): the next `beforeDecode` returns it.
++    pending_err: ?anyerror = null,
+     guard: evict.Guard = .{},
+     verdict: evict.Verdict = .{},
+ 
+@@ -40,12 +48,14 @@ pub const StreamState = struct {
+     fn reserve(s: *StreamState, gpa: std.mem.Allocator, rows: usize) !void {
+         try s.live_tokens.ensureUnusedCapacity(gpa, rows);
+         try s.cut_before.ensureUnusedCapacity(gpa, rows);
++        if (s.track_pos) try s.live_pos_orig.ensureUnusedCapacity(gpa, rows);
+     }
+ 
+     /// Mirror rows whose room `reserve` made, so it cannot fail after their physical commit.
+     fn push(s: *StreamState, ids: []const u32) void {
+         s.live_tokens.appendSliceAssumeCapacity(ids);
+         s.cut_before.appendNTimesAssumeCapacity(0, ids.len);
++        if (s.track_pos) for (0..ids.len) |i| s.live_pos_orig.appendAssumeCapacity(@intCast(s.logical_pos + i));
+         s.logical_pos += ids.len;
+     }
+ };
+@@ -100,23 +110,29 @@ pub const Decoded = struct {
+     }
+ };
+ 
++/// --horizon-kv's RAM cap every stream's archive shares and the kernels that attend to it (set by the backend).
++pub const Horizon = struct { budget: horizon_kv.GlobalBudget = .{ .cap_bytes = 0 }, rt: ?*horizon_kv.Runtime = null };
++
+ pub const Manager = struct {
+     states: std.AutoHashMapUnmanaged(*lanes.Stream, *StreamState) = .empty,
++    horizon: Horizon = .{},
+ 
+     pub fn deinit(m: *Manager, gpa: std.mem.Allocator) void {
+         var it = m.states.valueIterator();
+-        while (it.next()) |s| free(gpa, s.*);
++        while (it.next()) |s| m.free(gpa, s.*);
+         m.states.deinit(gpa);
+     }
+ 
+-    fn free(gpa: std.mem.Allocator, s: *StreamState) void {
++    fn free(m: *Manager, gpa: std.mem.Allocator, s: *StreamState) void {
++        s.archive.deinit(gpa, &m.horizon.budget);
+         s.live_tokens.deinit(gpa);
+         s.cut_before.deinit(gpa);
++        s.live_pos_orig.deinit(gpa);
+         gpa.destroy(s);
+     }
+ 
+     pub fn release(m: *Manager, gpa: std.mem.Allocator, stream: *lanes.Stream) void {
+-        if (m.states.fetchRemove(stream)) |e| free(gpa, e.value);
++        if (m.states.fetchRemove(stream)) |e| m.free(gpa, e.value);
+     }
+ 
+     pub fn evictedOf(m: *const Manager, stream: *lanes.Stream) usize {
+@@ -134,11 +150,11 @@ pub const Manager = struct {
+     }
+ 
+     /// A stream's state, seeded with the rows a prompt-cache restore put in its cache.
+-    fn open(m: *Manager, gpa: std.mem.Allocator, stream: *lanes.Stream, cache: *const st.Cache) !*StreamState {
++    fn open(m: *Manager, gpa: std.mem.Allocator, stream: *lanes.Stream, cache: *const st.Cache, track_pos: bool) !*StreamState {
+         if (m.states.get(stream)) |s| return s;
+         const s = try gpa.create(StreamState);
+-        s.* = .{};
+-        errdefer free(gpa, s);
++        s.* = .{ .track_pos = track_pos };
++        errdefer m.free(gpa, s);
+         try s.reserve(gpa, cache.len);
+         s.push(stream.prompt()[0..cache.len]);
+         try m.states.put(gpa, stream, s);
+@@ -165,7 +181,7 @@ pub const Manager = struct {
+     pub fn beforeChunk(m: *Manager, metal: anytype, stream: *lanes.Stream, cache: *st.Cache, next_end: usize, is_final_chunk: bool) !void {
+         const mode = metal.options.kv_compress;
+         if (mode == .off) return;
+-        const s = try m.open(metal.gpa, stream, cache);
++        const s = try m.open(metal.gpa, stream, cache, metal.options.horizon_kv);
+         try s.reserve(metal.gpa, next_end);
+         if (mode == .noise_shed) {
+             if (cache.len <= min_tail + 64 or (!is_final_chunk and cache.len -| s.last_noise_scan < scan_every)) return;
+@@ -176,16 +192,16 @@ pub const Manager = struct {
+             defer d.deinit(metal.gpa);
+             const plan = gate.detectNoise(s.live_tokens.items[from..], d.text.items, d.ends.items, 0, min_tail);
+             if (plan.holes_len == 0) return;
+-            try compact(metal, s, cache, &plan, &plan, from, &d);
++            try compact(metal, s, cache, &plan, &plan, from, &d, null);
+             s.last_noise_scan = cache.len;
+             return;
+         }
+         const budget = targetBudget(metal, cache);
+         const floor = min_tail + sinkKeep(budget);
+         if (is_final_chunk) {
+-            if (cache.len + next_end > budget) try toBudget(metal, s, cache, @max(floor, budget -| next_end));
++            if (cache.len + next_end > budget) try m.toBudget(metal, s, cache, @max(floor, budget -| next_end));
+         } else if (cache.len + next_end > cache.capacity) {
+-            try toBudget(metal, s, cache, @max(floor, @min(budget, cache.capacity -| next_end)));
++            try m.toBudget(metal, s, cache, @max(floor, @min(budget, cache.capacity -| next_end)));
+         }
+         if (cache.len + next_end > cache.capacity) return error.Inkling2ContextFull;
+     }
+@@ -214,13 +230,35 @@ pub const Manager = struct {
+     pub fn beforeDecode(m: *Manager, metal: anytype, stream: *lanes.Stream, cache: *st.Cache, rows: usize) !void {
+         if (metal.options.kv_compress == .off) return;
+         const s = m.states.get(stream) orelse return error.UnknownInklingStream;
++        if (s.pending_err) |err| {
++            s.pending_err = null;
++            return err;
++        }
+         try s.reserve(metal.gpa, rows);
+         if (metal.options.kv_compress != .budget_splice or cache.len + rows <= cache.capacity) return;
+         const budget = targetBudget(metal, cache);
+-        try toBudget(metal, s, cache, @max(min_tail + sinkKeep(budget), @min(budget, cache.capacity -| rows)));
++        try m.toBudget(metal, s, cache, @max(min_tail + sinkKeep(budget), @min(budget, cache.capacity -| rows)));
+         if (cache.len + rows > cache.capacity) return error.Inkling2ContextFull;
+     }
+ 
++    /// lanes' `grow`: false (lanes cuts only this stream; Metal never preempts) when its splice passes the archive cap.
++    pub fn growDecode(m: *Manager, metal: anytype, stream: *lanes.Stream, cache: *st.Cache, rows: usize) bool {
++        m.beforeDecode(metal, stream, cache, rows) catch |err| {
++            const s = m.states.get(stream) orelse return true; // verify's own call reports the unknown stream
++            if (err != error.HorizonKvRamFull) {
++                s.pending_err = err;
++                return true;
++            }
++            std.log.warn("inkling2_loop: --horizon-kv archive full ({d} of {d} bytes): this stream ends, the others continue", .{ m.horizon.budget.used_bytes, m.horizon.budget.cap_bytes });
++            // A cut stream never runs again: its archive returns now, so later streams in this round can use it
++            cache.horizon = null;
++            s.archive.deinit(metal.gpa, &m.horizon.budget);
++            metal.publishMemory();
++            return false;
++        };
++        return true;
++    }
++
+     /// Committed decode rows join the mirror (room reserved before the forward), so it stays in step with `cache.len`.
+     pub fn onDecodeCommit(m: *Manager, metal: anytype, stream: *lanes.Stream, tokens: []const u32) void {
+         if (metal.options.kv_compress == .off) return;
+@@ -235,6 +273,18 @@ pub const Manager = struct {
+         for (path, ids[0..path.len]) |r, *id| id.* = if (r == 0) w.pending else w.tokens[r - 1];
+         m.onDecodeCommit(metal, w.stream, ids[0..path.len]);
+     }
++
++    /// Noise spans first, then the oldest middle, until at most `target` rows remain.
++    fn toBudget(m: *Manager, metal: anytype, s: *StreamState, cache: *st.Cache, target: usize) !void {
++        if (cache.len <= target) return;
++        const ids = s.live_tokens.items;
++        var d = try Decoded.of(metal, ids, s.cut_before.items);
++        defer d.deinit(metal.gpa);
++        const sink = sinkKeep(targetBudget(metal, cache));
++        const noise = gate.detectNoise(ids, d.text.items, d.ends.items, sink, min_tail);
++        const plan = gate.budgetFrom(&noise, ids.len, sink, min_tail, target);
++        if (plan.holes_len > 0) try compact(metal, s, cache, &plan, &noise, 0, &d, if (metal.options.horizon_kv) &m.horizon else null);
++    }
+ };
+ 
+ pub fn targetBudget(metal: anytype, cache: *const st.Cache) usize {
+@@ -246,25 +296,23 @@ pub fn budgetOf(kv_budget: usize, capacity: usize) usize {
+     return if (kv_budget > 0) kv_budget else @max(min_tail + 128, capacity / 2);
+ }
+ 
+-/// Noise spans first, then the oldest middle, until at most `target` rows remain.
+-fn toBudget(metal: anytype, s: *StreamState, cache: *st.Cache, target: usize) !void {
+-    if (cache.len <= target) return;
+-    const ids = s.live_tokens.items;
+-    var d = try Decoded.of(metal, ids, s.cut_before.items);
+-    defer d.deinit(metal.gpa);
+-    const sink = sinkKeep(targetBudget(metal, cache));
+-    const noise = gate.detectNoise(ids, d.text.items, d.ends.items, sink, min_tail);
+-    const plan = gate.budgetFrom(&noise, ids.len, sink, min_tail, target);
+-    if (plan.holes_len > 0) try compact(metal, s, cache, &plan, &noise, 0, &d);
+-}
+-
+-/// Splice the live cache through the zero-RoPE snapshot path, then index what left and drop it from the mirror.
+-pub fn compact(metal: anytype, s: *StreamState, cache: *st.Cache, plan: *const gate.Plan, noise: *const gate.Plan, from: usize, d: *const Decoded) !void {
++/// Splice the live cache (zero-RoPE snapshots), index what left, drop it; `hz` archives clean rows staged before it.
++pub fn compact(metal: anytype, s: *StreamState, cache: *st.Cache, plan: *const gate.Plan, noise: *const gate.Plan, from: usize, d: *const Decoded, hz: ?*Horizon) !void {
+     var holes: [gate.max_holes]gate.Hole = undefined;
+     for (plan.holes(), holes[0..plan.holes_len]) |h, *out| out.* = .{ h[0] + @as(u32, @intCast(from)), h[1] + @as(u32, @intCast(from)) };
+     const hs = holes[0..plan.holes_len];
+     const device = metal.model.device;
+     const queue = metal.model.queue;
++    var staged: horizon_kv.Staged = .{};
++    defer staged.deinit(metal.gpa);
++    if (hz) |h| {
++        var clean: std.ArrayList([2]u32) = .empty;
++        defer clean.deinit(metal.gpa);
++        var it = Spans.init(plan, noise);
++        while (it.next()) |sp| if (!sp.is_noise) try clean.append(metal.gpa, .{ @intCast(sp.x + from), @intCast(sp.y + from) });
++        staged = try horizon_kv.stage(metal.gpa, device, queue, cache, &s.archive, &h.budget, clean.items, s.live_pos_orig.items);
++        if (staged.tokens > 0) if (h.rt) |rt| try rt.ensureScratch(device);
++    }
+     {
+         var src = try snapshot.save(device, queue, cache);
+         defer src.free();
+@@ -278,40 +326,80 @@ pub fn compact(metal: anytype, s: *StreamState, cache: *st.Cache, plan: *const g
+         cache.tap = .{};
+         cache.fill_tap = .{};
+     }
++    if (hz) |h| {
++        s.archive.commit(&h.budget, &staged);
++        s.archive.runtime = h.rt;
++    }
+     metal.publishMemory();
+-    indexSegments(&s.guard, plan, noise, d);
++    indexSegments(&s.guard, plan, noise, d, hz != null);
+     const live = s.live_tokens.items;
+     const cuts = s.cut_before.items;
++    const orig = s.live_pos_orig.items;
+     var w: usize = hs[0][0];
+     for (hs, 0..) |h, i| {
+         const next = if (i + 1 < hs.len) hs[i + 1][0] else live.len;
+         std.mem.copyForwards(u32, live[w..], live[h[1]..next]);
+         std.mem.copyForwards(u8, cuts[w..], cuts[h[1]..next]);
++        if (s.track_pos) std.mem.copyForwards(u32, orig[w..], orig[h[1]..next]);
+         if (next > h[1]) cuts[w] = 1;
+         w += next - h[1];
+     }
+     s.live_tokens.shrinkRetainingCapacity(w);
+     s.cut_before.shrinkRetainingCapacity(w);
++    if (s.track_pos) s.live_pos_orig.shrinkRetainingCapacity(w);
+     s.evicted_noise_tokens += plan.deleted_noise;
+     s.evicted_budget_tokens += plan.deleted_budget;
+     s.splice_count += 1;
+-    std.debug.assert(s.live_tokens.items.len == cache.len and s.cut_before.items.len == cache.len);
++    s.archive.query_pos_offset = @intCast(s.evicted());
++    s.archive.tau_offset = s.archive.archived_tokens;
++    cache.horizon = if (s.archive.archived_tokens > 0) &s.archive else null;
++    std.debug.assert(s.live_tokens.items.len == cache.len and s.cut_before.items.len == cache.len and (!s.track_pos or s.live_pos_orig.items.len == cache.len));
+ }
+ 
+-/// Each hole's noise and clean stretches go into the guard apart, so a merged hole still fails closed on clean text.
+-pub fn indexSegments(g: *evict.Guard, plan: *const gate.Plan, noise: *const gate.Plan, d: *const Decoded) void {
+-    const nh = noise.holes();
+-    var k: usize = 0;
+-    for (plan.holes()) |h| {
+-        var x: usize = h[0];
+-        while (k < nh.len and nh[k][1] <= h[0]) k += 1;
+-        while (k < nh.len and nh[k][1] <= h[1]) : (k += 1) {
+-            if (nh[k][0] > x) record(g, d, x, nh[k][0], false);
+-            record(g, d, nh[k][0], nh[k][1], true);
+-            x = nh[k][1];
++/// A hole's disjoint stretch `[x, y)` of plan rows, noise or clean.
++pub const Span = struct { x: usize, y: usize, is_noise: bool };
++
++/// Every hole of `plan` cut into its noise stretches (from `noise`) and the clean stretches between them, in order.
++pub const Spans = struct {
++    holes: []const gate.Hole,
++    noise: []const gate.Hole,
++    h: usize = 0,
++    k: usize = 0,
++    x: ?usize = null,
++
++    pub fn init(plan: *const gate.Plan, noise: *const gate.Plan) Spans {
++        return .{ .holes = plan.holes(), .noise = noise.holes() };
++    }
++
++    pub fn next(it: *Spans) ?Span {
++        while (it.h < it.holes.len) {
++            const hole = it.holes[it.h];
++            const x = it.x orelse blk: {
++                while (it.k < it.noise.len and it.noise[it.k][1] <= hole[0]) it.k += 1;
++                break :blk hole[0];
++            };
++            if (it.k < it.noise.len and it.noise[it.k][1] <= hole[1]) {
++                const n = it.noise[it.k];
++                if (n[0] > x) {
++                    it.x = n[0];
++                    return .{ .x = x, .y = n[0], .is_noise = false };
++                }
++                it.k += 1;
++                it.x = n[1];
++                return .{ .x = n[0], .y = n[1], .is_noise = true };
++            }
++            it.h += 1;
++            it.x = null;
++            if (x < hole[1]) return .{ .x = x, .y = hole[1], .is_noise = false };
+         }
+-        if (x < h[1]) record(g, d, x, h[1], false);
++        return null;
+     }
++};
++
++/// Hole stretches go into the guard apart (merged holes fail closed on clean text); `archived` keeps clean ones out.
++pub fn indexSegments(g: *evict.Guard, plan: *const gate.Plan, noise: *const gate.Plan, d: *const Decoded, archived: bool) void {
++    var it = Spans.init(plan, noise);
++    while (it.next()) |sp| if (sp.is_noise or !archived) record(g, d, sp.x, sp.y, sp.is_noise);
+ }
+ 
+ /// Tokens `[x, y)` indexed per stretch between earlier cuts; any clean stretch with no identifier fails closed.
+@@ -369,8 +457,13 @@ fn modeName(mode: policy.KvCompress) []const u8 {
+ fn telemetry(metal: anytype, cache: *const st.Cache, logical: usize, s: ?*const StreamState) void {
+     const row: u64 = 2 * st.kv_width * 2;
+     const v = if (s) |x| x.verdict else evict.Verdict{};
+-    std.log.info("kv_compress_telemetry {{\"mode\":\"{s}\",\"logical_tokens\":{d},\"physical_kv_tokens\":{d},\"cache_capacity\":{d},\"global_kv_bytes\":{d},\"active_global_kv_bytes\":{d},\"sliding_kv_bytes\":{d},\"active_sliding_kv_bytes\":{d},\"total_kv_bytes\":{d},\"active_snapshot_bytes\":{d},\"metal_allocated_bytes\":{d},\"evicted_noise_tokens\":{d},\"evicted_budget_tokens\":{d},\"splice_count\":{d},\"evict_guard_hit\":{},\"evict_guard_saturated\":{},\"evict_guard_unindexed\":{},\"evict_guard_reason\":\"{s}\",\"evict_guard_bytes\":{d}}}", .{
++    const hb = if (s) |x| x.archive.ram_bytes else 0;
++    const ht = if (s) |x| x.archive.archived_tokens else 0;
++    std.log.info("kv_compress_telemetry {{\"mode\":\"{s}\",\"horizon_kv\":{},\"horizon_kv_archived_tokens\":{d},\"horizon_kv_ram_bytes\":{d},\"logical_tokens\":{d},\"physical_kv_tokens\":{d},\"cache_capacity\":{d},\"global_kv_bytes\":{d},\"active_global_kv_bytes\":{d},\"sliding_kv_bytes\":{d},\"active_sliding_kv_bytes\":{d},\"total_kv_bytes\":{d},\"active_snapshot_bytes\":{d},\"metal_allocated_bytes\":{d},\"evicted_noise_tokens\":{d},\"evicted_budget_tokens\":{d},\"splice_count\":{d},\"evict_guard_hit\":{},\"evict_guard_saturated\":{},\"evict_guard_unindexed\":{},\"evict_guard_reason\":\"{s}\",\"evict_guard_bytes\":{d}}}", .{
+         modeName(metal.options.kv_compress),
++        metal.options.horizon_kv,
++        ht,
++        hb,
+         logical,
+         cache.len,
+         cache.capacity,
+diff --git a/zig/src/families/inkling2/metal/kv_compress_test.zig b/zig/src/families/inkling2/metal/kv_compress_test.zig
+index 5bf3dd691..6b7615597 100644
+--- a/zig/src/families/inkling2/metal/kv_compress_test.zig
++++ b/zig/src/families/inkling2/metal/kv_compress_test.zig
+@@ -17,7 +17,7 @@ const indexSegments = kc.indexSegments;
+ const finalQuery = kc.finalQuery;
+ const stripTemplate = kc.stripTemplate;
+ 
+-const Fake = struct {
++pub const Fake = struct {
+     const mtl = @import("metal");
+     gpa: std.mem.Allocator,
+     model: struct { device: mtl.Device, queue: mtl.Queue, weight_plan: @import("../plan.zig").Plan },
+@@ -25,7 +25,7 @@ const Fake = struct {
+     published: usize = 0,
+ 
+     /// Ids decode by range: `noise_base` three base64 bytes, `punct_base` "!? ", `word_base` `words`, else "w{d} ".
+-    const noise_base: u32 = 1 << 30;
++    pub const noise_base: u32 = 1 << 30;
+     const punct_base: u32 = 1 << 29;
+     const word_base: u32 = 1 << 28;
+     const words = [_][]const u8{ "keep", " old", "\n", "alpine", "router", " " };
+@@ -44,7 +44,7 @@ const Fake = struct {
+         }
+     }
+ 
+-    fn init(capacity: usize, mode: policy.KvCompress, budget: usize) !Fake {
++    pub fn init(capacity: usize, mode: policy.KvCompress, budget: usize) !Fake {
+         const device = mtl.Device.init() catch return error.SkipZigTest;
+         errdefer device.deinit();
+         return .{ .gpa = std.testing.allocator, .model = .{ .device = device, .queue = try device.queue(), .weight_plan = snapshot.miniTestPlan() }, .options = .{
+@@ -56,7 +56,7 @@ const Fake = struct {
+         } };
+     }
+ 
+-    fn deinit(f: *Fake) void {
++    pub fn deinit(f: *Fake) void {
+         f.model.queue.deinit();
+         f.model.device.deinit();
+     }
+@@ -66,7 +66,7 @@ const Fake = struct {
+     }
+ 
+     /// Prefill like `prefill.feedChunk`, without a forward: compaction only moves rows, so their values do not matter.
+-    fn prefill(f: *Fake, m: *Manager, stream: *lanes.Stream, cache: *st.Cache, ids: []const u32, rows: usize) !void {
++    pub fn prefill(f: *Fake, m: *Manager, stream: *lanes.Stream, cache: *st.Cache, ids: []const u32, rows: usize) !void {
+         var at: usize = 0;
+         while (at < ids.len) {
+             const end = m.chunkCap(f, cache, @min(rows, ids.len - at), ids.len - at);
+@@ -83,7 +83,7 @@ const Fake = struct {
+     }
+ };
+ 
+-fn testStream() lanes.Stream {
++pub fn testStream() lanes.Stream {
+     var stream: lanes.Stream = undefined;
+     stream.message_starts = &.{};
+     return stream;
+@@ -254,12 +254,12 @@ test "kv_compress: an identifier cut across two clean evictions is indexed whole
+     defer first.deinit(a);
+     try first.text.appendSlice(a, "keep alpinerouter tail");
+     try first.ends.appendSlice(a, &.{ 5, 11, 17, 22 }); // "keep ", "alpine", "router", " tail": "alpine" leaves first
+-    indexSegments(&g, &hole, &none, &first);
++    indexSegments(&g, &hole, &none, &first, false);
+     var second: Decoded = .{};
+     defer second.deinit(a);
+     try second.text.appendSlice(a, "keep router tail");
+     try second.ends.appendSlice(a, &.{ 5, 11, 16 });
+-    indexSegments(&g, &hole, &none, &second);
++    indexSegments(&g, &hole, &none, &second, false);
+     try std.testing.expect(g.queryText("alpinerouter").hit and !g.queryText("keep").hit);
+ }
+ 
+@@ -284,7 +284,7 @@ fn glued(second: gate.Hole) !evict.Guard {
+         plan.kinds_buf[0] = .budget;
+         var d = try Decoded.of(&f, s.live_tokens.items, s.cut_before.items);
+         defer d.deinit(a);
+-        try kc.compact(&f, &s, &cache, &plan, &none, 0, &d);
++        try kc.compact(&f, &s, &cache, &plan, &none, 0, &d, null);
+     }
+     try std.testing.expect(s.cut_before.items.len == cache.len and s.cut_before.items[second[0]] == 1);
+     return s.guard;
+@@ -368,7 +368,7 @@ test "kv_compress: a clean stretch past an earlier cut with no identifier still
+         try d.text.appendSlice(a, "keep !!! tail");
+         try d.ends.appendSlice(a, &.{ 4, 8, 13 }); // "keep", " !!!", " tail": a cut before " !!!" when cuts[1] is set
+         var g: evict.Guard = .{};
+-        indexSegments(&g, &hole, &none, &d);
++        indexSegments(&g, &hole, &none, &d, false);
+         const split = cuts[1] != 0;
+         try std.testing.expect(g.unindexed_non_noise_evicted == split and g.queryText("keep").hit);
+         const v = g.queryText("unrelated");
+diff --git a/zig/src/families/inkling2/metal/metal.zig b/zig/src/families/inkling2/metal/metal.zig
+index c746a4717..258026cc4 100644
+--- a/zig/src/families/inkling2/metal/metal.zig
++++ b/zig/src/families/inkling2/metal/metal.zig
+@@ -1,6 +1,7 @@
+ //! Inkling 2 Mini's Metal launchers and their shader sources.
+ 
+ pub const attention = @import("attention.zig");
++pub const horizon_kv = @import("horizon_kv.zig");
+ pub const glue = @import("glue.zig");
+ pub const experts = @import("experts.zig");
+ pub const experts_plan = @import("experts_plan.zig");
+diff --git a/zig/src/families/inkling2/metal/state.zig b/zig/src/families/inkling2/metal/state.zig
+index 953abd278..1a0a937bc 100644
+--- a/zig/src/families/inkling2/metal/state.zig
++++ b/zig/src/families/inkling2/metal/state.zig
+@@ -8,6 +8,7 @@ const rb = @import("relbias_plan.zig");
+ const experts_plan = @import("experts_plan.zig");
+ const tree = @import("tree.zig");
+ const glue = @import("glue.zig");
++const horizon_kv = @import("horizon_kv.zig");
+ 
+ pub const InkConvSeg = extern struct {
+     hist0: u64,
+@@ -135,6 +136,14 @@ pub const Cache = struct {
+     logits_base: usize = 0,
+     logits_gen: u64 = 0,
+     follow: ?mtl.ResidencySet.Follow = null,
++    /// --horizon-kv: the stream's cold archive (owned by kv_compress), set while it holds tokens.
++    horizon: ?*const horizon_kv.StreamArchive = null,
++
++    /// The archive global visits attend to: it holds tokens and its kernels are loaded.
++    pub fn activeHorizon(c: *const Cache) ?*const horizon_kv.StreamArchive {
++        const h = c.horizon orelse return null;
++        return if (h.archived_tokens > 0 and h.runtime != null) h else null;
++    }
+ 
+     pub fn init(device: mtl.Device, capacity: usize, schedule: *const plan.Plan) !Cache {
+         if (capacity == 0 or capacity > depth.max_context or schedule.n_visits != visit_slots) return error.Inkling2CacheShape;
+diff --git a/zig/src/inkling2_v6p_metal_host_test.zig b/zig/src/inkling2_v6p_metal_host_test.zig
+index 89a27a308..6704b4fb2 100644
+--- a/zig/src/inkling2_v6p_metal_host_test.zig
++++ b/zig/src/inkling2_v6p_metal_host_test.zig
+@@ -13,5 +13,7 @@ test {
+     _ = @import("native/inkling2_admit_test.zig");
+     _ = @import("families/inkling2/metal/kv_compress.zig");
+     _ = @import("families/inkling2/metal/kv_compress_test.zig");
++    _ = @import("families/inkling2/metal/horizon_kv_test.zig");
++    _ = @import("families/inkling2/metal/horizon_kv_attn_test.zig");
+     _ = @import("native/inkling2_kv_helper.zig");
+ }
+diff --git a/zig/src/native/inkling2.zig b/zig/src/native/inkling2.zig
+index 9f15e1e17..4ae803a4b 100644
+--- a/zig/src/native/inkling2.zig
++++ b/zig/src/native/inkling2.zig
+@@ -136,7 +136,8 @@ pub fn refusal(o: api.Open) ?[]const u8 {
+     if (o.speed_up != null) return "inkling2_loop: this Metal engine serves one Mac; --speed-up is unsupported";
+     if ((o.learn != null) != o.learn_conversations) return "inkling2_loop: learned disk states are not implemented; serve without --learn and --learn-conversations";
+     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g > 1024 * 1024) return "inkling2_loop: --prompt-cache-gib must be a finite, nonnegative budget";
+-    return kv.refusal(o, drafterDirectory(o) != null);
++    // the CLI checks this pairing too; a direct native open must not skip it
++    return o.kvCompressRefusal(true) orelse kv.refusal(o, drafterDirectory(o) != null);
+ }
+ 
+ fn drafterDirectory(o: api.Open) ?[]const u8 {
+@@ -152,7 +153,7 @@ fn contextProblem(window: i64, fits: usize) ?[]const u8 {
+ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+     const inkling2_exl3 = @import("inkling2_exl3.zig");
+     if (inkling2_exl3.shouldHandle(a, io, o.dir, o)) {
+-        problem.* = kv.exl3Refusal(o) orelse return inkling2_exl3.open(a, gpa, io, o, problem);
++        problem.* = o.kvCompressRefusal(true) orelse kv.exl3Refusal(o) orelse return inkling2_exl3.open(a, gpa, io, o, problem);
+         return null;
+     }
+     if (refusal(o)) |why| {
+@@ -272,7 +273,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+     h.markers = .{model.config.image_token};
+     const reserved = if (drafter) |d| d.reservedBytes(streams, @intCast(window)) else 0;
+     if (reserved > budget) return error.DSparkReservationExceeded;
+-    h.metal = try backend.Metal.init(gpa, model, .{ .capacity = @intCast(window), .streams = @intCast(streams), .budget = budget - reserved - kv.spliceReserve(o, @intCast(window)), .gpu_tokens = gpu_tokens, .images = if (tower != null) .{ .ctx = h, .encode = Host.encode } else null, .kv_compress = o.kv_compress, .kv_budget = o.kv_budget orelse 0, .kv_decoder = o.kv_decoder });
++    h.metal = try backend.Metal.init(gpa, model, .{ .capacity = @intCast(window), .streams = @intCast(streams), .budget = budget - reserved - kv.spliceReserve(o, @intCast(window)), .gpu_tokens = gpu_tokens, .images = if (tower != null) .{ .ctx = h, .encode = Host.encode } else null, .kv_compress = o.kv_compress, .kv_budget = o.kv_budget orelse 0, .kv_decoder = o.kv_decoder, .horizon_kv = o.horizon_kv, .horizon_kv_ram_bytes = kv.horizonRam(o, @intCast(window), streams, budget) });
+     errdefer h.metal.deinit();
+     try h.metal.warm();
+     h.drafted = null;
+@@ -344,7 +345,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: api.Ope
+         if (h.cache) |*store| store.deinit();
+         if (disk) |r| r.deinit();
+     }
+-    h.mem = .{ .store = if (h.cache) |*c| &c.held else null, .limit = budget + resident + image_bytes + load_margin };
++    h.mem = .{ .store = if (h.cache) |*c| &c.held else null, .limit = budget + resident + image_bytes + load_margin, .horizon = o.horizon_kv };
+     h.host.memory = h.mem.source();
+     h.metal.on_memory = h.mem.sink();
+     h.metal.publishMemory();
+diff --git a/zig/src/native/inkling2_kv_helper.zig b/zig/src/native/inkling2_kv_helper.zig
+index 4a2540c0c..112f9e009 100644
+--- a/zig/src/native/inkling2_kv_helper.zig
++++ b/zig/src/native/inkling2_kv_helper.zig
+@@ -4,7 +4,9 @@ const api = @import("engine_api");
+ const snapshot = @import("../families/inkling2/metal/snapshot.zig");
+ const st = @import("../families/inkling2/metal/state.zig");
+ const kvc = @import("../families/inkling2/metal/kv_compress.zig");
+-const MemorySink = @import("../families/inkling2/metal/gpu_tokens_policy.zig").MemorySink;
++const hkv = @import("../families/inkling2/metal/horizon_kv.zig");
++const policy = @import("../families/inkling2/metal/gpu_tokens_policy.zig");
++const MemorySink = policy.MemorySink;
+ const admission = @import("inkling2_admission.zig");
+ 
+ /// Refused before the checkpoint loads: a drafter's state or a kept prompt state cannot follow spliced rows.
+@@ -32,11 +34,22 @@ pub fn laneRows(o: api.Open, rows: u32) u32 {
+     return if (o.kv_compress != .off) 1 else rows;
+ }
+ 
+-/// One splice's source and spliced snapshots, which coexist beside every stream's cache (one splice at a time).
++/// One splice's source and spliced snapshots beside every stream's cache, plus --horizon-kv's cold scratch.
+ pub fn spliceReserve(o: api.Open, window: usize) u64 {
+     if (o.kv_compress == .off) return 0;
+     const target = if (o.kv_compress == .budget_splice) kvc.budgetOf(o.kv_budget orelse 0, window) else window;
+-    return snapshot.bytes(window) + snapshot.bytes(target);
++    return snapshot.bytes(window) + snapshot.bytes(target) + if (o.horizon_kv) @as(u64, hkv.scratch_bytes) else 0;
++}
++
++/// The memory left beside every stream's cache and the splice reserve: the most --horizon-kv may archive.
++fn horizonRoom(o: api.Open, window: usize, streams: u64, budget: u64) u64 {
++    return budget -| (streams * st.cacheBytes(window) + spliceReserve(o, window));
++}
++
++/// The archive cap: an explicit --horizon-kv-ram-mib (`windowRefusal` checked it), else the default within room.
++pub fn horizonRam(o: api.Open, window: usize, streams: u64, budget: u64) u64 {
++    const default: u64 = @as(u64, api.Open.default_horizon_ram_mib) << 20;
++    return if (o.horizon_kv_ram_mib) |mib| @as(u64, mib) << 20 else @min(default, horizonRoom(o, window, streams, budget));
+ }
+ 
+ /// The tokenizer, the window and budget floors, and room for `streams` caches beside one splice's snapshots.
+@@ -47,6 +60,10 @@ pub fn windowRefusal(o: api.Open, window: i64, streams: u64, budget: u64) ?[]con
+     if (o.kv_budget) |b| if (b < snapshot.min_splice_tail + 64 or b >= window) return "inkling2_loop: --kv-budget must be at least 1091 tokens and below the --context window";
+     const w: usize = @intCast(@max(window, 1));
+     if (streams * st.cacheBytes(w) + spliceReserve(o, w) > budget) return "inkling2_loop: --kv-compress needs room for one splice's two KV snapshots beside every stream; lower --context or --lanes";
++    if (!o.horizon_kv) return null;
++    const room = horizonRoom(o, w, streams, budget);
++    if (o.horizon_kv_ram_mib) |mib| if (@as(u64, mib) << 20 > room) return "inkling2_loop: --horizon-kv-ram-mib is more than the memory left beside the weights and every stream's cache; lower it, --context or --lanes";
++    if (o.horizon_kv_ram_mib == null and room < hkv.minArchiveBytes()) return "inkling2_loop: --horizon-kv needs room for one 1,024-token archive slab and its table (32 MiB) beside the weights and every stream's cache";
+     return null;
+ }
+ 
+@@ -59,6 +76,10 @@ pub const Memory = struct {
+     limit: u64 = 0,
+     /// The prompt-cache store's held bytes, read on the engine thread that changes them.
+     store: ?*const u64 = null,
++    /// --horizon-kv: `/health` reports the archive's tokens and bytes (null fields when off).
++    horizon: bool = false,
++    horizon_tokens: std.atomic.Value(u64) = .init(0),
++    horizon_bytes: std.atomic.Value(u64) = .init(0),
+ 
+     /// Engine thread only: `active` is Metal's allocated bytes, `cache` the state held beside the weights.
+     pub fn publish(m: *Memory, active: u64, cache: u64) void {
+@@ -67,9 +88,13 @@ pub const Memory = struct {
+         _ = m.peak.fetchMax(active, .monotonic);
+     }
+ 
+-    fn sample(ctx: *anyopaque, active: u64, held: u64) void {
++    fn sample(ctx: *anyopaque, active: u64, held: u64, horizon: ?policy.Horizon) void {
+         const m: *Memory = @ptrCast(@alignCast(ctx));
+         m.publish(active, held + if (m.store) |s| s.* else 0);
++        if (horizon) |h| {
++            m.horizon_tokens.store(h.tokens, .monotonic);
++            m.horizon_bytes.store(h.bytes, .monotonic);
++        }
+     }
+ 
+     pub fn sink(m: *Memory) MemorySink {
+@@ -81,7 +106,7 @@ pub const Memory = struct {
+         const m: *Memory = @ptrCast(@alignCast(ctx orelse return null));
+         const active = m.active.load(.monotonic);
+         if (reset_peak) m.peak.store(active, .monotonic);
+-        return .{ .active = active, .cache = m.cache.load(.monotonic), .peak = @max(active, m.peak.load(.monotonic)), .limit = m.limit };
++        return .{ .active = active, .cache = m.cache.load(.monotonic), .peak = @max(active, m.peak.load(.monotonic)), .limit = m.limit, .horizon_kv_archived_tokens = if (m.horizon) m.horizon_tokens.load(.monotonic) else null, .horizon_kv_ram_bytes = if (m.horizon) m.horizon_bytes.load(.monotonic) else null };
+     }
+ 
+     pub fn source(m: *Memory) api.MemorySource {
+@@ -150,14 +175,91 @@ test "Inkling native kv-compress /health memory: HTTP-thread reads only load wha
+     var bad: std.atomic.Value(bool) = .init(false);
+     const t = try std.Thread.spawn(.{}, Reader.run, .{ &m, &done, &bad });
+     const s = m.sink();
+-    for (0..20_000) |i| s.sample(s.ctx, (i * 7919) % 100_000, i);
++    for (0..20_000) |i| s.sample(s.ctx, (i * 7919) % 100_000, i, null);
+     done.store(true, .release);
+     t.join();
+     try std.testing.expect(!bad.load(.acquire));
+-    s.sample(s.ctx, 500, 3);
++    s.sample(s.ctx, 500, 3, null);
+     const r = Memory.read(&m, false).?;
+     try std.testing.expect(r.active == 500 and r.cache == 10 and r.peak >= 500);
+     try std.testing.expectEqual(@as(u64, 500), Memory.read(&m, true).?.peak);
++    try std.testing.expect(r.horizon_kv_archived_tokens == null and r.horizon_kv_ram_bytes == null);
++}
++
++test "Inkling native kv-compress /health memory: --horizon-kv publishes the archive's tokens and bytes" {
++    var m: Memory = .{ .limit = 1 << 30, .horizon = true };
++    const s = m.sink();
++    const empty = Memory.read(&m, false).?;
++    try std.testing.expect(empty.horizon_kv_archived_tokens.? == 0 and empty.horizon_kv_ram_bytes.? == 0);
++    s.sample(s.ctx, 500, 3, .{ .tokens = 1024, .bytes = 33558528 });
++    const r = Memory.read(&m, false).?;
++    try std.testing.expect(r.horizon_kv_archived_tokens.? == 1024 and r.horizon_kv_ram_bytes.? == 33558528 and r.cache == 3);
++}
++
++test "Inkling native kv-compress: --horizon-kv rides budget-splice, so drafters, disk states and EXL3 are refused" {
++    var o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = .budget_splice, .horizon_kv = true };
++    try std.testing.expect(o.kvCompressRefusal(true) == null and refusal(o, false) == null);
++    try std.testing.expectStringStartsWith(refusal(o, true).?, "inkling2_loop: --kv-compress requires --no-drafts");
++    try std.testing.expectStringStartsWith(exl3Refusal(o).?, "inkling2_loop: --kv-compress is not supported on EXL3");
++    o.learn_conversations = true;
++    try std.testing.expectStringStartsWith(refusal(o, false).?, "inkling2_loop: --kv-compress cannot be combined");
++    o.learn_conversations = false;
++    o.kv_compress = .off;
++    try std.testing.expectEqualStrings("--horizon-kv requires --kv-compress=budget-splice", o.kvCompressRefusal(true).?);
++}
++
++test "Inkling native kv-compress: a direct native open checks the --horizon-kv pairing the CLI checks" {
++    const native = @import("inkling2.zig");
++    var o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .horizon_kv = true };
++    try std.testing.expectEqualStrings("--horizon-kv requires --kv-compress=budget-splice", native.refusal(o).?);
++    o = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = .budget_splice, .horizon_kv_ram_mib = 64 };
++    try std.testing.expectEqualStrings("--horizon-kv-ram-mib requires --horizon-kv", native.refusal(o).?);
++    o.horizon_kv = true;
++    try std.testing.expect(native.refusal(o) == null);
++}
++
++test "Inkling native kv-compress: an EXL3 or Block-FP8 checkpoint checks the --horizon-kv pairing before its opener" {
++    const native = @import("inkling2.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint.json", .data = "{\"format\":\"block-fp8-e4m3\"}" });
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    const cases = [_]struct { api.Open, []const u8 }{
++        .{ .{ .dir = dir, .model_type = "inkling2_loop", .horizon_kv = true }, "--horizon-kv requires --kv-compress=budget-splice" },
++        .{ .{ .dir = dir, .model_type = "inkling2_loop", .horizon_kv_ram_mib = 128 }, "--horizon-kv-ram-mib requires --horizon-kv" },
++    };
++    for (cases) |c| {
++        try std.testing.expect(@import("inkling2_exl3.zig").shouldHandle(a, io, dir, c[0]));
++        var problem: []const u8 = "";
++        try std.testing.expect(try native.open(a, std.testing.allocator, io, c[0], &problem) == null);
++        try std.testing.expectEqualStrings(c[1], problem);
++    }
++}
++
++test "Inkling native kv-compress admission: --horizon-kv reserves its scratch and fits its archive in what is left" {
++    var unused: u8 = 0;
++    var o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = .budget_splice, .horizon_kv = true, .kv_decoder = .{ .ctx = &unused, .decode = undefined, .deinit = undefined } };
++    const snaps = snapshot.bytes(4096) + snapshot.bytes(2048);
++    try std.testing.expectEqual(@as(u64, 12_779_520), hkv.scratch_bytes);
++    try std.testing.expectEqual(snaps + hkv.scratch_bytes, spliceReserve(o, 4096));
++    const fixed = 2 * st.cacheBytes(4096) + snaps + hkv.scratch_bytes;
++    // Default cap: 16 GiB with room to spare, else clamped to the room; under one slab of room it is refused.
++    try std.testing.expectEqual(@as(u64, 16 << 30), horizonRam(o, 4096, 2, fixed + (32 << 30)));
++    try std.testing.expectEqual(@as(u64, 100 << 20), horizonRam(o, 4096, 2, fixed + (100 << 20)));
++    try std.testing.expect(windowRefusal(o, 4096, 2, fixed + (100 << 20)) == null);
++    // The least room is one slab's pages and its table's page: the slab alone is refused, both are admitted.
++    try std.testing.expectStringStartsWith(windowRefusal(o, 4096, 2, fixed + hkv.slabAllocBytes(1024)).?, "inkling2_loop: --horizon-kv needs room for one");
++    try std.testing.expect(windowRefusal(o, 4096, 2, fixed + hkv.minArchiveBytes()) == null);
++    try std.testing.expectEqual(hkv.minArchiveBytes(), horizonRam(o, 4096, 2, fixed + hkv.minArchiveBytes()));
++    // An explicit cap is kept exactly, and refused when it would not fit beside the weights and caches.
++    o.horizon_kv_ram_mib = 64;
++    try std.testing.expect(windowRefusal(o, 4096, 2, fixed + (64 << 20)) == null);
++    try std.testing.expectEqual(@as(u64, 64 << 20), horizonRam(o, 4096, 2, fixed + (64 << 20)));
++    try std.testing.expectStringStartsWith(windowRefusal(o, 4096, 2, fixed + (64 << 20) - 1).?, "inkling2_loop: --horizon-kv-ram-mib is more than");
+ }
+ 
+ test "Inkling native kv-compress admission: automatic lanes shrink to leave room for one splice's snapshots" {
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index 73e9f1826..67c2066df 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -116,6 +116,8 @@ pub const Args = struct {
+     hc_cascade_phase_gated: ?bool = null, // true: phase-gated inside <think> (default), false: uniform cascade
+     kv_compress: api.KvCompress = .off, // --kv-compress: in-flight delete-only KV compaction
+     kv_budget: ?u32 = null, // --kv-budget: budget-splice's physical KV token target
++    horizon_kv: bool = false, // --horizon-kv: a RAM archive of budget-splice's clean global-visit evictions
++    horizon_kv_ram_mib: ?u32 = null, // --horizon-kv-ram-mib: that archive's unified-memory cap
+     precision: ?api.Precision = null, // an NVFP4 checkpoint's math on CUDA: NVIDIA's own (checkpoint) or full precision
+     embedding_residency: ?api.EmbeddingResidency = null,
+     mtp_drafts: ?u32 = null,
+diff --git a/zig/src/server/kv_compress_cli.zig b/zig/src/server/kv_compress_cli.zig
+index 29c29d63c..2ba0cf2d4 100644
+--- a/zig/src/server/kv_compress_cli.zig
++++ b/zig/src/server/kv_compress_cli.zig
+@@ -1,14 +1,19 @@
+-//! CLI flags for in-flight delete-only KV compaction: --kv-compress and --kv-budget.
++//! CLI flags for in-flight KV compaction: --kv-compress, --kv-budget, --horizon-kv and --horizon-kv-ram-mib.
+ const std = @import("std");
+ const api = @import("engine_api");
+ const Flag = @import("cli_flag.zig").Flag;
+ 
+ /// Inkling 2's 1,027-token splice tail plus 64; the engine checks the exact floor and the window again at open.
+ pub const min_budget: u32 = 1091;
++/// --horizon-kv-ram-mib's default (16 GiB) and ceiling (1 TiB).
++pub const default_horizon_ram_mib: u32 = api.Open.default_horizon_ram_mib;
++pub const max_horizon_ram_mib: u32 = 1 << 20;
+ 
+ pub const flags = [_]Flag{
+     .{ .name = "--kv-compress", .choices = &.{ "off", "noise-shed", "budget-splice" }, .native = true },
+     .{ .name = "--kv-budget", .native = true },
++    .{ .name = "--horizon-kv", .kind = .store_true, .native = true },
++    .{ .name = "--horizon-kv-ram-mib", .native = true },
+ };
+ 
+ pub fn apply(a: std.mem.Allocator, out: anytype, name: []const u8, v: []const u8, u: anytype) error{ Usage, OutOfMemory }!bool {
+@@ -16,6 +21,19 @@ pub fn apply(a: std.mem.Allocator, out: anytype, name: []const u8, v: []const u8
+         out.kv_compress = if (std.mem.eql(u8, v, "noise-shed")) .noise_shed else if (std.mem.eql(u8, v, "budget-splice")) .budget_splice else .off;
+         return true;
+     }
++    if (std.mem.eql(u8, name, "--horizon-kv")) {
++        out.horizon_kv = true;
++        return true;
++    }
++    if (std.mem.eql(u8, name, "--horizon-kv-ram-mib")) {
++        const mib = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10) catch 0;
++        if (mib < 1 or mib > max_horizon_ram_mib) {
++            u.message = try std.fmt.allocPrint(a, "argument --horizon-kv-ram-mib: expected 1 to {d} MiB: '{s}'", .{ max_horizon_ram_mib, v });
++            return error.Usage;
++        }
++        out.horizon_kv_ram_mib = mib;
++        return true;
++    }
+     if (!std.mem.eql(u8, name, "--kv-budget")) return false;
+     const n = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10) catch 0;
+     if (n < min_budget) {
+@@ -26,10 +44,17 @@ pub fn apply(a: std.mem.Allocator, out: anytype, name: []const u8, v: []const u8
+     return true;
+ }
+ 
+-/// Run on the merged flags (a config file's keys each pass alone first): a budget needs budget-splice.
++/// Run on the merged flags (a config file's keys each pass alone first): a budget and the archive need budget-splice.
+ pub fn pairing(a: std.mem.Allocator, out: anytype, u: anytype) error{ Usage, OutOfMemory }!void {
+-    if (out.kv_budget == null or out.kv_compress == .budget_splice) return;
+-    u.message = try std.fmt.allocPrint(a, "argument --kv-budget: requires --kv-compress=budget-splice", .{});
++    const why = if (out.kv_budget != null and out.kv_compress != .budget_splice)
++        "argument --kv-budget: requires --kv-compress=budget-splice"
++    else if (out.horizon_kv and out.kv_compress != .budget_splice)
++        "argument --horizon-kv: requires --kv-compress=budget-splice"
++    else if (out.horizon_kv_ram_mib != null and !out.horizon_kv)
++        "argument --horizon-kv-ram-mib: requires --horizon-kv"
++    else
++        return;
++    u.message = try a.dupe(u8, why);
+     return error.Usage;
+ }
+ 
+@@ -38,11 +63,13 @@ pub fn dispatchRefusal(request: api.Open, backends: []const []const u8) ?[]const
+     return request.kvCompressRefusal(backends.len > 0 and std.mem.eql(u8, backends[0], "metal"));
+ }
+ 
+-/// Carry the compaction mode and budget onto `api.Open`.
++/// Carry the compaction mode, budget and cold archive onto `api.Open`.
+ pub fn withKvCompress(args: anytype, request: api.Open) api.Open {
+     var out = request;
+     out.kv_compress = args.kv_compress;
+     out.kv_budget = args.kv_budget;
++    out.horizon_kv = args.horizon_kv;
++    out.horizon_kv_ram_mib = args.horizon_kv_ram_mib;
+     return out;
+ }
+ 
+@@ -114,3 +141,96 @@ test "kv_compress CLI: dispatch (rank 0 and every follower) refuses --kv-compres
+     try std.testing.expect(dispatchRefusal(.{ .dir = "d", .model_type = "qwen3", .kv_budget = 2048 }, &.{"metal"}) != null);
+     try std.testing.expect(dispatchRefusal(.{ .dir = "d", .model_type = "qwen3" }, &.{"cuda"}) == null);
+ }
++
++test "horizon_kv CLI: switch, RAM cap range and request forwarding" {
++    const cli = @import("cli.zig");
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++    const plain = try cli.parse(a, &.{"m"}, &u);
++    try std.testing.expect(!plain.horizon_kv and plain.horizon_kv_ram_mib == null);
++    const plain_req = try cli.request(a, "d", "inkling2_loop", plain);
++    try std.testing.expect(!plain_req.horizon_kv and plain_req.horizon_kv_ram_mib == null);
++
++    const on = try cli.parse(a, &.{ "m", "--kv-compress=budget-splice", "--horizon-kv" }, &u);
++    try std.testing.expect(on.horizon_kv and on.horizon_kv_ram_mib == null);
++    const capped = try cli.parse(a, &.{ "m", "--horizon-kv-ram-mib", "1048576", "--horizon-kv", "--kv-compress=budget-splice" }, &u);
++    try std.testing.expectEqual(@as(?u32, max_horizon_ram_mib), capped.horizon_kv_ram_mib);
++    const req = try cli.request(a, "d", "inkling2_loop", capped);
++    try std.testing.expect(req.horizon_kv and req.horizon_kv_ram_mib.? == max_horizon_ram_mib and req.kv_compress == .budget_splice);
++    try std.testing.expect(req.kvCompressRefusal(true) == null);
++    const one = try cli.parse(a, &.{ "m", "--kv-compress=budget-splice", "--horizon-kv", "--horizon-kv-ram-mib=1" }, &u);
++    try std.testing.expectEqual(@as(?u32, 1), one.horizon_kv_ram_mib);
++    try std.testing.expectEqual(@as(u32, 16384), default_horizon_ram_mib);
++
++    for ([_][]const u8{ "0", "-1", "1048577", "4294967296", "lots", "1.5", "" }) |bad| {
++        const flag = try std.fmt.allocPrint(a, "--horizon-kv-ram-mib={s}", .{bad});
++        try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-compress=budget-splice", "--horizon-kv", flag }, &u));
++        try std.testing.expectStringStartsWith(u.message, "argument --horizon-kv-ram-mib: expected 1 to 1048576 MiB");
++    }
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-compress=budget-splice", "--horizon-kv=1" }, &u));
++}
++
++test "horizon_kv CLI: pairing refuses off, noise-shed and a lone RAM cap" {
++    const cli = @import("cli.zig");
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++    for ([_][]const []const u8{ &.{ "m", "--horizon-kv" }, &.{ "m", "--horizon-kv", "--kv-compress=off" }, &.{ "m", "--kv-compress=noise-shed", "--horizon-kv" } }) |argv| {
++        try std.testing.expectError(error.Usage, cli.parse(a, argv, &u));
++        try std.testing.expectEqualStrings("argument --horizon-kv: requires --kv-compress=budget-splice", u.message);
++    }
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--kv-compress=budget-splice", "--horizon-kv-ram-mib=64" }, &u));
++    try std.testing.expectEqualStrings("argument --horizon-kv-ram-mib: requires --horizon-kv", u.message);
++    try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--horizon-kv-ram-mib=64" }, &u));
++}
++
++test "horizon_kv CLI: a config file pairs the archive keys with budget-splice in any order" {
++    const cli = @import("cli.zig");
++    const cli_config = @import("cli_config.zig");
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: cli.Usage = .{};
++    const argv: []const []const u8 = &.{ "--config", "serve.toml" };
++    const found = (try cli_config.locate(a, argv, &u)).?;
++    for ([_][]const u8{
++        "model = \"m\"\nkv_compress = \"budget-splice\"\nhorizon_kv = true\nhorizon_kv_ram_mib = 2048\n",
++        "model = \"m\"\nhorizon_kv_ram_mib = 2048\nhorizon_kv = true\nkv_compress = \"budget-splice\"\n",
++        "model = \"m\"\nhorizon_kv = true\nkv_compress = \"budget-splice\"\nhorizon_kv_ram_mib = 2048\n",
++    }) |text| {
++        const parsed = try cli.parse(a, (try cli_config.merge(a, argv, found, text, &u)).argv, &u);
++        try std.testing.expect(parsed.kv_compress == .budget_splice and parsed.horizon_kv and parsed.horizon_kv_ram_mib.? == 2048);
++    }
++    for ([_][]const u8{
++        "model = \"m\"\nhorizon_kv = true\n",
++        "model = \"m\"\nkv_compress = \"noise-shed\"\nhorizon_kv = true\n",
++        "model = \"m\"\nkv_compress = \"budget-splice\"\nhorizon_kv_ram_mib = 2048\n",
++    }) |text| {
++        const merged = try cli_config.merge(a, argv, found, text, &u);
++        try std.testing.expectError(error.Usage, cli.parse(a, merged.argv, &u));
++    }
++}
++
++test "horizon_kv CLI: dispatch (rank 0 and every follower) and programmatic opens refuse it off Metal budget-splice" {
++    const o: api.Open = .{ .dir = "d", .model_type = "inkling2_loop", .kv_compress = .budget_splice, .horizon_kv = true, .horizon_kv_ram_mib = 512 };
++    try std.testing.expect(dispatchRefusal(o, &.{"metal"}) == null);
++    for ([_][]const []const u8{ &.{"cuda"}, &.{}, &.{ "cpu", "metal" } }) |backends| {
++        try std.testing.expectStringStartsWith(dispatchRefusal(o, backends).?, "--horizon-kv is supported only");
++    }
++    var other = o;
++    other.model_type = "qwen3";
++    try std.testing.expectStringStartsWith(dispatchRefusal(other, &.{"metal"}).?, "--horizon-kv is supported only");
++    other = .{ .dir = "d", .model_type = "qwen3", .horizon_kv_ram_mib = 512 };
++    try std.testing.expectStringStartsWith(dispatchRefusal(other, &.{"metal"}).?, "--horizon-kv is supported only");
++    for ([_]api.KvCompress{ .off, .noise_shed }) |mode| {
++        var p = o;
++        p.kv_compress = mode;
++        try std.testing.expectEqualStrings("--horizon-kv requires --kv-compress=budget-splice", dispatchRefusal(p, &.{"metal"}).?);
++    }
++    var lone = o;
++    lone.horizon_kv = false;
++    try std.testing.expectEqualStrings("--horizon-kv-ram-mib requires --horizon-kv", dispatchRefusal(lone, &.{"metal"}).?);
++}
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index faca49896..75b7f3e53 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -32,7 +32,7 @@ const usage_line = "usage: dunno serve [-h] [--config FILE.toml] [--host HOST] [
+     " [--max-inflight N] [--max-inflight-per-key N] [--requests-per-second N] [--request-burst N]" ++
+     " [--max-connections N] [--max-connections-per-address N] [--trusted-proxy ADDRESS]" ++
+     " [--context CONTEXT] [--profile stable] [--speed-up SETTINGS] [--prompt-cache-gib PROMPT_CACHE_GIB] [--prompt-cache-disk DIR]" ++
+-    " [--kv-compress {off,noise-shed,budget-splice}] [--kv-budget KV_BUDGET]" ++
++    " [--kv-compress {off,noise-shed,budget-splice}] [--kv-budget KV_BUDGET] [--horizon-kv] [--horizon-kv-ram-mib MIB]" ++
+     " [--workspace DIR --workspace-state DIR]" ++
+     " [--prompt-cache-over-cap] [--cache-salt-per-key] [--learn] [--learn-dir LEARN_DIR] [--learn-gib LEARN_GIB] [--learn-reclaim-others]" ++
+     " [--learn-conversations] [--handover] [--learn-daily-gib LEARN_DAILY_GIB] [--spill-max-age DAYS] [--recall] [--recall-dir RECALL_DIR]" ++
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index 1b4a0a612..8ff2293d2 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -72,6 +72,31 @@ fn switchHealth(a: Allocator, srv: *Server, sw: *@import("model_switch.zig").Swi
+     return .{ .object = o };
+ }
+ 
++/// `/health`'s memory object; the optional counts appear only when the engine reports them.
++fn memoryObject(a: Allocator, device: ?api.Memory) !Value {
++    const memory = try json.newObject(a);
++    if (device) |mem| {
++        try memory.put(a, "active", try json.intValue(a, mem.active));
++        try memory.put(a, "cache", try json.intValue(a, mem.cache));
++        try memory.put(a, "peak", try json.intValue(a, mem.peak));
++        if (mem.limit) |limit| try memory.put(a, "limit", try json.intValue(a, limit));
++        if (mem.horizon_kv_archived_tokens) |n| try memory.put(a, "horizon_kv_archived_tokens", try json.intValue(a, n));
++        if (mem.horizon_kv_ram_bytes) |n| try memory.put(a, "horizon_kv_ram_bytes", try json.intValue(a, n));
++    }
++    return .{ .object = memory };
++}
++
++test "the health memory object adds the horizon_kv counts only when the engine reports them" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const off = try json.stringify(a, try memoryObject(a, .{ .active = 5, .cache = 2, .peak = 7, .limit = 9 }), .{});
++    try std.testing.expectEqualStrings("{\"active\": 5, \"cache\": 2, \"peak\": 7, \"limit\": 9}", off);
++    const on = try json.stringify(a, try memoryObject(a, .{ .active = 5, .horizon_kv_archived_tokens = 1024, .horizon_kv_ram_bytes = 33558528 }), .{});
++    try std.testing.expectEqualStrings("{\"active\": 5, \"cache\": 0, \"peak\": 0, \"horizon_kv_archived_tokens\": 1024, \"horizon_kv_ram_bytes\": 33558528}", on);
++    try std.testing.expectEqualStrings("{}", try json.stringify(a, try memoryObject(a, null), .{}));
++}
++
+ /// The open health body: model, lanes, memory and live counts, then whichever of release, backend and GPU it knows.
+ pub fn openHealth(srv: *Server, a: Allocator, reset_peak: bool) !Value {
+     const o = try json.newObject(a);
+@@ -101,14 +126,7 @@ pub fn openHealth(srv: *Server, a: Allocator, reset_peak: bool) !Value {
+     if (!status.healthy) try o.put(a, "status", .{ .string = "unavailable" });
+     if (status.failure) |why| try o.put(a, "error", .{ .string = why });
+     try o.put(a, "warming", .{ .bool = status.warming }); // a parked stub reports unhealthy: warming false, honestly
+-    const memory = try json.newObject(a);
+-    if (device) |mem| {
+-        try memory.put(a, "active", try json.intValue(a, mem.active));
+-        try memory.put(a, "cache", try json.intValue(a, mem.cache));
+-        try memory.put(a, "peak", try json.intValue(a, mem.peak));
+-        if (mem.limit) |limit| try memory.put(a, "limit", try json.intValue(a, limit));
+-    }
+-    try o.put(a, "memory", .{ .object = memory });
++    try o.put(a, "memory", try memoryObject(a, device));
+     try o.put(a, "live", try live.snapshot(a, status));
+     // --allow-switch: the compact switch object is additive to this detailed body; keyed health stays {"status": "ok"}
+     if (srv.switch_state) |sw| try o.put(a, "switch", try @import("model_switch.zig").object(a, sw));
+diff --git a/zig/tests/contract/metal_family_limits.zig b/zig/tests/contract/metal_family_limits.zig
+index fd93428d5..681484ee3 100644
+--- a/zig/tests/contract/metal_family_limits.zig
++++ b/zig/tests/contract/metal_family_limits.zig
+@@ -24,6 +24,11 @@ pub fn launchOf(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch,
+         if (!assemble) return @as(Launch, undefined);
+         return .{ .decl = d, .function = fun, .here = @import("inkling2_metal").experts_units, .pre_m5 = "" };
+     }
++    if (std.mem.startsWith(u8, d.name, "metal inkling2 horizon ")) {
++        if (!assemble) return @as(Launch, undefined);
++        const m = @import("inkling2_metal");
++        return .{ .decl = d, .function = fun, .here = if (device.tensorUnits()) m.horizon_kv else m.horizon_kv_pre_m5, .pre_m5 = m.horizon_kv_pre_m5 };
++    }
+     if (std.mem.startsWith(u8, d.name, "metal inkling2 dspark ")) {
+         if (!assemble) return @as(Launch, undefined);
+         const m = @import("inkling2_metal");
+diff --git a/zig/tests/contract/metal_inkling2_attention_ref.zig b/zig/tests/contract/metal_inkling2_attention_ref.zig
+index 85e48876e..e23d2c391 100644
+--- a/zig/tests/contract/metal_inkling2_attention_ref.zig
++++ b/zig/tests/contract/metal_inkling2_attention_ref.zig
+@@ -35,6 +35,11 @@ pub const Inputs = struct {
+     rs: []const u16,
+     pos: []const usize,
+     sizes: [4]usize,
++    /// Positions the global query temperature is taken past each row's own (tf_ink2_prep_horizon's archived tokens).
++    tau_offset: usize = 0,
++    /// tf_ink2_horizon_cold_prompt's visit: keys in kernel order and its tiles {begin, end, last of a chunk}.
++    cold_order: []const usize = &.{},
++    cold_tiles: []const [3]usize = &.{},
+ };
+ 
+ pub fn bf(x: u16) f64 {
+@@ -123,7 +128,7 @@ pub fn prepRef(in: Inputs, sim: ?Sim, want: []f64, mag: []f64) !void {
+     const z = in.sizes;
+     var x: [D]f64 = undefined;
+     for (0..in.shape.rows) |r| {
+-        const tv: ?f64 = if (in.layer.tau) tau(in.pos[r]) else null;
++        const tv: ?f64 = if (in.layer.tau) tau(in.pos[r] + in.tau_offset) else null;
+         for (0..H) |h| {
+             for (&x, 0..) |*v, d| v.* = bf(in.q[(r * H + h) * D + d]) * bf(in.qs[h * D + d]);
+             headClip(&x, 22.627416997969522, sim, tv, want[(r * H + h) * D ..][0..D], mag[(r * H + h) * D ..][0..D]);
+@@ -149,6 +154,30 @@ pub fn prepRef(in: Inputs, sim: ?Sim, want: []f64, mag: []f64) !void {
+         }
+     }
+ }
++/// Cold prompt P: BF16 at each slab tile's running chunk maximum, then every chunk anchored at the overall one.
++fn coldWeights(score: []const f64, order: []const usize, tiles: []const [3]usize, weights: []f64, mus: []f64) f64 {
++    @memset(weights, 0);
++    var upper = -std.math.inf(f64);
++    var top = -std.math.inf(f64);
++    for (tiles) |t| {
++        for (order[t[0]..t[1]]) |kp| if (kp < score.len) {
++            top = maxNan(top, score[kp]);
++        };
++        const mu = if (top == -std.math.inf(f64)) 0 else top;
++        for (order[t[0]..t[1]]) |kp| if (kp < score.len) {
++            weights[kp] = rn(@exp(score[kp] - mu));
++            mus[kp] = mu;
++        };
++        if (t[2] == 1) {
++            upper = maxNan(upper, top);
++            top = -std.math.inf(f64);
++        }
++    }
++    for (weights, mus[0..weights.len]) |*w, mu| if (w.* != 0) {
++        w.* *= @exp(mu - upper);
++    };
++    return upper;
++}
+ pub fn attentionRef(a: std.mem.Allocator, in: Inputs, sim: ?Sim, want: []f64, mag: []f64) !void {
+     const most = in.shape.k;
+     const score = try a.alloc(f64, most);
+@@ -157,6 +186,8 @@ pub fn attentionRef(a: std.mem.Allocator, in: Inputs, sim: ?Sim, want: []f64, ma
+     defer a.free(weights);
+     const terms = try a.alloc(f64, @max(most, D));
+     defer a.free(terms);
++    const mus = try a.alloc(f64, if (in.cold_tiles.len > 0) most else 0);
++    defer a.free(mus);
+     for (0..in.shape.rows) |r| {
+         for (0..H) |h| {
+             const rh = r * H + h;
+@@ -182,7 +213,9 @@ pub fn attentionRef(a: std.mem.Allocator, in: Inputs, sim: ?Sim, want: []f64, ma
+                 score[j] = sum(terms[0..D], sim) * scale + bias;
+                 peak = maxNan(peak, score[j]);
+             }
+-            if (prompt) {
++            if (prompt and in.cold_tiles.len > 0) {
++                peak = coldWeights(score[0..n], in.cold_order, in.cold_tiles, weights[0..n], mus);
++            } else if (prompt) {
+                 peak = promptWeights(score[0..n], weights[0..n]);
+             } else for (weights[0..n], score[0..n]) |*w, sc| w.* = @exp(sc - peak);
+             const merged_peak = if (prompt) maxNan(peak, z) else peak;
+diff --git a/zig/tests/contract/metal_inkling2_horizon.zig b/zig/tests/contract/metal_inkling2_horizon.zig
+new file mode 100644
+index 000000000..7537914e0
+--- /dev/null
++++ b/zig/tests/contract/metal_inkling2_horizon.zig
+@@ -0,0 +1,467 @@
++//! --horizon-kv Metal kernels, gates 1-4: prep vs tf_ink2_prep and float64; cold + merge vs float64 attention.
++const std = @import("std");
++const mtl = @import("metal");
++const contract = @import("contract");
++const rig_ = @import("rig.zig");
++const attn = @import("metal_inkling2_attention.zig");
++const ref = @import("metal_inkling2_attention_ref.zig");
++const sources = @import("inkling2_metal");
++const host = @import("tensorfold").inkling2_metal_host;
++const plan = host.attention.planning;
++const hkv = host.horizon_kv;
++const c = contract.spec;
++const g = contract.gates;
++const D = ref.D;
++const H = ref.H;
++const KV = ref.KV;
++const R = ref.R;
++
++/// Slabs hold two global visits and the kernels read visit 1; visit 0 is all NaN, so a wrong visit stride shows.
++const visits = 2;
++const visit = 1;
++const tau_offset = 30000;
++/// Ragged cold slab lengths, cycled (past 32 slabs at 9,000 keys); odd slabs hold tokens in reverse position order.
++const slab_lengths = [_]usize{ 517, 33, 1024, 16, 300, 1, 64, 129 };
++
++const prep_shapes = [_]c.Shape{ .{ .rows = 7, .n = H * D, .k = 1030 }, .{ .rows = 3, .n = H * D, .k = 9000 }, .{ .rows = 4, .n = H * D, .k = 1048576 } };
++// k: archived keys (even: late slabs biased, odd: all far); the largest puts gate 4 at 10,240 keys, whole V periods
++const decode_shapes = [_]c.Shape{ .{ .rows = 1, .n = H * D, .k = 2960 }, .{ .rows = 4, .n = H * D, .k = 2005 }, .{ .rows = 2, .n = H * D, .k = 1056 }, .{ .rows = 3, .n = H * D, .k = 9173 }, .{ .rows = 1, .n = H * D, .k = 260 } };
++const prompt_shapes = [_]c.Shape{ .{ .rows = 16, .n = H * D, .k = 64 }, .{ .rows = 130, .n = H * D, .k = 2005 }, .{ .rows = 5, .n = H * D, .k = 1056 }, .{ .rows = 64, .n = H * D, .k = 10196 }, .{ .rows = 256, .n = H * D, .k = 2048 }, .{ .rows = 1024, .n = H * D, .k = 64 } };
++
++pub const Which = enum { prep_base, prep_offset, decode, prompt };
++
++pub const Mutation = enum {
++    none,
++    prep_no_offset,
++    decode_near_as_far,
++    prompt_near_as_far,
++    merge_skip_cold,
++    pub fn name(m: Mutation) []const u8 {
++        return switch (m) {
++            .none => "",
++            .prep_no_offset => "control: metal inkling2 horizon prep tau offset dropped tf_ink2_prep_horizon",
++            .decode_near_as_far => "control: metal inkling2 horizon cold decode near slabs unbiased tf_ink2_horizon_cold_decode",
++            .prompt_near_as_far => "control: metal inkling2 horizon cold prompt near slabs unbiased tf_ink2_horizon_cold_prompt",
++            .merge_skip_cold => "control: metal inkling2 horizon merge without its first cold chunk tf_ink2_merge_horizon",
++        };
++    }
++    pub fn gate(m: Mutation) ?g.Gate {
++        return if (m == .none) null else .shapes;
++    }
++    pub fn which(m: Mutation) Which {
++        return switch (m) {
++            .none => unreachable,
++            .prep_no_offset => .prep_offset,
++            .decode_near_as_far, .merge_skip_cold => .decode,
++            .prompt_near_as_far => .prompt,
++        };
++    }
++    fn edit(m: Mutation) [2][]const u8 {
++        return switch (m) {
++            .none => unreachable,
++            .prep_no_offset => .{ "float(pos + a.tau_offset + 1)", "float(pos + 1)" },
++            .decode_near_as_far => .{ "((q_log - d.max_pos) < EXTENT);", "((q_log - d.max_pos) < 1u);" },
++            .prompt_near_as_far => .{ "((far_q - sl.max_pos) >= EXTENT);", "((far_q - sl.max_pos) >= 1u);" },
++            .merge_skip_cold => .{ "for (uint c = 0; c < a.cold_chunks; ++c) {", "for (uint c = 1; c < a.cold_chunks; ++c) {" },
++        };
++    }
++};
++
++/// The library production's Runtime.init compiles on this GPU, with a control's one edit (which must hit once).
++fn library(a: std.mem.Allocator, device: mtl.Device, m: Mutation) !mtl.Library {
++    const plain = if (device.tensorUnits()) sources.horizon_kv else sources.horizon_kv_pre_m5;
++    if (m == .none) return mtl.Library.fromSource(device, plain, mtl.CompileOptions.mlx());
++    const e = m.edit();
++    if (std.mem.count(u8, plain, e[0]) != 1) return error.ControlEditMissing;
++    const text = try std.mem.replaceOwned(u8, a, plain, e[0], e[1]);
++    defer a.free(text);
++    return mtl.Library.fromSource(device, text, mtl.CompileOptions.mlx());
++}
++
++fn depth(s: c.Shape) usize {
++    return D + 4 * s.k + 64;
++}
++/// Hot keys beside a cold probe's `s.k` archived ones: the rows, 40 more, and on odd k a whole hot slab (all cold far).
++fn hotKeys(s: c.Shape) usize {
++    return s.rows + 40 + @as(usize, if (s.k % 2 == 1) hkv.max_slab_tokens else 0);
++}
++fn coldDepth(s: c.Shape) usize {
++    return depth(.{ .rows = s.rows, .n = s.n, .k = s.k + hotKeys(s) });
++}
++fn spec(w: Which) c.Spec {
++    var s: c.Spec = .{ .name = "", .accum = .f32, .depth = depth, .ops = 64, .mids = 8, .out = .bf16, .served = &decode_shapes, .sums = .{ .f16 = 0, .bf16 = 0, .exact = true, .why = "P and outputs have required bf16 roundings" } };
++    switch (w) {
++        .prep_base, .prep_offset => {
++            s.name = if (w == .prep_base) "metal inkling2 horizon prep tau offset 0 tf_ink2_prep_horizon" else "metal inkling2 horizon prep tau offset 30000 tf_ink2_prep_horizon";
++            s.served = &prep_shapes;
++            s.ops = 32;
++            s.mids = 2;
++            if (w == .prep_base) s.replaces = "tf_ink2_prep";
++        },
++        .decode, .prompt => {
++            // Rows: 3 query heads a row in 128-pair blocks (42 | 43 rows); keys: 64-key tiles within each slab.
++            const keys: c.Tile = .{ .size = plan.tile_keys };
++            s.depth = coldDepth;
++            s.sums = .{ .f16 = 100, .bf16 = 100, .exact = true };
++            if (w == .decode) {
++                s.name = "metal inkling2 horizon cold decode tf_ink2_horizon_cold_decode then tf_ink2_merge_horizon";
++                s.tiles = .{ .{ .size = hkv.decode_rows }, .{}, keys };
++            } else {
++                s.name = "metal inkling2 horizon cold prompt tf_ink2_horizon_cold_prompt then tf_ink2_merge_horizon";
++                s.served = &prompt_shapes;
++                s.tiles = .{ .{ .size = plan.prompt_pairs / (H / KV) + 1, .min = hkv.decode_rows + 1 }, .{}, keys };
++            }
++        },
++    }
++    return s;
++}
++
++/// The attention suite's global prep probe, launched as tf_ink2_prep_horizon with tau taken `tau_offset` on.
++const Prep = struct {
++    base: attn.Probe,
++    rig: *rig_.Rig,
++    lib: mtl.Library,
++    pipe: mtl.Pipeline,
++    which: Which,
++    mutation: Mutation,
++    want: std.ArrayList(u8) = .empty,
++
++    fn init(p: *Prep, a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, w: Which, m: Mutation) !void {
++        var lib = try library(a, device, m);
++        errdefer lib.deinit();
++        const pipe = try mtl.Pipeline.init(device, lib, "tf_ink2_prep_horizon", false);
++        errdefer pipe.deinit();
++        p.* = .{ .base = try attn.Probe.init(a, device, queue, .prep_global, .none), .rig = undefined, .lib = lib, .pipe = pipe, .which = w, .mutation = m };
++        p.rig = &p.base.rig;
++    }
++    fn deinit(p: *Prep) void {
++        p.want.deinit(p.base.a);
++        p.pipe.deinit();
++        p.lib.deinit();
++        p.base.deinit();
++    }
++    const vt = g.hooks(Prep);
++    fn kernel(p: *Prep) g.Kernel {
++        return named(.{ .spec = spec(p.which), .ctx = p, .vt = &vt }, p.mutation);
++    }
++    fn offset(p: *const Prep) u32 {
++        return if (p.which == .prep_offset) tau_offset else 0;
++    }
++    fn sizes(p: *const Prep) [4]usize {
++        const cache = KV * p.base.layer.ring * D;
++        return .{ p.base.shape.rows * H * D, p.base.shape.rows * H * R, cache, cache };
++    }
++    pub fn count(p: *const Prep) usize {
++        return p.base.count();
++    }
++    pub fn prepare(p: *Prep, s: c.Shape, fill: g.Fill, seed: u64) !bool {
++        return p.base.prepare(s, fill, seed);
++    }
++    pub fn run(p: *Prep) !void {
++        const b = &p.base;
++        const z = p.sizes();
++        @memset(b.rig.bytes(b.out[2], z[2] * 2), 0);
++        @memset(b.rig.bytes(b.out[3], z[3] * 2), 0);
++        const pass = b.rig.begin();
++        const e = pass.e;
++        e.setPipeline(p.pipe);
++        for (b.refs[0..6].* ++ b.meta ++ b.out, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
++        const cfg = plan.Prep{};
++        e.setValue(hkv.PrepHorizonArgs{ .base = .{ .heads = H, .kv_heads = KV, .ring = b.layer.ring, .global = 1, .qk_clip = cfg.qk_clip, .rel_clip = cfg.rel_clip, .floor_pos = cfg.floor, .alpha = cfg.alpha, .eps = cfg.eps }, .tau_offset = p.offset() }, 13);
++        e.dispatchGroups(mtl.Size.of(b.shape.rows, H + 2 * KV, 1), mtl.Size.of(32, 1, 1));
++        try b.rig.finish(pass);
++    }
++    /// tf_ink2_prep on the same inputs, its outputs copied here (never through the rig's gathered output bytes).
++    pub fn replaced(p: *Prep) ![]const u8 {
++        try p.base.run();
++        p.want.clearRetainingCapacity();
++        for (p.base.out, p.sizes()) |r, n| try p.want.appendSlice(p.base.a, p.base.rig.bytes(r, n * 2));
++        return p.want.items;
++    }
++    fn inputs(p: *const Prep) ref.Inputs {
++        const b = &p.base;
++        return .{ .which = .prep_global, .shape = b.shape, .layer = b.layer, .q = b.q, .kc = b.kc, .vc = b.vc, .sink = b.sink, .gate = b.gate, .rel = b.rel, .proj = b.proj, .qs = b.qs, .rs = b.rs, .pos = b.pos, .sizes = p.sizes(), .tau_offset = p.offset() };
++    }
++    pub fn reference(p: *Prep, want: []f64, mag: []f64) !void {
++        return ref.prepRef(p.inputs(), null, want, mag);
++    }
++    pub fn simulate(p: *Prep, acc: c.Accum, order: g.Order, out: []f64) !void {
++        const mag = try p.base.a.alloc(f64, out.len);
++        defer p.base.a.free(mag);
++        return ref.prepRef(p.inputs(), .{ .acc = acc, .order = order }, out, mag);
++    }
++};
++
++/// Keys by logical position: [0, archived) in cold slabs, the rest hot; the rows are the last keys.
++const Cold = struct {
++    a: std.mem.Allocator,
++    rig: rig_.Rig,
++    which: Which,
++    mutation: Mutation,
++    lib: mtl.Library,
++    cold: mtl.Pipeline,
++    merge: mtl.Pipeline,
++    shape: c.Shape = .{ .rows = 0, .n = 0, .k = 0 },
++    layer: plan.Layer = undefined,
++    archived: usize = 0,
++    q: []u16 = &.{},
++    rel: []u16 = &.{},
++    proj: []u16 = &.{},
++    sink: []u16 = &.{},
++    gate: []u16 = &.{},
++    kc: []u16 = &.{},
++    vc: []u16 = &.{},
++    pos: []usize = &.{},
++    /// Per side (0 cold, 1 hot): slab bytes, descriptors, partials and their (max, sum), slab and chunk counts.
++    slabs: [2]rig_.Ref = undefined,
++    descs: [2]rig_.Ref = undefined,
++    po: [2]rig_.Ref = undefined,
++    pml: [2]rig_.Ref = undefined,
++    n_slabs: [2]u32 = .{ 0, 0 },
++    chunks: [2]u32 = .{ 0, 0 },
++    subs: u32 = 1,
++    refs: [6]rig_.Ref = undefined,
++    out: rig_.Ref = undefined,
++    /// Keys in kernel visit order, each slab's {side, first, count} in it, and the prompt kernel's tiles.
++    order: std.ArrayList(usize) = .empty,
++    runs: std.ArrayList([3]usize) = .empty,
++    tiles: std.ArrayList([3]usize) = .empty,
++
++    fn init(p: *Cold, a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, w: Which, m: Mutation) !void {
++        var lib = try library(a, device, m);
++        errdefer lib.deinit();
++        const cold = try mtl.Pipeline.init(device, lib, if (w == .decode) "tf_ink2_horizon_cold_decode" else "tf_ink2_horizon_cold_prompt", false);
++        errdefer cold.deinit();
++        const merge = try mtl.Pipeline.init(device, lib, "tf_ink2_merge_horizon", false);
++        p.* = .{ .a = a, .rig = .{ .a = a, .device = device, .queue = queue }, .which = w, .mutation = m, .lib = lib, .cold = cold, .merge = merge };
++    }
++    fn hostFree(p: *Cold) void {
++        inline for (.{ "q", "rel", "proj", "sink", "gate", "kc", "vc", "pos" }) |f| {
++            p.a.free(@field(p, f));
++            @field(p, f) = &.{};
++        }
++        inline for (.{ &p.order, &p.runs, &p.tiles }) |l| l.clearRetainingCapacity();
++    }
++    fn deinit(p: *Cold) void {
++        p.hostFree();
++        inline for (.{ &p.order, &p.runs, &p.tiles }) |l| l.deinit(p.a);
++        p.rig.deinit();
++        p.merge.deinit();
++        p.cold.deinit();
++        p.lib.deinit();
++    }
++    const vt = g.hooks(Cold);
++    fn kernel(p: *Cold) g.Kernel {
++        return named(.{ .spec = spec(p.which), .ctx = p, .vt = &vt }, p.mutation);
++    }
++    pub fn count(p: *const Cold) usize {
++        return p.shape.rows * H * D;
++    }
++    pub fn prepare(p: *Cold, gs: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (gs.rows == 0 or gs.n != H * D or gs.k == 0) return false;
++        const hot = hotKeys(gs);
++        const s: c.Shape = .{ .rows = gs.rows, .n = gs.n, .k = gs.k + hot }; // every key, cold then hot
++        p.hostFree();
++        p.rig.reset();
++        p.shape = s;
++        p.archived = gs.k;
++        p.layer = .{ .window = 0, .ring = @intCast(s.k), .chunk = plan.global_chunk, .tau = true };
++        const rh = s.rows * H;
++        p.pos = try p.a.alloc(usize, s.rows);
++        for (p.pos, 0..) |*v, r| v.* = s.k - s.rows + r;
++        const lens = [_]usize{ rh * D, rh * R, R * ref.EXTENT, rh, rh * D, KV * s.k * D, KV * s.k * D };
++        inline for (.{ "q", "rel", "proj", "sink", "gate", "kc", "vc" }, 0..) |f, i| @field(p, f) = try p.a.alloc(u16, lens[i]);
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        const stress = fill == .stress;
++        // Gate 4: zero scores, integer mirrored V times 64 (exact in BF16): fp16 overflows, bf16 loses, fp32 exact
++        for (p.q) |*v| v.* = ref.bits(if (stress) 0 else rng.floatNorm(f64) * 0.3);
++        for (p.kc) |*v| v.* = ref.bits(if (stress) 0 else rng.floatNorm(f64) * 0.3);
++        for (p.vc, 0..) |*v, i| v.* = ref.bits(if (stress) 64 * ref.periodic(i / D % s.k, i % D) else rng.floatNorm(f64));
++        for (p.sink) |*v| v.* = ref.bits(if (stress) -std.math.inf(f64) else 2 + 4 * rng.float(f64));
++        for (p.gate) |*v| v.* = ref.bits(if (stress) 32 else rng.floatNorm(f64));
++        for (p.rel) |*v| v.* = ref.bits(if (stress) 0 else rng.floatNorm(f64));
++        for (p.proj) |*v| v.* = ref.bits(if (stress) 0 else rng.floatNorm(f64) * 0.5);
++        if (fill == .nonfinite) {
++            const nan = ref.bits(std.math.nan(f64));
++            const inf = ref.bits(std.math.inf(f64));
++            p.q[D + 5] = nan;
++            p.sink[2] = inf;
++            p.gate[3 * D] = inf;
++            p.gate[3 * D + 1] = inf | 0x8000;
++            p.rel[4 * R + 2] = nan;
++            p.rel[5 * R + 1] = inf;
++        }
++        try p.bind(hot);
++        return true;
++    }
++    fn bind(p: *Cold, hot: usize) !void {
++        const rows = p.shape.rows;
++        const phys = try p.a.alloc(i32, rows);
++        defer p.a.free(phys);
++        for (phys, p.pos) |*v, x| v.* = @intCast(x - p.archived);
++        for ([_][]const u8{ std.mem.sliceAsBytes(p.q), std.mem.sliceAsBytes(p.rel), std.mem.sliceAsBytes(p.proj), std.mem.sliceAsBytes(p.sink), std.mem.sliceAsBytes(p.gate), std.mem.sliceAsBytes(phys) }, &p.refs) |x, *r| r.* = try p.rig.input(x);
++        try p.slabSide(0, 0, p.archived);
++        try p.slabSide(1, p.archived, hot);
++        const decode = p.which == .decode;
++        p.subs = if (decode) plan.subs else 1;
++        p.chunks = .{ hkv.coldChunks(p.n_slabs[0], @intCast(rows)), p.subs };
++        // 64-key tiles within each slab; a chunk (hkv_slabs' share of slabs) ends at its last slab's last tile
++        for (0..2) |side| {
++            const per = std.math.divCeil(usize, p.n_slabs[side], p.chunks[side]) catch unreachable;
++            var si: usize = 0;
++            for (p.runs.items) |slab| if (slab[0] == side) {
++                var kt: usize = 0;
++                while (kt < slab[2]) : (kt += plan.tile_keys) {
++                    const end = @min(slab[2], kt + plan.tile_keys);
++                    const last = end == slab[2] and (si % per == per - 1 or si + 1 == p.n_slabs[side]);
++                    try p.tiles.append(p.a, .{ slab[1] + kt, slab[1] + end, @intFromBool(last) });
++                }
++                si += 1;
++            };
++        }
++        for (0..2) |side| {
++            p.po[side] = try p.rig.scratch(rows * H * p.chunks[side] * D * 4);
++            p.pml[side] = try p.rig.scratch(rows * H * p.chunks[side] * 8);
++        }
++        p.out = try p.rig.output(p.count() * 2);
++    }
++    fn kvBytes(n: usize) usize {
++        return visits * 2 * KV * n * D * 2;
++    }
++    fn slabBytes(n: usize) usize {
++        return std.mem.alignForward(usize, kvBytes(n) + n * 4, 16);
++    }
++    /// One side's slabs over logical keys [first, first + n), laid out as hkv.stage seals them, and their descriptors.
++    fn slabSide(p: *Cold, side: usize, first: usize, n: usize) !void {
++        var cuts: std.ArrayList([2]usize) = .empty;
++        defer cuts.deinit(p.a);
++        var total: usize = 0;
++        var at: usize = 0;
++        while (at < n) : (at += cuts.items[cuts.items.len - 1][1]) {
++            const len = @min(n - at, if (side == 0) slab_lengths[cuts.items.len % slab_lengths.len] else hkv.max_slab_tokens);
++            try cuts.append(p.a, .{ at, len });
++            total += slabBytes(len);
++        }
++        const bytes = try p.a.alloc(u8, total);
++        defer p.a.free(bytes);
++        @memset(bytes, 0xff); // NaN in every BF16 the kernels must not read (visit 0)
++        const descs = try p.a.alloc(hkv.ColdSlabDesc, cuts.items.len);
++        defer p.a.free(descs);
++        const shift = if (side == 0) 0 else p.archived; // hot keys carry physical positions
++        var off: usize = 0;
++        for (cuts.items, descs, 0..) |cut, *d, si| {
++            const len = cut[1];
++            try p.runs.append(p.a, .{ side, p.order.items.len, len });
++            const kv = std.mem.bytesAsSlice(u16, bytes[off..][0..kvBytes(len)]);
++            const pos = std.mem.bytesAsSlice(u32, bytes[off + kvBytes(len) ..][0 .. len * 4]);
++            for (0..len) |t| {
++                const kp = first + cut[0] + if (side == 0 and si % 2 == 1) len - 1 - t else t;
++                pos[t] = @intCast(kp - shift);
++                try p.order.append(p.a, kp);
++                for (0..2) |kv_side| for (0..KV) |h| {
++                    const src = (if (kv_side == 0) p.kc else p.vc)[(h * p.shape.k + kp) * D ..][0..D];
++                    @memcpy(kv[(((visit * 2 + kv_side) * KV + h) * len + t) * D ..][0..D], src);
++                };
++            }
++            d.* = .{ .kv_addr = off, .pos_addr = off + kvBytes(len), .count = @intCast(len), .max_pos = @intCast(first + cut[0] + len - 1 - shift), .visit_elems = @intCast(2 * KV * len * D), .head_elems = @intCast(len * D) };
++            off += slabBytes(len);
++        }
++        p.slabs[side] = try p.rig.input(bytes);
++        const base = p.slabs[side].buf.gpuAddress() + p.slabs[side].off;
++        for (descs) |*d| {
++            d.kv_addr += base;
++            d.pos_addr += base;
++        }
++        p.descs[side] = try p.rig.input(std.mem.sliceAsBytes(descs));
++        p.n_slabs[side] = @intCast(cuts.items.len);
++    }
++    fn encodeSide(p: *Cold, e: mtl.ComputeEncoder, side: usize) void {
++        const rows: u32 = @intCast(p.shape.rows);
++        e.useResource(p.slabs[side].buf, mtl.ResourceUsage.read);
++        for ([_]rig_.Ref{ p.refs[0], p.refs[1], p.refs[2], p.descs[side], p.po[side], p.pml[side], p.refs[5] }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
++        e.setValue(hkv.ColdArgs{ .heads = H, .kv_heads = KV, .visit = visit, .n_slabs = p.n_slabs[side], .cold_chunks = p.chunks[side], .query_pos_offset = if (side == 0) @intCast(p.archived) else 0, .rows = rows, .scale = 1.0 / @sqrt(@as(f32, D)) }, 7);
++        if (p.which == .decode) {
++            e.dispatchGroups(mtl.Size.of(rows * KV, p.chunks[side], 1), mtl.Size.of(32, 1, 1));
++        } else {
++            const blocks = std.math.divCeil(u32, rows * (H / KV), plan.prompt_pairs) catch unreachable;
++            e.dispatchGroups(mtl.Size.of(blocks, KV, p.chunks[side]), mtl.Size.of(plan.prompt_threads, 1, 1));
++        }
++    }
++    pub fn run(p: *Cold) !void {
++        const pass = p.rig.begin();
++        const e = pass.e;
++        e.setPipeline(p.cold);
++        p.encodeSide(e, 0);
++        p.encodeSide(e, 1);
++        e.barrier();
++        e.setPipeline(p.merge);
++        for ([_]rig_.Ref{ p.po[1], p.pml[1], p.refs[3], p.refs[4], p.refs[5], p.out, p.po[0], p.pml[0] }, 0..) |r, i| e.setBuffer(r.buf, r.off, i);
++        e.setValue(hkv.MergeHorizonArgs{ .heads = H, .window = 0, .chunk = plan.global_chunk, .c0 = 0, .chunks = p.chunks[1], .subs = p.subs, .cold_chunks = p.chunks[0] }, 8);
++        e.dispatchGroups(mtl.Size.of(p.shape.rows * H, 1, 1), mtl.Size.of(plan.merge_threads, 1, 1));
++        try p.rig.finish(pass);
++    }
++    fn inputs(p: *const Cold) ref.Inputs {
++        const prompt = p.which == .prompt; // the prompt kernel rounds P per tile: the reference follows its tiles
++        return .{ .which = if (prompt) .prompt_m5 else .decode_global, .shape = p.shape, .layer = p.layer, .q = p.q, .kc = p.kc, .vc = p.vc, .sink = p.sink, .gate = p.gate, .rel = p.rel, .proj = p.proj, .qs = &.{}, .rs = &.{}, .pos = p.pos, .sizes = .{ 0, 0, 0, 0 }, .cold_order = if (prompt) p.order.items else &.{}, .cold_tiles = if (prompt) p.tiles.items else &.{} };
++    }
++    pub fn reference(p: *Cold, want: []f64, mag: []f64) !void {
++        return ref.attentionRef(p.a, p.inputs(), null, want, mag);
++    }
++    pub fn simulate(p: *Cold, acc: c.Accum, order: g.Order, out: []f64) !void {
++        const mag = try p.a.alloc(f64, out.len);
++        defer p.a.free(mag);
++        return ref.attentionRef(p.a, p.inputs(), .{ .acc = acc, .order = order }, out, mag);
++    }
++};
++
++fn named(k: g.Kernel, m: Mutation) g.Kernel {
++    var x = k;
++    if (m != .none) {
++        x.spec.name = m.name();
++        x.control = m.gate();
++    }
++    return x;
++}
++
++pub const Suite = struct {
++    a: std.mem.Allocator,
++    device: mtl.Device,
++    queue: mtl.Queue,
++    kernels: *std.ArrayList(g.Kernel),
++    preps: std.ArrayList(*Prep) = .empty,
++    colds: std.ArrayList(*Cold) = .empty,
++
++    pub fn collect(s: *Suite, only: ?[]const u8) !void {
++        for (std.enums.values(Which)) |w| if (wanted(only, spec(w).name)) try s.add(w, .none);
++        for (std.enums.values(Mutation)) |m| if (m != .none and wanted(only, m.name())) try s.add(m.which(), m);
++    }
++    fn wanted(only: ?[]const u8, name: []const u8) bool {
++        return only == null or std.mem.indexOf(u8, name, only.?) != null;
++    }
++    fn add(s: *Suite, w: Which, m: Mutation) !void {
++        if (w == .prep_base or w == .prep_offset) return s.addTo(Prep, &s.preps, w, m);
++        return s.addTo(Cold, &s.colds, w, m);
++    }
++    fn addTo(s: *Suite, comptime T: type, list: *std.ArrayList(*T), w: Which, m: Mutation) !void {
++        const p = try s.a.create(T);
++        p.init(s.a, s.device, s.queue, w, m) catch |err| {
++            s.a.destroy(p);
++            return s.kernels.append(s.a, named(.{ .spec = spec(w), .ctx = undefined, .vt = undefined, .init_error = err }, m));
++        };
++        errdefer {
++            p.deinit();
++            s.a.destroy(p);
++        }
++        try contract.register(s.a, list, s.kernels, p, p.kernel());
++    }
++    pub fn deinit(s: *Suite) void {
++        inline for (.{ &s.preps, &s.colds }) |list| {
++            for (list.items) |p| {
++                p.deinit();
++                s.a.destroy(p);
++            }
++            list.deinit(s.a);
++        }
++    }
++};
+diff --git a/zig/tests/contract/metal_inkling2_main.zig b/zig/tests/contract/metal_inkling2_main.zig
+index cdaf6ed27..31ac3ca8a 100644
+--- a/zig/tests/contract/metal_inkling2_main.zig
++++ b/zig/tests/contract/metal_inkling2_main.zig
+@@ -5,6 +5,7 @@ const g = @import("contract").gates;
+ 
+ pub const Suites = struct {
+     attention: @import("metal_inkling2_attention.zig").Suite,
++    horizon: @import("metal_inkling2_horizon.zig").Suite,
+     depth: @import("metal_inkling2_depth.zig").Suite,
+     attention_gqa: @import("metal_inkling2_attention_gqa.zig").Suite,
+     glue: @import("metal_inkling2_glue_suite.zig").Suite,
+@@ -37,6 +38,7 @@ pub const Suites = struct {
+     pub fn init(s: *Suites, a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, kernels: *std.ArrayList(g.Kernel), only: ?[]const u8) !void {
+         s.* = .{
+             .attention = .{ .a = a, .device = device, .queue = queue, .kernels = kernels },
++            .horizon = .{ .a = a, .device = device, .queue = queue, .kernels = kernels },
+             .depth = .{ .a = a, .device = device, .queue = queue, .kernels = kernels },
+             .attention_gqa = .{ .a = a, .device = device, .queue = queue, .kernels = kernels },
+             .glue = .{ .a = a, .device = device, .queue = queue, .kernels = kernels },
+@@ -67,6 +69,7 @@ pub const Suites = struct {
+         };
+         errdefer s.deinit();
+         try s.attention.collect(only);
++        try s.horizon.collect(only);
+         try s.depth.collect(only);
+         try s.attention_gqa.collect(only);
+         try s.glue.collect(only);
+@@ -98,6 +101,7 @@ pub const Suites = struct {
+ 
+     pub fn deinit(s: *Suites) void {
+         s.attention.deinit();
++        s.horizon.deinit();
+         s.depth.deinit();
+         s.attention_gqa.deinit();
+         s.glue.deinit();

@@ -1,0 +1,1482 @@
+diff --git a/zig/kernels/metal/inkling2/horizon_kv.metal b/zig/kernels/metal/inkling2/horizon_kv.metal
+index 60671f3ce..c8723fd19 100644
+--- a/zig/kernels/metal/inkling2/horizon_kv.metal
++++ b/zig/kernels/metal/inkling2/horizon_kv.metal
+@@ -1,4 +1,4 @@
+-//! Inkling 2 Mini --horizon-kv: global-visit attention over RAM cold slabs folded exactly into the hot partials.
++//! Inkling 2 Mini --horizon-kv: int8 RAM cold slabs of global visits, attended to and folded into the hot partials.
+ #include <metal_stdlib>
+ using namespace metal;
+ #pragma METAL fp contract(off)
+@@ -15,12 +15,17 @@ struct InkPrepHorizonArgs {
+   float qk_clip, rel_clip, floor_pos, alpha, eps;
+   uint tau_offset;
+ };
+-// One sealed slab: [visit][K, V][kv head][token][D] BF16 at `kv`, each token's original position at `pos`.
++// One sealed slab: [visit][K, V][kv head][token][D] int8 at `kv`, a half scale per 64 of them, original positions.
+ struct HorizonSlab {
+-  const device bfloat* kv;
++  const device char* kv;
++  const device half* scales;
+   const device uint* pos;
+   uint count, max_pos, visit_elems, head_elems;
+ };
++struct HorizonQuantArgs {
++  ulong key_at[8], value_at[8];
++  uint ring, src_row0, dst_tok0, run_len, slab_count, kv_heads, visit_elems, head_elems;
++};
+ struct HorizonColdArgs {
+   uint heads, kv_heads, visit, n_slabs, cold_chunks, query_pos_offset, rows;
+   float scale;
+@@ -85,6 +90,33 @@ kernel void tf_ink2_prep_horizon(const device bfloat* q_raw [[buffer(0)]], const
+   for (uint i = 0; i < 4; ++i) dst[lane * 4 + i] = bfloat(x[i] * scale);
+ }
+ 
++// A simdgroup a cached BF16 K/V row: each 64-value half to symmetric int8 and an FP16 scale (any NaN: NaN, codes 0).
++[[max_total_threads_per_threadgroup(32)]]
++kernel void tf_ink2_horizon_quantize_slab(const device char* kv [[buffer(0)]], device char* dst_kv [[buffer(1)]],
++    device half* dst_scales [[buffer(2)]], constant HorizonQuantArgs& a [[buffer(3)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
++  const uint tok = tg.x, unit = tg.y, visit = unit / (2 * a.kv_heads), side = unit / a.kv_heads % 2, h = unit % a.kv_heads;
++  const device bfloat* src = (const device bfloat*)(kv + (side ? a.value_at[visit] : a.key_at[visit]));
++  const float4 x = float4(*(const device bfloat4*)(src + (size_t(h) * a.ring + a.src_row0 + tok) * D + lane * 4));
++  float gmax = max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w)));
++  uint any_nan = any(isnan(x)) ? 1u : 0u;
++  for (ushort o = 8; o; o >>= 1) {
++    gmax = fmax(gmax, simd_shuffle_xor(gmax, o));
++    any_nan |= simd_shuffle_xor(any_nan, o);
++  }
++  half sh = half(NAN);
++  char4 q = char4(0);
++  if (any_nan == 0u) {
++    sh = half(fmin(precise::divide(gmax, 127.0f), 65504.0f));
++    const float sf = float(sh);
++    if (sf > 0.0f) q = char4(clamp(round(precise::divide(x, float4(sf))), -127.0f, 127.0f));
++    else sh = half(0.0f);
++  }
++  const size_t at = size_t(visit) * a.visit_elems + size_t(side * a.kv_heads + h) * a.head_elems + size_t(a.dst_tok0 + tok) * D;
++  *(device char4*)(dst_kv + at + lane * 4) = q;
++  if ((lane & 15u) == 0u) dst_scales[(at >> 6) + (lane >> 4)] = sh;
++}
++
+ // A (row, kv head, slab range) a simdgroup over its three query heads; a slab ending EXTENT before the row is unbiased.
+ [[max_total_threads_per_threadgroup(32)]]
+ kernel void tf_ink2_horizon_cold_decode(const device bfloat* q [[buffer(0)]], const device bfloat* rel [[buffer(1)]],
+@@ -96,6 +128,7 @@ kernel void tf_ink2_horizon_cold_decode(const device bfloat* q [[buffer(0)]], co
+   const uint2 range = hkv_slabs(a, chunk);
+   const uint q_log = uint(rpos[row]) + a.query_pos_offset;
+   const size_t prow0 = size_t(row) * a.heads + size_t(kvh) * GQA;
++  const uint grp = lane >> 4;
+   float4 qv[GQA];
+   float r_lane[GQA];
+   for (uint g = 0; g < GQA; ++g) {
+@@ -107,13 +140,19 @@ kernel void tf_ink2_horizon_cold_decode(const device bfloat* q [[buffer(0)]], co
+   float total[GQA] = {0.0f, 0.0f, 0.0f};
+   for (uint s = range.x; s < range.y; ++s) {
+     const HorizonSlab d = slabs[s];
+-    const device bfloat* kb = d.kv + size_t(a.visit) * d.visit_elems + size_t(kvh) * d.head_elems;
+-    const device bfloat* vb = kb + size_t(a.kv_heads) * d.head_elems;
++    const size_t k_off = size_t(a.visit) * d.visit_elems + size_t(kvh) * d.head_elems;
++    const size_t v_off = k_off + size_t(a.kv_heads) * d.head_elems;
++    const device char* kb = d.kv + k_off;
++    const device char* vb = d.kv + v_off;
++    const device half* ksb = d.scales + (k_off >> 6);
++    const device half* vsb = d.scales + (v_off >> 6);
+     const bool needs_check = (d.max_pos > q_log) || ((q_log - d.max_pos) < EXTENT);
+     for (uint t0 = 0; t0 < d.count; t0 += 32) {
+       const uint n = min(32u, d.count - t0);
+       float bias_lane[GQA] = {0.0f, 0.0f, 0.0f};
+       uint live_lane = lane < n ? 1u : 0u;
++      const uint ksc_pack = live_lane ? as_type<uint>(*(const device half2*)(ksb + size_t(t0 + lane) * 2)) : 0u;
++      const uint vsc_pack = live_lane ? as_type<uint>(*(const device half2*)(vsb + size_t(t0 + lane) * 2)) : 0u;
+       if (needs_check) {
+         const uint kp = live_lane ? d.pos[t0 + lane] : 0u;
+         live_lane = live_lane && kp <= q_log ? 1u : 0u;
+@@ -129,8 +168,10 @@ kernel void tf_ink2_horizon_cold_decode(const device bfloat* q [[buffer(0)]], co
+       for (uint t = 0; t < n; ++t) {
+         if (simd_shuffle(live_lane, ushort(t)) == 0u) continue;
+         const size_t at = size_t(t0 + t) * D + lane * 4;
+-        const float4 kv = float4(*(const device bfloat4*)(kb + at));
+-        const float4 vv = float4(*(const device bfloat4*)(vb + at));
++        const half2 ks2 = as_type<half2>(simd_shuffle(ksc_pack, ushort(t)));
++        const half2 vs2 = as_type<half2>(simd_shuffle(vsc_pack, ushort(t)));
++        const float4 kv = float4(*(const device char4*)(kb + at)) * float(grp == 0u ? ks2.x : ks2.y);
++        const float4 vv = float4(*(const device char4*)(vb + at)) * float(grp == 0u ? vs2.x : vs2.y);
+         for (uint g = 0; g < GQA; ++g) {
+           const float bias = simd_shuffle(bias_lane[g], ushort(t));
+           const float score = (hkv_warp_sum(dot(qv[g], kv)) * a.scale + bias) * LOG2E;
+@@ -193,16 +234,21 @@ kernel void tf_ink2_horizon_cold_prompt(const device bfloat* q [[buffer(0)]], co
+   float top[2] = {-INFINITY, -INFINITY}, mass[2] = {0.0f, 0.0f};
+   for (uint s = range.x; s < range.y; ++s) {
+     const HorizonSlab sl = slabs[s];
+-    const device bfloat* kb = sl.kv + size_t(a.visit) * sl.visit_elems + size_t(kvh) * sl.head_elems;
+-    const device bfloat* vb = kb + size_t(a.kv_heads) * sl.head_elems;
++    const size_t k_off = size_t(a.visit) * sl.visit_elems + size_t(kvh) * sl.head_elems;
++    const size_t v_off = k_off + size_t(a.kv_heads) * sl.head_elems;
++    const device char* kb = sl.kv + k_off;
++    const device char* vb = sl.kv + v_off;
++    const device half* ksb = sl.scales + (k_off >> 6);
++    const device half* vsb = sl.scales + (v_off >> 6);
+     const bool unbiased = (sl.max_pos <= far_q) && ((far_q - sl.max_pos) >= EXTENT);
+     for (uint kt = 0; kt < sl.count; kt += KEYS) {
+       const uint keys = min(KEYS, sl.count - kt);
+       for (uint e = t; e < KEYS * D / 4; e += 256) {
+-        const uint key = e / (D / 4);
+-        const size_t at = size_t(kt + (key < keys ? key : 0u)) * D + (e % (D / 4)) * 4;
+-        ((threadgroup bfloat4*)ks)[e] = key < keys ? *(const device bfloat4*)(kb + at) : bfloat4(0);
+-        ((threadgroup bfloat4*)vs)[e] = key < keys ? *(const device bfloat4*)(vb + at) : bfloat4(0);
++        const uint key = e / (D / 4), col4 = e % (D / 4), grp = col4 >> 4;
++        const size_t tok = size_t(kt + (key < keys ? key : 0u)), at = tok * D + col4 * 4;
++        const float kf = float(ksb[tok * 2 + grp]), vf = float(vsb[tok * 2 + grp]);
++        ((threadgroup bfloat4*)ks)[e] = key < keys ? bfloat4(float4(*(const device char4*)(kb + at)) * kf) : bfloat4(0);
++        ((threadgroup bfloat4*)vs)[e] = key < keys ? bfloat4(float4(*(const device char4*)(vb + at)) * vf) : bfloat4(0);
+       }
+       threadgroup_barrier(mem_flags::mem_threadgroup);
+       if (m < total) {
+diff --git a/zig/src/core/contract/inkling2_attention_metal_records.zig b/zig/src/core/contract/inkling2_attention_metal_records.zig
+index 3157ab4f8..f685e3f3e 100644
+--- a/zig/src/core/contract/inkling2_attention_metal_records.zig
++++ b/zig/src/core/contract/inkling2_attention_metal_records.zig
+@@ -13,6 +13,7 @@ pub const records = [_]M{
+     .{ .name = "metal inkling2 attention scalar gqa batched tf_ink2_attn_scalar_gqa_batched", .threads = 32, .tg_memory = 0, .reserved = 32 },
+     .{ .name = "metal inkling2 attention sliding prompt tf_ink2_attn_sliding_prompt", .threads = 256, .tg_memory = 16384, .reserved = 256 },
+     .{ .name = "metal inkling2 attention merge tf_ink2_merge", .threads = 128, .tg_memory = 0, .reserved = 128 },
++    .{ .name = "metal inkling2 horizon quantize tf_ink2_horizon_quantize_slab", .threads = 32, .tg_memory = 0, .reserved = 32 },
+     .{ .name = "metal inkling2 horizon prep tf_ink2_prep_horizon", .threads = 32, .tg_memory = 0, .reserved = 32 },
+     .{ .name = "metal inkling2 horizon cold decode tf_ink2_horizon_cold_decode", .threads = 32, .tg_memory = 0, .reserved = 32 },
+     .{ .name = "metal inkling2 horizon cold prompt tf_ink2_horizon_cold_prompt", .threads = 256, .tg_memory = 32768, .reserved = 256 },
+diff --git a/zig/src/families/inkling2/metal/horizon_kv.zig b/zig/src/families/inkling2/metal/horizon_kv.zig
+index 2131ab4af..99e9a4886 100644
+--- a/zig/src/families/inkling2/metal/horizon_kv.zig
++++ b/zig/src/families/inkling2/metal/horizon_kv.zig
+@@ -1,4 +1,4 @@
+-//! --horizon-kv: RAM-only BF16 slabs of budget-splice's clean global-visit evictions, attended to exactly.
++//! --horizon-kv: RAM-only int8 + FP16-scale slabs of budget-splice's clean global-visit evictions, attended to.
+ const std = @import("std");
+ const mtl = @import("metal");
+ const src = @import("inkling2_metal");
+@@ -12,8 +12,12 @@ pub const global_visits = 8;
+ pub const kv_heads = 8;
+ pub const head_dim = 128;
+ pub const max_slab_tokens = 1024;
+-/// Every global visit's K and V row of one token: 8 x 2 x 8 x 128 BF16 values.
+-pub const kv_bytes_per_token = global_visits * 2 * kv_heads * head_dim * 2;
++/// Each K or V row's 64-value halves share one symmetric int8 scale.
++pub const group_size = 64;
++pub const groups_per_head = head_dim / group_size;
++/// Every global visit's K and V row of one token: 8 x 2 x 8 x 128 int8 codes, then their 2 FP16 scales a row.
++pub const kv_bytes_per_token = global_visits * 2 * kv_heads * head_dim;
++pub const scale_bytes_per_token = global_visits * 2 * kv_heads * groups_per_head * 2;
+ pub const pos_bytes_per_token = 4;
+ /// Cold partials of one visit's segments together: at most 1,024 rows of 24 query heads.
+ pub const max_partial_slots = st.max_rows * 24;
+@@ -26,12 +30,44 @@ pub const max_prompt_chunks = 4;
+ pub const scratch_bytes = max_partial_slots * (head_dim * 4 + 8);
+ 
+ comptime {
+-    if (kv_bytes_per_token != 32768 or kv_heads * head_dim != st.kv_width) @compileError("horizon_kv geometry drift");
++    if (kv_bytes_per_token != 16384 or scale_bytes_per_token != 512 or kv_heads * head_dim != st.kv_width) @compileError("horizon_kv geometry drift");
+ }
+ 
+-/// One slab's bytes: K/V rows then each token's original position, 16-byte aligned.
++/// One slab's bytes: int8 K/V rows, their FP16 scales, then each token's original position, 16-byte aligned.
+ pub fn slabBytes(count: usize) usize {
+-    return std.mem.alignForward(usize, count * (kv_bytes_per_token + pos_bytes_per_token), 16);
++    return std.mem.alignForward(usize, count * (kv_bytes_per_token + scale_bytes_per_token + pos_bytes_per_token), 16);
++}
++
++/// Where a `count`-token slab's scales and positions start.
++pub fn scalesAt(count: usize) usize {
++    return count * kv_bytes_per_token;
++}
++pub fn posAt(count: usize) usize {
++    return count * (kv_bytes_per_token + scale_bytes_per_token);
++}
++
++/// The format's CPU reference (what tf_ink2_horizon_quantize_slab writes): codes and scale bits of one 128-value row.
++pub fn quantizeRow(x: *const [head_dim]f32, q: *[head_dim]i8, scales: *[groups_per_head]u16) void {
++    for (0..groups_per_head) |gi| {
++        const xs = x[gi * group_size ..][0..group_size];
++        const qs = q[gi * group_size ..][0..group_size];
++        var top: f32 = 0;
++        var nan = false;
++        for (xs) |v| {
++            nan = nan or std.math.isNan(v);
++            top = @max(top, @abs(v));
++        }
++        const sh: f16 = if (nan) std.math.nan(f16) else @floatCast(@min(top / 127.0, 65504.0));
++        const sf: f32 = sh;
++        const live = !nan and sf > 0;
++        for (xs, qs) |v, *o| o.* = if (live) @intFromFloat(std.math.clamp(@round(v / sf), -127.0, 127.0)) else 0;
++        scales[gi] = if (live or nan) @bitCast(sh) else 0;
++    }
++}
++
++/// A code back in FP32 as the decode kernel reads it: exact, q times its group's FP16 scale.
++pub fn dequant(q: i8, scale_bits: u16) f32 {
++    return @as(f32, @floatFromInt(q)) * @as(f32, @as(f16, @bitCast(scale_bits)));
+ }
+ 
+ /// Metal backs each shared buffer with whole 16 KiB pages: the archive is priced in what it really allocates.
+@@ -57,14 +93,20 @@ pub fn globalVisit(cache: *const st.Cache, slot: usize) u32 {
+     return @intCast(slot / 6);
+ }
+ 
+-/// A slab as `horizon_kv.metal`'s HorizonSlab reads it: K/V and position addresses, then counts in elements.
+-pub const ColdSlabDesc = extern struct { kv_addr: u64, pos_addr: u64, count: u32, max_pos: u32, visit_elems: u32, head_elems: u32 };
++/// A slab as `horizon_kv.metal`'s HorizonSlab reads it: code, scale and position addresses, then counts in elements.
++pub const ColdSlabDesc = extern struct { kv_addr: u64, scales_addr: u64, pos_addr: u64, count: u32, max_pos: u32, visit_elems: u32, head_elems: u32 };
++/// tf_ink2_horizon_quantize_slab's run: byte offsets of every global visit's K/V in the cache, then rows and elements.
++pub const QuantArgs = extern struct { key_at: [global_visits]u64, value_at: [global_visits]u64, ring: u32, src_row0: u32, dst_tok0: u32, run_len: u32, slab_count: u32, kv_heads: u32, visit_elems: u32, head_elems: u32 };
+ comptime {
+-    if (@sizeOf(ColdSlabDesc) != 32 or @offsetOf(ColdSlabDesc, "pos_addr") != 8 or @offsetOf(ColdSlabDesc, "count") != 16 or @offsetOf(ColdSlabDesc, "head_elems") != 28)
+-        @compileError("ColdSlabDesc must match horizon_kv.metal's HorizonSlab");
++    const want = [_]usize{ 0, 8, 16, 24, 28, 32, 36 };
++    for (std.meta.fieldNames(ColdSlabDesc), want) |name, at| if (@offsetOf(ColdSlabDesc, name) != at) @compileError("ColdSlabDesc must match horizon_kv.metal's HorizonSlab");
++    if (@sizeOf(ColdSlabDesc) != 40) @compileError("ColdSlabDesc must match horizon_kv.metal's HorizonSlab");
++    const quant = [_]usize{ 0, 64, 128, 132, 136, 140, 144, 148, 152, 156 };
++    for (std.meta.fieldNames(QuantArgs), quant) |name, at| if (@offsetOf(QuantArgs, name) != at) @compileError("QuantArgs must match HorizonQuantArgs");
++    if (@sizeOf(QuantArgs) != 160) @compileError("QuantArgs must match HorizonQuantArgs");
+ }
+ 
+-/// A sealed, immutable slab in shared (unified RAM) memory: never written after its staging blit.
++/// A sealed, immutable slab in shared (unified RAM) memory: never written after its staging quantize pass.
+ pub const ColdSlab = struct { buf: mtl.Buffer, desc: ColdSlabDesc };
+ 
+ pub fn descAllocBytes(n_slabs: usize) u64 {
+@@ -168,8 +210,8 @@ const Cursor = struct {
+     }
+ };
+ 
+-/// Copy live rows `spans` (original positions `pos_orig`) of every global visit into new slabs; the RAM cap goes first.
+-pub fn stage(gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, cache: *const st.Cache, ar: *StreamArchive, budget: *const GlobalBudget, spans: []const [2]u32, pos_orig: []const u32) !Staged {
++/// Quantize live rows `spans` (original positions `pos_orig`) of every global visit into new slabs; RAM cap goes first.
++pub fn stage(gpa: std.mem.Allocator, rt: *const Runtime, device: mtl.Device, queue: mtl.Queue, cache: *const st.Cache, ar: *StreamArchive, budget: *const GlobalBudget, spans: []const [2]u32, pos_orig: []const u32) !Staged {
+     var tokens: usize = 0;
+     for (spans) |sp| tokens += sp[1] - sp[0];
+     if (tokens == 0) return .{};
+@@ -181,13 +223,13 @@ pub fn stage(gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, cache
+     errdefer out.deinit(gpa);
+     try out.slabs.ensureTotalCapacity(gpa, n_slabs);
+     out.desc_buf = try device.buffer((ar.slabs.items.len + n_slabs) * @sizeOf(ColdSlabDesc), mtl.ResourceOptions.shared);
+-    // Every buffer first, so no error leaves a blit encoder open.
++    // Every buffer first, so no error leaves a compute encoder open.
+     var fill: Cursor = .{ .spans = spans, .at = spans[0][0] };
+     var left = tokens;
+     while (left > 0) : (left -= out.slabs.items[out.slabs.items.len - 1].desc.count) {
+         const count: usize = @min(left, max_slab_tokens);
+         const buf = try device.buffer(slabBytes(count), mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked);
+-        const pos = @as([*]u32, @ptrCast(@alignCast(buf.contents() + count * kv_bytes_per_token)))[0..count];
++        const pos = @as([*]u32, @ptrCast(@alignCast(buf.contents() + posAt(count))))[0..count];
+         var t: usize = 0;
+         while (t < count) {
+             const r = fill.next(count - t);
+@@ -199,36 +241,38 @@ pub fn stage(gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, cache
+         const addr = buf.gpuAddress();
+         out.slabs.appendAssumeCapacity(.{ .buf = buf, .desc = .{
+             .kv_addr = addr,
+-            .pos_addr = addr + count * kv_bytes_per_token,
++            .scales_addr = addr + scalesAt(count),
++            .pos_addr = addr + posAt(count),
+             .count = @intCast(count),
+             .max_pos = max_pos,
+             .visit_elems = @intCast(2 * kv_heads * count * head_dim),
+             .head_elems = @intCast(count * head_dim),
+         } });
+     }
+-    var slots: [global_visits]usize = undefined;
++    var args: QuantArgs = undefined;
+     var g: usize = 0;
+     for (cache.globals, 0..) |global, slot| if (global) {
+-        slots[g] = slot;
++        args.key_at[g] = cache.key_at[slot];
++        args.value_at[g] = cache.value_at[slot];
++        if (g == 0) args.ring = @intCast(cache.ring(slot));
++        std.debug.assert(cache.ring(slot) == args.ring); // one ring for every visit: one dispatch a run
+         g += 1;
+     };
+     std.debug.assert(g == global_visits);
+     const pool = mtl.objc.Pool.push();
+     defer pool.pop();
+     const cb = queue.commandBuffer();
+-    const e = cb.blit();
++    const e = cb.compute(.serial);
+     var copy: Cursor = .{ .spans = spans, .at = spans[0][0] };
+     for (out.slabs.items) |sl| {
+         const count: usize = sl.desc.count;
+         var t: usize = 0;
+         while (t < count) {
+             const r = copy.next(count - t);
+-            for (slots, 0..) |slot, v| for (0..2) |side| for (0..kv_heads) |h| {
+-                const base = if (side == 0) cache.key_at[slot] else cache.value_at[slot];
+-                const from = base + (h * cache.ring(slot) + r[0]) * head_dim * 2;
+-                const to = (((v * 2 + side) * kv_heads + h) * count + t) * head_dim * 2;
+-                e.copy(cache.kv, from, sl.buf, to, r[1] * head_dim * 2);
+-            };
++            args.src_row0 = @intCast(r[0]);
++            args.dst_tok0 = @intCast(t);
++            args.run_len = @intCast(r[1]);
++            quantize(rt.quantize, e, .{ .buf = cache.kv, .off = 0 }, .{ .buf = sl.buf, .off = 0 }, sl.desc, args);
+             t += r[1];
+         }
+     }
+@@ -242,9 +286,25 @@ pub fn stage(gpa: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, cache
+     return out;
+ }
+ 
++/// One run of `args.run_len` cached rows into slab `desc` at `slab` (its codes at the base, scales past them).
++pub fn quantize(pipe: mtl.Pipeline, e: mtl.ComputeEncoder, kv: Ref, slab: Ref, desc: ColdSlabDesc, run: QuantArgs) void {
++    var a = run;
++    a.slab_count = desc.count;
++    a.kv_heads = kv_heads;
++    a.visit_elems = desc.visit_elems;
++    a.head_elems = desc.head_elems;
++    e.setPipeline(pipe);
++    e.setBuffer(kv.buf, kv.off, 0);
++    e.setBuffer(slab.buf, slab.off, 1);
++    e.setBuffer(slab.buf, slab.off + scalesAt(desc.count), 2);
++    e.setValue(a, 3);
++    e.dispatchGroups(mtl.Size.of(a.run_len, global_visits * 2 * kv_heads, 1), mtl.Size.of(32, 1, 1));
++}
++
+ /// The cold kernels, compiled at open with --horizon-kv (off: no library); scratch only once a splice archives.
+ pub const Runtime = struct {
+     lib: mtl.Library,
++    quantize: mtl.Pipeline,
+     prep: mtl.Pipeline,
+     decode: mtl.Pipeline,
+     prompt: mtl.Pipeline,
+@@ -256,8 +316,8 @@ pub const Runtime = struct {
+     pub fn init(device: mtl.Device) !Runtime {
+         var lib = try mtl.Library.fromSource(device, if (device.tensorUnits()) src.horizon_kv else src.horizon_kv_pre_m5, mtl.CompileOptions.mlx());
+         errdefer lib.deinit();
+-        const names = [_][]const u8{ "tf_ink2_prep_horizon", "tf_ink2_horizon_cold_decode", "tf_ink2_horizon_cold_prompt", "tf_ink2_merge_horizon" };
+-        const reqs = [_]usize{ 32, 32, ap.prompt_threads, ap.merge_threads };
++        const names = [_][]const u8{ "tf_ink2_horizon_quantize_slab", "tf_ink2_prep_horizon", "tf_ink2_horizon_cold_decode", "tf_ink2_horizon_cold_prompt", "tf_ink2_merge_horizon" };
++        const reqs = [_]usize{ 32, 32, 32, ap.prompt_threads, ap.merge_threads };
+         var pipes: [names.len]mtl.Pipeline = undefined;
+         var made: usize = 0;
+         errdefer for (pipes[0..made]) |p| p.deinit();
+@@ -266,7 +326,7 @@ pub const Runtime = struct {
+             made += 1;
+             if (pipe.maxThreads() < req) return error.AttentionThreads;
+         }
+-        return .{ .lib = lib, .prep = pipes[0], .decode = pipes[1], .prompt = pipes[2], .merge = pipes[3] };
++        return .{ .lib = lib, .quantize = pipes[0], .prep = pipes[1], .decode = pipes[2], .prompt = pipes[3], .merge = pipes[4] };
+     }
+ 
+     /// The scratch, before the first archive commits: a failure here leaves the archive and cache untouched.
+@@ -281,7 +341,7 @@ pub const Runtime = struct {
+     pub fn deinit(rt: *Runtime) void {
+         if (rt.cold_ml) |b| b.deinit();
+         if (rt.cold_o) |b| b.deinit();
+-        for ([_]mtl.Pipeline{ rt.merge, rt.prompt, rt.decode, rt.prep }) |p| p.deinit();
++        for ([_]mtl.Pipeline{ rt.merge, rt.prompt, rt.decode, rt.prep, rt.quantize }) |p| p.deinit();
+         rt.lib.deinit();
+         rt.* = undefined;
+     }
+diff --git a/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig b/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
+index 9a0398220..0a628a893 100644
+--- a/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
++++ b/zig/src/families/inkling2/metal/horizon_kv_attn_test.zig
+@@ -1,4 +1,4 @@
+-//! GPU tests of horizon_kv's cold attention: cold + hot equals the whole cache; solo and shared bits agree.
++//! GPU tests of horizon_kv's cold attention: cold + hot equals the dequantized whole cache; solo and shared bits agree.
+ const std = @import("std");
+ const mtl = @import("metal");
+ const st = @import("state.zig");
+@@ -7,12 +7,13 @@ const attention = @import("attention.zig");
+ const snapshot = @import("snapshot.zig");
+ const hkv = @import("horizon_kv.zig");
+ const Ref = attention.Ref;
++const toBf16 = @import("affine4.zig").toBf16;
+ const gpa = std.testing.allocator;
+ 
+-fn bf16(x: f32) u16 {
++pub fn bf16(x: f32) u16 {
+     return @truncate(@as(u32, @bitCast(x)) >> 16);
+ }
+-fn f32of(b: u16) f32 {
++pub fn f32of(b: u16) f32 {
+     return @bitCast(@as(u32, b) << 16);
+ }
+ 
+@@ -72,6 +73,8 @@ const Rig = struct {
+     kernels: attention.Kernels,
+     rt: hkv.Runtime,
+     full: st.Cache,
++    /// Slot `slot`'s K then V rows ([head][ring][128] BF16 each), as uploaded to `full`.
++    src: mtl.Buffer,
+     b: Bufs,
+     rnd: std.Random.DefaultPrng,
+     const slot: usize = 23; // global visit 3
+@@ -94,6 +97,7 @@ const Rig = struct {
+         r.rnd = std.Random.DefaultPrng.init(seed);
+         const ring = r.full.ring(slot);
+         const kv_src = try r.b.random(r.rnd.random(), 2 * 8 * ring * ap.head_dim, -1, 1);
++        r.src = kv_src.buf;
+         try r.blit(&.{ .{ kv_src.buf, 0, r.full.kv, r.full.key_at[slot], 8 * ring * head_bytes }, .{ kv_src.buf, 8 * ring * head_bytes, r.full.kv, r.full.value_at[slot], 8 * ring * head_bytes } });
+     }
+ 
+@@ -137,13 +141,36 @@ const Rig = struct {
+         return .{ .k = .{ .buf = hot }, .v = .{ .buf = hot, .off = 8 * ring_hot * head_bytes } };
+     }
+ 
++    /// The whole cache with rows [first, first + n) as the decode kernel's int8 codes times scales, rounded to BF16.
++    fn dequantized(r: *Rig, total: usize, first: usize, n: usize) !st.Cache {
++        const schedule = snapshot.miniTestPlan();
++        var out = try st.Cache.init(r.device, total, &schedule);
++        errdefer out.deinit();
++        const ring = r.full.ring(slot);
++        const side_n = 8 * ring * ap.head_dim;
++        const host = try r.b.make(2 * side_n * 2, mtl.ResourceOptions.shared);
++        const vals = host.slice(u16, 2 * side_n);
++        @memcpy(vals, r.src.slice(u16, 2 * side_n));
++        for (0..16) |unit| for (first..first + n) |row| {
++            const v = vals[(unit * ring + row) * ap.head_dim ..][0..ap.head_dim];
++            var x: [ap.head_dim]f32 = undefined;
++            for (&x, v) |*o, b| o.* = f32of(b);
++            var q: [ap.head_dim]i8 = undefined;
++            var sc: [hkv.groups_per_head]u16 = undefined;
++            hkv.quantizeRow(&x, &q, &sc);
++            for (v, q, 0..) |*o, code, d| o.* = toBf16(hkv.dequant(code, sc[d / hkv.group_size]));
++        };
++        try r.blit(&.{ .{ host, 0, out.kv, out.key_at[slot], side_n * 2 }, .{ host, side_n * 2, out.kv, out.value_at[slot], side_n * 2 } });
++        return out;
++    }
++
+     /// Archive `spans` of the whole cache (original positions = rows), one stage and commit each.
+     fn archive(r: *Rig, budget: *hkv.GlobalBudget, ar: *hkv.StreamArchive, spans: []const [2]u32, offset: u32) !void {
+         const pos_orig = try gpa.alloc(u32, r.full.capacity);
+         defer gpa.free(pos_orig);
+         for (pos_orig, 0..) |*p, i| p.* = @intCast(i);
+         for (spans) |sp| {
+-            var staged = try hkv.stage(gpa, r.device, r.queue, &r.full, ar, budget, &.{sp}, pos_orig);
++            var staged = try hkv.stage(gpa, &r.rt, r.device, r.queue, &r.full, ar, budget, &.{sp}, pos_orig);
+             defer staged.deinit(gpa);
+             ar.commit(budget, &staged);
+         }
+@@ -206,6 +233,36 @@ fn finite(v: []const u16) !void {
+ 
+ const Case = struct { total: usize, sink: usize = 0, cold: usize, rows: usize, gate: [2]f32 = .{ -2, 0 } };
+ 
++/// Plain attention of the last `rows` rows over `n` keys of `kv` (`ring` rows a head; null: the layer's own).
++fn plain(e: mtl.ComputeEncoder, rig: *Rig, kv: attention.Cache, ring: ?usize, n: usize, rows: usize, ins: Inputs, p: Path) !void {
++    var l = ap.Layer.global(@intCast(n));
++    if (ring) |x| l.ring = @intCast(x);
++    const rr = ap.Rows{ .rows = @intCast(rows), .last_pos = @intCast(n - 1) };
++    attention.prep(&rig.kernels, e, rr, l, .{}, p.meta, ins.raw, ins.scales, p.q, p.rel, kv);
++    e.barrier();
++    const s = ap.slotsFor(l, n);
++    const lw = try attention.partials(&rig.kernels, e, rr, l, s, if (rows <= hkv.decode_rows) rows * 24 * s * ap.subs else 0, p.meta, p.q, kv, p.rel, ins.proj, p.part_o, p.part_ml);
++    e.barrier();
++    attention.mergeRaw(&rig.kernels, e, rr, l, lw.partials_rh, lw.subs, p.meta, p.part_o, p.part_ml, ins.sink, ins.gate, .{ .buf = p.att });
++}
++
++/// The largest |x - y| and the cosine of two BF16 outputs.
++fn gap(x: []const u16, y: []const u16) [2]f64 {
++    var most: f64 = 0;
++    var xy: f64 = 0;
++    var xx: f64 = 0;
++    var yy: f64 = 0;
++    for (x, y) |a, b| {
++        const u: f64 = f32of(a);
++        const v: f64 = f32of(b);
++        most = @max(most, @abs(u - v));
++        xy += u * v;
++        xx += u * u;
++        yy += v * v;
++    }
++    return .{ most, xy / @sqrt(xx * yy) };
++}
++
+ /// Tokens [sink, sink + cold) archived, the rest hot and packed: the last `rows` rows attend as on the whole cache.
+ fn parity(c: Case) !void {
+     // budget-splice keeps a long tail past the sink, so packing never puts a sink key in bias range
+@@ -222,43 +279,35 @@ fn parity(c: Case) !void {
+     const n_slabs = std.math.divCeil(usize, c.cold, hkv.max_slab_tokens) catch unreachable;
+     try std.testing.expectEqual(n_slabs, ar.slabs.items.len);
+     try std.testing.expectEqual(hkv.neededBytes(c.cold) + hkv.descAllocBytes(n_slabs), budget.used_bytes);
++    var deq = try r.dequantized(c.total, c.sink, c.cold);
++    defer deq.deinit();
+     const in = try Inputs.draw(&r.b, r.rnd.random(), c.rows, c.gate);
+     const want = try Path.init(&r.b, c.rows, c.total - c.rows);
++    const exact = try Path.init(&r.b, c.rows, c.total - c.rows);
+     const got = try Path.init(&r.b, c.rows, hot_n - c.rows);
+     const hot_only = try Path.init(&r.b, c.rows, hot_n - c.rows);
+     const tab: Ref = .{ .buf = try r.b.make(@as(usize, @min(c.rows, st.batch_rows)) * 24 * ap.extent * 2, mtl.ResourceOptions.private) };
+     var slots: hkv.ColdSlots = .{};
+     const cold = try slots.take(ar.slabs.items.len, c.rows);
+     const Enc = struct {
+-        fn go(e: mtl.ComputeEncoder, rig: *Rig, cs: Case, a: *const hkv.StreamArchive, kv: attention.Cache, ins: Inputs, w: Path, g: Path, h: Path, t: Ref, cold_at: [2]u32) !void {
+-            var l_full = ap.Layer.global(@intCast(cs.total));
+-            l_full.ring = @intCast(rig.full.ring(Rig.slot));
+-            const r_full = ap.Rows{ .rows = @intCast(cs.rows), .last_pos = @intCast(cs.total - 1) };
+-            const kv_full = attention.Cache{ .k = .{ .buf = rig.full.kv, .off = rig.full.key_at[Rig.slot] }, .v = .{ .buf = rig.full.kv, .off = rig.full.value_at[Rig.slot] } };
+-            attention.prep(&rig.kernels, e, r_full, l_full, .{}, w.meta, ins.raw, ins.scales, w.q, w.rel, kv_full);
+-            e.barrier();
+-            const s_full = ap.slotsFor(l_full, cs.total);
+-            const decode = cs.rows <= hkv.decode_rows;
+-            const lw = try attention.partials(&rig.kernels, e, r_full, l_full, s_full, if (decode) cs.rows * 24 * s_full * ap.subs else 0, w.meta, w.q, kv_full, w.rel, ins.proj, w.part_o, w.part_ml);
+-            e.barrier();
+-            attention.mergeRaw(&rig.kernels, e, r_full, l_full, lw.partials_rh, lw.subs, w.meta, w.part_o, w.part_ml, ins.sink, ins.gate, .{ .buf = w.att });
+-            e.barrier();
+-            try horizonVisit(rig, e, a, kv, cs.total - cs.cold, cs.rows, ins, g, t, 1, cold_at);
++        fn go(e: mtl.ComputeEncoder, rig: *Rig, cs: Case, a: *const hkv.StreamArchive, kv: attention.Cache, d: *const st.Cache, ins: Inputs, paths: [4]Path, t: Ref, cold_at: [2]u32) !void {
++            // The whole BF16 cache, then the same cache with the archived rows dequantized as the slabs hold them.
++            for ([_]*const st.Cache{ &rig.full, d }, paths[0..2]) |whole, p| {
++                try plain(e, rig, .{ .k = .{ .buf = whole.kv, .off = whole.key_at[Rig.slot] }, .v = .{ .buf = whole.kv, .off = whole.value_at[Rig.slot] } }, whole.ring(Rig.slot), cs.total, cs.rows, ins, p);
++                e.barrier();
++            }
++            try horizonVisit(rig, e, a, kv, cs.total - cs.cold, cs.rows, ins, paths[2], t, 1, cold_at);
+             e.barrier();
+             // The planted control: the same hot rows with no cold slabs (plain merge) must be measurably wrong.
+-            const l_hot = ap.Layer.global(@intCast(cs.total - cs.cold));
+-            const r_hot = ap.Rows{ .rows = @intCast(cs.rows), .last_pos = @intCast(cs.total - cs.cold - 1) };
+-            attention.prep(&rig.kernels, e, r_hot, l_hot, .{}, h.meta, ins.raw, ins.scales, h.q, h.rel, kv);
+-            e.barrier();
+-            const lh = try attention.partials(&rig.kernels, e, r_hot, l_hot, ap.slotsFor(l_hot, cs.total - cs.cold), if (decode) cs.rows * 24 * ap.slotsFor(l_hot, cs.total - cs.cold) * ap.subs else 0, h.meta, h.q, kv, h.rel, ins.proj, h.part_o, h.part_ml);
+-            e.barrier();
+-            attention.mergeRaw(&rig.kernels, e, r_hot, l_hot, lh.partials_rh, lh.subs, h.meta, h.part_o, h.part_ml, ins.sink, ins.gate, .{ .buf = h.att });
++            try plain(e, rig, kv, null, cs.total - cs.cold, cs.rows, ins, paths[3]);
+         }
+     };
+-    try run(&r, Enc.go, .{ &r, c, &ar, kv_hot, in, want, got, hot_only, tab, cold });
++    try run(&r, Enc.go, .{ &r, c, &ar, kv_hot, &deq, in, [4]Path{ want, exact, got, hot_only }, tab, cold });
+     const n = c.rows * st.query_width;
+-    const w = want.att.slice(u16, n);
++    const full = want.att.slice(u16, n);
++    const w = exact.att.slice(u16, n);
+     const g = got.att.slice(u16, n);
++    try finite(full);
+     try finite(w);
+     try finite(g);
+     // FP32 sums in other orders, one BF16 rounding: each value within one BF16 step of its head's largest output
+@@ -273,10 +322,14 @@ fn parity(c: Case) !void {
+     }
+     // With gates in [-2, 0] outputs stay under 0.25, where one BF16 step is below the 1e-3 bound.
+     if (c.gate[1] <= 0) for (w, g) |x, y| try std.testing.expect(@abs(f32of(x) - f32of(y)) < 1e-3);
++    // End to end against the unquantized cache: close, and an order of magnitude closer than dropping the cold keys.
+     try finite(hot_only.att.slice(u16, n));
+-    var control: f32 = 0;
+-    for (w, hot_only.att.slice(u16, n)) |x, y| control = @max(control, @abs(f32of(x) - f32of(y)));
+-    try std.testing.expect(control > 1e-2);
++    const fidelity = gap(full, g);
++    const control = gap(full, hot_only.att.slice(u16, n));
++    if (!(fidelity[1] > 0.999 and control[0] > 1e-2 and control[0] > 10 * fidelity[0])) {
++        std.debug.print("horizon_kv fidelity {any}: int8 max {e} cos {d:.6}; no cold max {e} cos {d:.6}\n", .{ c, fidelity[0], fidelity[1], control[0], control[1] });
++        return error.TestUnexpectedResult;
++    }
+ }
+ 
+ test "horizon_kv: near split (cold [0,256) beside hot [256,512)) matches whole-cache attention, decode and prompt" {
+diff --git a/zig/src/families/inkling2/metal/horizon_kv_test.zig b/zig/src/families/inkling2/metal/horizon_kv_test.zig
+index 38f9ddd2c..8f3e5f305 100644
+--- a/zig/src/families/inkling2/metal/horizon_kv_test.zig
++++ b/zig/src/families/inkling2/metal/horizon_kv_test.zig
+@@ -11,26 +11,39 @@ const Fake = kt.Fake;
+ fn archivedPositions(ar: *const hkv.StreamArchive, out: *std.ArrayList(u32)) !void {
+     for (ar.slabs.items) |sl| {
+         const count: usize = sl.desc.count;
+-        try std.testing.expectEqual(sl.desc.pos_addr, sl.desc.kv_addr + count * hkv.kv_bytes_per_token);
++        try std.testing.expect(sl.desc.scales_addr == sl.desc.kv_addr + hkv.scalesAt(count) and sl.desc.pos_addr == sl.desc.kv_addr + hkv.posAt(count));
+         try std.testing.expectEqual(hkv.slabBytes(count), sl.buf.length());
+-        const pos = @as([*]const u32, @ptrCast(@alignCast(sl.buf.contents() + count * hkv.kv_bytes_per_token)))[0..count];
++        const pos = @as([*]const u32, @ptrCast(@alignCast(sl.buf.contents() + hkv.posAt(count))))[0..count];
+         try out.appendSlice(std.testing.allocator, pos);
+         try std.testing.expectEqual(pos[count - 1], sl.desc.max_pos);
+     }
+ }
+ 
+-fn horizonFake(cap_bytes: u64, m: *kc.Manager) !Fake {
+-    var f = try Fake.init(3072, .budget_splice, 2048);
+-    f.options.horizon_kv = true;
+-    m.horizon = .{ .budget = .{ .cap_bytes = cap_bytes } };
+-    return f;
+-}
++/// A --horizon-kv Fake and the cold runtime its splices quantize with, as the backend opens them (scratch lazy).
++const Horizon = struct {
++    f: Fake,
++    rt: hkv.Runtime,
+ 
+-test "horizon_kv: a clean prompt archives every budget-evicted token at 32 KiB with its position; the guard stays clean" {
++    fn init(h: *Horizon, cap_bytes: u64, m: *kc.Manager) !void {
++        h.f = try Fake.init(3072, .budget_splice, 2048);
++        errdefer h.f.deinit();
++        h.f.options.horizon_kv = true;
++        h.rt = try hkv.Runtime.init(h.f.model.device);
++        m.horizon = .{ .budget = .{ .cap_bytes = cap_bytes }, .rt = &h.rt };
++    }
++    fn deinit(h: *Horizon) void {
++        h.rt.deinit();
++        h.f.deinit();
++    }
++};
++
++test "horizon_kv: a clean prompt archives every budget-evicted token at 16,900 B with its position; the guard stays clean" {
+     var m: kc.Manager = .{};
+     defer m.deinit(std.testing.allocator);
+-    var f = try horizonFake(1 << 34, &m);
+-    defer f.deinit();
++    var h: Horizon = undefined;
++    try h.init(1 << 34, &m);
++    defer h.deinit();
++    const f = &h.f;
+     var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
+     defer cache.deinit();
+     var stream = kt.testStream();
+@@ -45,7 +58,7 @@ test "horizon_kv: a clean prompt archives every budget-evicted token at 32 KiB w
+     var bytes: u64 = hkv.descAllocBytes(s.archive.slabs.items.len);
+     for (s.archive.slabs.items) |sl| bytes += hkv.slabAllocBytes(sl.desc.count);
+     try std.testing.expectEqual(bytes, s.archive.ram_bytes);
+-    try std.testing.expect(s.archive.ram_bytes >= @as(u64, s.archive.archived_tokens) * 32768);
++    try std.testing.expect(s.archive.ram_bytes >= @as(u64, s.archive.archived_tokens) * 16900);
+     var got: std.ArrayList(u32) = .empty;
+     defer got.deinit(std.testing.allocator);
+     try archivedPositions(&s.archive, &got);
+@@ -58,7 +71,7 @@ test "horizon_kv: a clean prompt archives every budget-evicted token at 32 KiB w
+     try std.testing.expectEqualSlices(u32, expect.items, got.items);
+     try std.testing.expectEqualSlices(u32, s.live_tokens.items, s.live_pos_orig.items);
+     try std.testing.expect(s.guard.inserted_ids == 0 and s.guard.bits_set == 0 and !s.guard.saturated and s.verdict.reason == .clean);
+-    try std.testing.expect(cache.horizon == &s.archive and cache.activeHorizon() == null);
++    try std.testing.expect(cache.horizon == &s.archive and cache.activeHorizon() == &s.archive);
+     try std.testing.expectEqual(@as(u32, @intCast(s.evicted())), s.archive.query_pos_offset);
+     try std.testing.expectEqual(s.archive.archived_tokens, s.archive.tau_offset);
+     m.release(std.testing.allocator, &stream);
+@@ -68,8 +81,10 @@ test "horizon_kv: a clean prompt archives every budget-evicted token at 32 KiB w
+ test "horizon_kv: a noisy prompt sheds noise unarchived, archives only clean budget evictions, and guards only noise" {
+     var m: kc.Manager = .{};
+     defer m.deinit(std.testing.allocator);
+-    var f = try horizonFake(1 << 34, &m);
+-    defer f.deinit();
++    var h: Horizon = undefined;
++    try h.init(1 << 34, &m);
++    defer h.deinit();
++    const f = &h.f;
+     var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
+     defer cache.deinit();
+     var stream = kt.testStream();
+@@ -105,8 +120,10 @@ test "horizon_kv: a noisy prompt sheds noise unarchived, archives only clean bud
+ test "horizon_kv: a full RAM cap refuses the splice before any cache, mirror or archive change" {
+     var m: kc.Manager = .{};
+     defer m.deinit(std.testing.allocator);
+-    var f = try horizonFake(1 << 20, &m);
+-    defer f.deinit();
++    var h: Horizon = undefined;
++    try h.init(1 << 20, &m);
++    defer h.deinit();
++    const f = &h.f;
+     var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
+     defer cache.deinit();
+     var stream = kt.testStream();
+@@ -114,17 +131,17 @@ test "horizon_kv: a full RAM cap refuses the splice before any cache, mirror or
+     for (&ids, 0..) |*id, i| id.* = @intCast(i);
+     var at: usize = 0;
+     const failed: ?anyerror = while (at < ids.len) {
+-        const end = m.chunkCap(&f, &cache, @min(256, ids.len - at), ids.len - at);
++        const end = m.chunkCap(f, &cache, @min(256, ids.len - at), ids.len - at);
+         const before_len = cache.len;
+         const before_live = if (m.stateOf(&stream)) |s| s.live_tokens.items.len else 0;
+-        m.beforeChunk(&f, &stream, &cache, end, at + end == ids.len) catch |err| {
++        m.beforeChunk(f, &stream, &cache, end, at + end == ids.len) catch |err| {
+             const s = m.stateOf(&stream).?;
+             try std.testing.expect(cache.len == before_len and s.live_tokens.items.len == before_live and s.live_pos_orig.items.len == before_live);
+             try std.testing.expect(s.splice_count == 0 and s.evicted() == 0 and s.archive.slabs.items.len == 0 and cache.horizon == null);
+             break err;
+         };
+         cache.len += end;
+-        try m.afterChunk(&f, &stream, &cache, ids[at..][0..end], at + end == ids.len);
++        try m.afterChunk(f, &stream, &cache, ids[at..][0..end], at + end == ids.len);
+         at += end;
+     } else null;
+     try std.testing.expectEqual(@as(?anyerror, error.HorizonKvRamFull), failed);
+@@ -134,8 +151,10 @@ test "horizon_kv: a full RAM cap refuses the splice before any cache, mirror or
+ test "horizon_kv: a prompt under the budget archives nothing and attaches no archive" {
+     var m: kc.Manager = .{};
+     defer m.deinit(std.testing.allocator);
+-    var f = try horizonFake(1 << 34, &m);
+-    defer f.deinit();
++    var h: Horizon = undefined;
++    try h.init(1 << 34, &m);
++    defer h.deinit();
++    const f = &h.f;
+     var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
+     defer cache.deinit();
+     var stream = kt.testStream();
+@@ -148,14 +167,16 @@ test "horizon_kv: a prompt under the budget archives nothing and attaches no arc
+ }
+ 
+ test "horizon_kv: slab sizes, the RAM check and cold chunk counts" {
+-    try std.testing.expectEqual(@as(usize, 32768), hkv.kv_bytes_per_token);
+-    try std.testing.expectEqual(@as(usize, 1024 * 32772), hkv.slabBytes(1024));
+-    try std.testing.expectEqual(@as(usize, 32784), hkv.slabBytes(1));
+-    // Priced in 16 KiB Metal pages: a full slab is 2,049 pages, the least archive one more for its table.
++    try std.testing.expect(hkv.kv_bytes_per_token == 16384 and hkv.scale_bytes_per_token == 512 and hkv.pos_bytes_per_token == 4);
++    try std.testing.expectEqual(@as(usize, 1024 * 16900), hkv.slabBytes(1024));
++    try std.testing.expectEqual(@as(usize, 16912), hkv.slabBytes(1));
++    try std.testing.expect(hkv.scalesAt(1024) == 1024 * 16384 and hkv.posAt(1024) == 1024 * 16896 and hkv.posAt(1) % 16 == 0);
++    // Priced in 16 KiB Metal pages: a full slab is 1,057 pages, the least archive one more for its 40-byte table.
+     try std.testing.expect(hkv.allocBytes(0) == 0 and hkv.allocBytes(1) == 16384 and hkv.allocBytes(16384) == 16384);
+-    try std.testing.expectEqual(@as(usize, 2049 * 16384), hkv.slabAllocBytes(1024));
+-    try std.testing.expect(hkv.descAllocBytes(1) == 16384 and hkv.descAllocBytes(512) == 16384 and hkv.descAllocBytes(513) == 32768);
+-    try std.testing.expectEqual(@as(u64, 2050 * 16384), hkv.minArchiveBytes());
++    try std.testing.expectEqual(@as(usize, 1057 * 16384), hkv.slabAllocBytes(1024));
++    try std.testing.expect(@sizeOf(hkv.ColdSlabDesc) == 40 and hkv.descAllocBytes(1) == 16384);
++    try std.testing.expect(hkv.descAllocBytes(409) == 16384 and hkv.descAllocBytes(410) == 32768);
++    try std.testing.expectEqual(@as(u64, 1058 * 16384), hkv.minArchiveBytes());
+     try std.testing.expectEqual(@as(u64, 2 * hkv.slabAllocBytes(1024) + hkv.slabAllocBytes(5)), hkv.neededBytes(2053));
+     const b: hkv.GlobalBudget = .{ .cap_bytes = hkv.neededBytes(2048) + hkv.descAllocBytes(2) };
+     try std.testing.expectEqual(hkv.neededBytes(2048) + hkv.descAllocBytes(2), try b.check(2048, 2));
+@@ -175,6 +196,8 @@ test "horizon_kv: the RAM check counts the new descriptor table beside the old o
+     defer device.deinit();
+     const queue = try device.queue();
+     defer queue.deinit();
++    var rt = try hkv.Runtime.init(device);
++    defer rt.deinit();
+     const schedule = @import("snapshot.zig").miniTestPlan();
+     var cache = try st.Cache.init(device, 2048, &schedule);
+     defer cache.deinit();
+@@ -186,10 +209,10 @@ test "horizon_kv: the RAM check counts the new descriptor table beside the old o
+     var budget: hkv.GlobalBudget = .{ .cap_bytes = hkv.neededBytes(1000) + 16 };
+     const at_start = device.allocated();
+     defer ar.deinit(gpa, &budget);
+-    try std.testing.expectError(error.HorizonKvRamFull, hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 0, 1000 }}, pos));
++    try std.testing.expectError(error.HorizonKvRamFull, hkv.stage(gpa, &rt, device, queue, &cache, &ar, &budget, &.{.{ 0, 1000 }}, pos));
+     try std.testing.expect(ar.slabs.items.len == 0 and ar.desc_buf == null and budget.used_bytes == 0);
+     budget.cap_bytes = hkv.neededBytes(1000) + hkv.descAllocBytes(1);
+-    var first = try hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 0, 1000 }}, pos);
++    var first = try hkv.stage(gpa, &rt, device, queue, &cache, &ar, &budget, &.{.{ 0, 1000 }}, pos);
+     defer first.deinit(gpa);
+     try std.testing.expect(device.allocated() - at_start <= budget.cap_bytes); // what Metal took, never past the cap
+     ar.commit(&budget, &first);
+@@ -197,10 +220,10 @@ test "horizon_kv: the RAM check counts the new descriptor table beside the old o
+     // The new table's page lives beside the old one's until commit: one byte short of slab + new table fails
+     const used = budget.used_bytes;
+     budget.cap_bytes = used + hkv.neededBytes(500) + hkv.descAllocBytes(2) - 1;
+-    try std.testing.expectError(error.HorizonKvRamFull, hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 1000, 1500 }}, pos));
++    try std.testing.expectError(error.HorizonKvRamFull, hkv.stage(gpa, &rt, device, queue, &cache, &ar, &budget, &.{.{ 1000, 1500 }}, pos));
+     try std.testing.expect(ar.slabs.items.len == 1 and budget.used_bytes == used);
+     budget.cap_bytes = used + hkv.neededBytes(500) + hkv.descAllocBytes(2);
+-    var second = try hkv.stage(gpa, device, queue, &cache, &ar, &budget, &.{.{ 1000, 1500 }}, pos);
++    var second = try hkv.stage(gpa, &rt, device, queue, &cache, &ar, &budget, &.{.{ 1000, 1500 }}, pos);
+     defer second.deinit(gpa);
+     try std.testing.expect(device.allocated() - at_start <= budget.cap_bytes); // old and new tables both live
+     ar.commit(&budget, &second);
+@@ -214,11 +237,11 @@ test "horizon_kv: cold scratch waits for the first archived splice, and without
+     const gpa = std.testing.allocator;
+     var m: kc.Manager = .{};
+     defer m.deinit(gpa);
+-    var f = try horizonFake(1 << 34, &m);
+-    defer f.deinit();
+-    var rt = try hkv.Runtime.init(f.model.device);
+-    defer rt.deinit();
+-    m.horizon.rt = &rt;
++    var h: Horizon = undefined;
++    try h.init(1 << 34, &m);
++    defer h.deinit();
++    const f = &h.f;
++    const rt = &h.rt;
+     try std.testing.expect(rt.cold_o == null and rt.cold_ml == null);
+     var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
+     defer cache.deinit();
+@@ -261,8 +284,10 @@ test "horizon_kv: a refused decode splice frees its stream's archive at once, so
+     const gpa = std.testing.allocator;
+     var m: kc.Manager = .{};
+     defer m.deinit(gpa);
+-    var f = try horizonFake(1 << 34, &m);
+-    defer f.deinit();
++    var h: Horizon = undefined;
++    try h.init(1 << 34, &m);
++    defer h.deinit();
++    const f = &h.f;
+     var caches: [3]st.Cache = undefined;
+     for (&caches) |*c| c.* = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
+     defer for (&caches) |*c| c.deinit();
+@@ -271,7 +296,7 @@ test "horizon_kv: a refused decode splice frees its stream's archive at once, so
+     for (&ids, 0..) |*id, i| id.* = @intCast(i);
+     for (&streams, &caches) |*x, *c| {
+         try f.prefill(&m, x, c, &ids, 256);
+-        try decodeToFull(&f, &m, x, c);
++        try decodeToFull(f, &m, x, c);
+     }
+     const sa = m.stateOf(&streams[0]).?;
+     const sb = m.stateOf(&streams[1]).?;
+@@ -279,23 +304,23 @@ test "horizon_kv: a refused decode splice frees its stream's archive at once, so
+     // The third, identical stream measures one such splice's check: new pages, plus the old table's already in use
+     const before = m.horizon.budget.used_bytes;
+     const old_slabs = sc.archive.slabs.items.len;
+-    try std.testing.expect(m.growDecode(&f, &streams[2], &caches[2], 1));
++    try std.testing.expect(m.growDecode(f, &streams[2], &caches[2], 1));
+     const need = m.horizon.budget.used_bytes - before + hkv.descAllocBytes(old_slabs);
+     m.release(gpa, &streams[2]);
+     // Room for one splice less a byte: A (first) is refused and hands its archive back; B's then fits
+     m.horizon.budget.cap_bytes = m.horizon.budget.used_bytes + need - 1;
+     try std.testing.expect(sa.archive.ram_bytes > 0);
+     const published = f.published;
+-    try std.testing.expect(!m.growDecode(&f, &streams[0], &caches[0], 1));
++    try std.testing.expect(!m.growDecode(f, &streams[0], &caches[0], 1));
+     try std.testing.expect(caches[0].horizon == null and sa.archive.archived_tokens == 0 and sa.archive.ram_bytes == 0 and f.published > published);
+     try std.testing.expect(caches[0].len == caches[0].capacity and sa.live_tokens.items.len == caches[0].len);
+     try std.testing.expectEqual(sb.archive.ram_bytes, m.horizon.budget.used_bytes);
+-    try std.testing.expect(m.growDecode(&f, &streams[1], &caches[1], 1));
++    try std.testing.expect(m.growDecode(f, &streams[1], &caches[1], 1));
+     try std.testing.expect(caches[1].len < caches[1].capacity and m.horizon.budget.used_bytes <= m.horizon.budget.cap_bytes);
+     for (0..8) |_| {
+-        try m.beforeDecode(&f, &streams[1], &caches[1], 1);
++        try m.beforeDecode(f, &streams[1], &caches[1], 1);
+         caches[1].len += 1;
+-        m.onDecodeCommit(&f, &streams[1], &.{7});
++        m.onDecodeCommit(f, &streams[1], &.{7});
+     }
+     // lanes later releases the cut A: nothing is taken off the budget twice
+     m.release(gpa, &streams[0]);
+@@ -307,15 +332,17 @@ test "horizon_kv: a decode splice that fails for any other reason is verify's er
+     const gpa = std.testing.allocator;
+     var m: kc.Manager = .{};
+     defer m.deinit(gpa);
+-    var f = try horizonFake(1 << 34, &m);
+-    defer f.deinit();
++    var h: Horizon = undefined;
++    try h.init(1 << 34, &m);
++    defer h.deinit();
++    const f = &h.f;
+     var cache = try st.Cache.init(f.model.device, 3072, &f.model.weight_plan);
+     defer cache.deinit();
+     var stream = kt.testStream();
+     var ids: [2600]u32 = undefined;
+     for (&ids, 0..) |*id, i| id.* = @intCast(i);
+     try f.prefill(&m, &stream, &cache, &ids, 256);
+-    try decodeToFull(&f, &m, &stream, &cache);
++    try decodeToFull(f, &m, &stream, &cache);
+     // The splice's first step fails (restore has no injection seam; any failure takes this same path)
+     const Inject = struct {
+         var calls: usize = 0;
+@@ -329,8 +356,139 @@ test "horizon_kv: a decode splice that fails for any other reason is verify's er
+     f.options.kv_decoder = .{ .ctx = &Inject.ctx, .decode = Inject.decode, .deinit = Inject.keep };
+     const s = m.stateOf(&stream).?;
+     const splices = s.splice_count;
+-    try std.testing.expect(m.growDecode(&f, &stream, &cache, 1)); // not the cap: the round goes on to verify
++    try std.testing.expect(m.growDecode(f, &stream, &cache, 1)); // not the cap: the round goes on to verify
+     try std.testing.expect(s.pending_err.? == error.InjectedSpliceFailure and Inject.calls == 1);
+-    try std.testing.expectError(error.InjectedSpliceFailure, m.beforeDecode(&f, &stream, &cache, 1));
++    try std.testing.expectError(error.InjectedSpliceFailure, m.beforeDecode(f, &stream, &cache, 1));
+     try std.testing.expect(Inject.calls == 1 and s.splice_count == splices and s.pending_err == null);
+ }
++
++const attn_test = @import("horizon_kv_attn_test.zig");
++const half_max: u16 = 0x7bff; // 65504
++
++fn isNanHalf(bits: u16) bool {
++    return std.math.isNan(@as(f16, @bitCast(bits)));
++}
++
++test "horizon_kv: the reference quantizer's edges: zero, underflow, ties, group isolation, clamp, infinities, NaN" {
++    var q: [hkv.head_dim]i8 = undefined;
++    var sc: [hkv.groups_per_head]u16 = undefined;
++    for ([_]f32{ 0, -0.0, 1e-10 }) |v| {
++        const x: [hkv.head_dim]f32 = @splat(v);
++        hkv.quantizeRow(&x, &q, &sc);
++        try std.testing.expect(sc[0] == 0 and sc[1] == 0 and std.mem.allEqual(i8, &q, 0));
++    }
++    var x: [hkv.head_dim]f32 = @splat(0);
++    x[0] = 127;
++    x[1] = 2.5;
++    x[2] = -3.5;
++    x[64] = 127;
++    x[65] = 0.5;
++    hkv.quantizeRow(&x, &q, &sc); // scale exactly 1: ties round away from zero
++    try std.testing.expect(sc[0] == 0x3c00 and sc[1] == 0x3c00 and q[1] == 3 and q[2] == -4 and q[65] == 1);
++    x = @splat(0.01);
++    x[7] = 1000;
++    hkv.quantizeRow(&x, &q, &sc); // the outlier sets only its own group's scale
++    try std.testing.expect(q[7] == 127 and q[8] == 0 and std.mem.allEqual(i8, q[64..], 127));
++    try std.testing.expect(@as(f16, @bitCast(sc[1])) < @as(f16, @bitCast(sc[0])) / 1000);
++    x = @splat(1);
++    x[3] = 3e30;
++    x[9] = std.math.inf(f32);
++    x[100] = -std.math.inf(f32);
++    hkv.quantizeRow(&x, &q, &sc); // past 65504 x 127 and both infinities: the scale clamps, never Inf
++    try std.testing.expect(sc[0] == half_max and sc[1] == half_max and q[3] == 127 and q[9] == 127 and q[100] == -127 and q[0] == 0);
++    try std.testing.expectEqual(@as(f32, 127 * 65504), hkv.dequant(q[3], sc[0]));
++    x = @splat(1);
++    x[90] = std.math.nan(f32);
++    hkv.quantizeRow(&x, &q, &sc); // NaN poisons its group's scale only, codes 0
++    try std.testing.expect(isNanHalf(sc[1]) and std.mem.allEqual(i8, q[64..], 0) and sc[0] == 0x2008 and q[0] == 127);
++    try std.testing.expect(std.math.isNan(hkv.dequant(0, sc[1])));
++}
++
++/// Row `row`'s value `d`: by `row % 16` a planted edge (zeros, underflow, ties, outlier, huge, Inf, NaN), else random.
++fn edgeValue(rnd: std.Random, row: usize, d: usize) u16 {
++    const x: f32 = switch (row % 16) {
++        1 => 0,
++        2 => -0.0,
++        3 => if (d % 2 == 0) 1e-10 else -3e-11,
++        4 => if (d % 64 == 0) 127 else @as(f32, @floatFromInt(@as(i32, @intCast(d % 120)) - 60)) + 0.5,
++        5 => if (d == 7) 1000 else rnd.floatNorm(f32) * 0.01,
++        6 => if (d == 3) 3e30 else rnd.floatNorm(f32),
++        7 => if (d == 9) std.math.inf(f32) else if (d == 100) -std.math.inf(f32) else rnd.floatNorm(f32),
++        8 => if (d == 90) std.math.nan(f32) else rnd.floatNorm(f32),
++        9 => rnd.floatNorm(f32) * 1e-5,
++        else => rnd.floatNorm(f32) * std.math.pow(f32, 2, @as(f32, @floatFromInt(row % 7)) - 3),
++    };
++    return attn_test.bf16(x);
++}
++
++test "horizon_kv: the GPU quantizer writes the reference's codes and scale bits over ragged, disjoint, multi-slab spans" {
++    const gpa = std.testing.allocator;
++    const device = mtl.Device.init() catch return error.SkipZigTest;
++    defer device.deinit();
++    const queue = try device.queue();
++    defer queue.deinit();
++    var rt = try hkv.Runtime.init(device);
++    defer rt.deinit();
++    const schedule = @import("snapshot.zig").miniTestPlan();
++    var cache = try st.Cache.init(device, 2048, &schedule);
++    defer cache.deinit();
++    var slots: [hkv.global_visits]usize = undefined;
++    var g: usize = 0;
++    for (cache.globals, 0..) |global, slot| if (global) {
++        slots[g] = slot;
++        g += 1;
++    };
++    const ring = cache.ring(slots[0]);
++    try std.testing.expect(ring >= 2048);
++    const per_side = hkv.kv_heads * ring * hkv.head_dim;
++    const host = try device.buffer(hkv.global_visits * 2 * per_side * 2, mtl.ResourceOptions.shared);
++    defer host.deinit();
++    const vals = host.slice(u16, hkv.global_visits * 2 * per_side);
++    var prng = std.Random.DefaultPrng.init(133);
++    for (vals, 0..) |*v, i| v.* = edgeValue(prng.random(), i / hkv.head_dim % ring, i % hkv.head_dim);
++    {
++        const pool = mtl.objc.Pool.push();
++        defer pool.pop();
++        const cb = queue.commandBuffer();
++        const e = cb.blit();
++        for (slots, 0..) |slot, v| for (0..2) |side| e.copy(host, (v * 2 + side) * per_side * 2, cache.kv, if (side == 0) cache.key_at[slot] else cache.value_at[slot], per_side * 2);
++        e.end();
++        cb.commit();
++        cb.wait();
++        try std.testing.expect(cb.failure() == null);
++    }
++    const pos = try gpa.alloc(u32, ring);
++    defer gpa.free(pos);
++    for (pos, 0..) |*p, i| p.* = @intCast(3 * i + 1);
++    var budget: hkv.GlobalBudget = .{ .cap_bytes = 1 << 40 };
++    var ar: hkv.StreamArchive = .{};
++    defer ar.deinit(gpa, &budget);
++    // Disjoint spans: the first slab ends mid-span, a one-row span, and the cache's last row.
++    const spans = [_][2]u32{ .{ 3, 900 }, .{ 1000, 1001 }, .{ 1200, 2048 } };
++    var staged = try hkv.stage(gpa, &rt, device, queue, &cache, &ar, &budget, &spans, pos);
++    defer staged.deinit(gpa);
++    try std.testing.expect(staged.slabs.items.len == 2 and staged.slabs.items[1].desc.count == 897 + 1 + 848 - 1024);
++    var rows: std.ArrayList(u32) = .empty;
++    defer rows.deinit(gpa);
++    for (spans) |sp| for (sp[0]..sp[1]) |r| try rows.append(gpa, @intCast(r));
++    var at: usize = 0;
++    for (staged.slabs.items) |sl| {
++        const count: usize = sl.desc.count;
++        const codes = @as([*]const i8, @ptrCast(sl.buf.contents()))[0 .. count * hkv.kv_bytes_per_token];
++        const scales = @as([*]const u16, @ptrCast(@alignCast(sl.buf.contents() + hkv.scalesAt(count))))[0 .. count * hkv.scale_bytes_per_token / 2];
++        for (rows.items[at..][0..count], 0..) |row, t| for (0..hkv.global_visits * 2 * hkv.kv_heads) |unit| {
++            var x: [hkv.head_dim]f32 = undefined;
++            for (&x, vals[(unit * ring + row) * hkv.head_dim ..][0..hkv.head_dim]) |*o, b| o.* = attn_test.f32of(b);
++            var q: [hkv.head_dim]i8 = undefined;
++            var sc: [hkv.groups_per_head]u16 = undefined;
++            hkv.quantizeRow(&x, &q, &sc);
++            const vec = unit * count + t;
++            try std.testing.expectEqualSlices(i8, &q, codes[vec * hkv.head_dim ..][0..hkv.head_dim]);
++            for (sc, scales[vec * 2 ..][0..2]) |want, got| if (want != got and !(isNanHalf(want) and isNanHalf(got))) {
++                std.debug.print("horizon_kv quantize: row {d} unit {d}: scale {x} vs {x}\n", .{ row, unit, want, got });
++                return error.TestUnexpectedResult;
++            };
++        };
++        at += count;
++    }
++}
+diff --git a/zig/src/families/inkling2/metal/kv_compress.zig b/zig/src/families/inkling2/metal/kv_compress.zig
+index b5e27b686..ddd04250f 100644
+--- a/zig/src/families/inkling2/metal/kv_compress.zig
++++ b/zig/src/families/inkling2/metal/kv_compress.zig
+@@ -310,8 +310,9 @@ pub fn compact(metal: anytype, s: *StreamState, cache: *st.Cache, plan: *const g
+         defer clean.deinit(metal.gpa);
+         var it = Spans.init(plan, noise);
+         while (it.next()) |sp| if (!sp.is_noise) try clean.append(metal.gpa, .{ @intCast(sp.x + from), @intCast(sp.y + from) });
+-        staged = try horizon_kv.stage(metal.gpa, device, queue, cache, &s.archive, &h.budget, clean.items, s.live_pos_orig.items);
+-        if (staged.tokens > 0) if (h.rt) |rt| try rt.ensureScratch(device);
++        const rt = h.rt orelse return error.Inkling2HorizonRuntimeMissing;
++        staged = try horizon_kv.stage(metal.gpa, rt, device, queue, cache, &s.archive, &h.budget, clean.items, s.live_pos_orig.items);
++        if (staged.tokens > 0) try rt.ensureScratch(device);
+     }
+     {
+         var src = try snapshot.save(device, queue, cache);
+diff --git a/zig/src/native/inkling2_kv_helper.zig b/zig/src/native/inkling2_kv_helper.zig
+index 112f9e009..29e9d333a 100644
+--- a/zig/src/native/inkling2_kv_helper.zig
++++ b/zig/src/native/inkling2_kv_helper.zig
+@@ -63,7 +63,7 @@ pub fn windowRefusal(o: api.Open, window: i64, streams: u64, budget: u64) ?[]con
+     if (!o.horizon_kv) return null;
+     const room = horizonRoom(o, w, streams, budget);
+     if (o.horizon_kv_ram_mib) |mib| if (@as(u64, mib) << 20 > room) return "inkling2_loop: --horizon-kv-ram-mib is more than the memory left beside the weights and every stream's cache; lower it, --context or --lanes";
+-    if (o.horizon_kv_ram_mib == null and room < hkv.minArchiveBytes()) return "inkling2_loop: --horizon-kv needs room for one 1,024-token archive slab and its table (32 MiB) beside the weights and every stream's cache";
++    if (o.horizon_kv_ram_mib == null and room < hkv.minArchiveBytes()) return "inkling2_loop: --horizon-kv needs room for one 1,024-token archive slab and its table (17 MiB) beside the weights and every stream's cache";
+     return null;
+ }
+ 
+diff --git a/zig/tests/contract/metal_inkling2_attention_ref.zig b/zig/tests/contract/metal_inkling2_attention_ref.zig
+index e23d2c391..600ea66d2 100644
+--- a/zig/tests/contract/metal_inkling2_attention_ref.zig
++++ b/zig/tests/contract/metal_inkling2_attention_ref.zig
+@@ -40,8 +40,15 @@ pub const Inputs = struct {
+     /// tf_ink2_horizon_cold_prompt's visit: keys in kernel order and its tiles {begin, end, last of a chunk}.
+     cold_order: []const usize = &.{},
+     cold_tiles: []const [3]usize = &.{},
++    /// --horizon-kv: K and V as the cold kernels read them (int8 times scale), replacing kc and vc when given.
++    kc_f32: []const f32 = &.{},
++    vc_f32: []const f32 = &.{},
+ };
+ 
++fn cached(bf16s: []const u16, f32s: []const f32, i: usize) f64 {
++    return if (f32s.len > 0) f32s[i] else bf(bf16s[i]);
++}
++
+ pub fn bf(x: u16) f64 {
+     return c.fromBf16(x);
+ }
+@@ -202,7 +209,7 @@ pub fn attentionRef(a: std.mem.Allocator, in: Inputs, sim: ?Sim, want: []f64, ma
+             for (lo..pos + 1) |kp| {
+                 const j = kp - lo;
+                 const at = (kvh * in.layer.ring + kp % in.layer.ring) * D;
+-                for (0..D) |d| terms[d] = bf(in.q[rh * D + d]) * bf(in.kc[at + d]);
++                for (0..D) |d| terms[d] = bf(in.q[rh * D + d]) * cached(in.kc, in.kc_f32, at + d);
+                 const distance = pos - kp;
+                 var bias: f64 = 0;
+                 if (distance < EXTENT) {
+@@ -225,7 +232,7 @@ pub fn attentionRef(a: std.mem.Allocator, in: Inputs, sim: ?Sim, want: []f64, ma
+                 for (lo..pos + 1) |kp| {
+                     const j = kp - lo;
+                     const at = (kvh * in.layer.ring + kp % in.layer.ring) * D;
+-                    terms[j] = weights[j] * bf(in.vc[at + d]);
++                    terms[j] = weights[j] * cached(in.vc, in.vc_f32, at + d);
+                 }
+                 const num = sum(terms[0..n], sim) * rescale;
+                 const y = num / den * sigmoid(bf(in.gate[rh * D + d]));
+diff --git a/zig/tests/contract/metal_inkling2_horizon.zig b/zig/tests/contract/metal_inkling2_horizon.zig
+index 7537914e0..10d44de5e 100644
+--- a/zig/tests/contract/metal_inkling2_horizon.zig
++++ b/zig/tests/contract/metal_inkling2_horizon.zig
+@@ -1,10 +1,11 @@
+-//! --horizon-kv Metal kernels, gates 1-4: prep vs tf_ink2_prep and float64; cold + merge vs float64 attention.
++//! --horizon-kv Metal kernels, gates 1-4: prep vs tf_ink2_prep and float64; int8 cold + merge vs float64 attention.
+ const std = @import("std");
+ const mtl = @import("metal");
+ const contract = @import("contract");
+ const rig_ = @import("rig.zig");
+ const attn = @import("metal_inkling2_attention.zig");
+ const ref = @import("metal_inkling2_attention_ref.zig");
++const quant = @import("metal_inkling2_horizon_quant.zig");
+ const sources = @import("inkling2_metal");
+ const host = @import("tensorfold").inkling2_metal_host;
+ const plan = host.attention.planning;
+@@ -16,7 +17,7 @@ const H = ref.H;
+ const KV = ref.KV;
+ const R = ref.R;
+ 
+-/// Slabs hold two global visits and the kernels read visit 1; visit 0 is all NaN, so a wrong visit stride shows.
++/// Slabs hold two global visits and the kernels read visit 1; visit 0's scales are NaN, so a wrong visit stride shows.
+ const visits = 2;
+ const visit = 1;
+ const tau_offset = 30000;
+@@ -28,7 +29,7 @@ const prep_shapes = [_]c.Shape{ .{ .rows = 7, .n = H * D, .k = 1030 }, .{ .rows
+ const decode_shapes = [_]c.Shape{ .{ .rows = 1, .n = H * D, .k = 2960 }, .{ .rows = 4, .n = H * D, .k = 2005 }, .{ .rows = 2, .n = H * D, .k = 1056 }, .{ .rows = 3, .n = H * D, .k = 9173 }, .{ .rows = 1, .n = H * D, .k = 260 } };
+ const prompt_shapes = [_]c.Shape{ .{ .rows = 16, .n = H * D, .k = 64 }, .{ .rows = 130, .n = H * D, .k = 2005 }, .{ .rows = 5, .n = H * D, .k = 1056 }, .{ .rows = 64, .n = H * D, .k = 10196 }, .{ .rows = 256, .n = H * D, .k = 2048 }, .{ .rows = 1024, .n = H * D, .k = 64 } };
+ 
+-pub const Which = enum { prep_base, prep_offset, decode, prompt };
++pub const Which = enum { prep_base, prep_offset, decode, prompt, quant };
+ 
+ pub const Mutation = enum {
+     none,
+@@ -36,6 +37,10 @@ pub const Mutation = enum {
+     decode_near_as_far,
+     prompt_near_as_far,
+     merge_skip_cold,
++    decode_wrong_scale_group,
++    prompt_wrong_scale_group,
++    quant_wrong_scale_group,
++    quant_wrong_clamp,
+     pub fn name(m: Mutation) []const u8 {
+         return switch (m) {
+             .none => "",
+@@ -43,6 +48,10 @@ pub const Mutation = enum {
+             .decode_near_as_far => "control: metal inkling2 horizon cold decode near slabs unbiased tf_ink2_horizon_cold_decode",
+             .prompt_near_as_far => "control: metal inkling2 horizon cold prompt near slabs unbiased tf_ink2_horizon_cold_prompt",
+             .merge_skip_cold => "control: metal inkling2 horizon merge without its first cold chunk tf_ink2_merge_horizon",
++            .decode_wrong_scale_group => "control: metal inkling2 horizon cold decode dims 64-127 on group 0's scale tf_ink2_horizon_cold_decode",
++            .prompt_wrong_scale_group => "control: metal inkling2 horizon cold prompt dims 64-127 on group 0's scale tf_ink2_horizon_cold_prompt",
++            .quant_wrong_scale_group => "control: metal inkling2 horizon quantize one maximum for both groups tf_ink2_horizon_quantize_slab",
++            .quant_wrong_clamp => "control: metal inkling2 horizon quantize scale unclamped past fp16 tf_ink2_horizon_quantize_slab",
+         };
+     }
+     pub fn gate(m: Mutation) ?g.Gate {
+@@ -52,8 +61,9 @@ pub const Mutation = enum {
+         return switch (m) {
+             .none => unreachable,
+             .prep_no_offset => .prep_offset,
+-            .decode_near_as_far, .merge_skip_cold => .decode,
+-            .prompt_near_as_far => .prompt,
++            .decode_near_as_far, .merge_skip_cold, .decode_wrong_scale_group => .decode,
++            .prompt_near_as_far, .prompt_wrong_scale_group => .prompt,
++            .quant_wrong_scale_group, .quant_wrong_clamp => .quant,
+         };
+     }
+     fn edit(m: Mutation) [2][]const u8 {
+@@ -63,12 +73,16 @@ pub const Mutation = enum {
+             .decode_near_as_far => .{ "((q_log - d.max_pos) < EXTENT);", "((q_log - d.max_pos) < 1u);" },
+             .prompt_near_as_far => .{ "((far_q - sl.max_pos) >= EXTENT);", "((far_q - sl.max_pos) >= 1u);" },
+             .merge_skip_cold => .{ "for (uint c = 0; c < a.cold_chunks; ++c) {", "for (uint c = 1; c < a.cold_chunks; ++c) {" },
++            .decode_wrong_scale_group => .{ "const uint grp = lane >> 4;", "const uint grp = 0u;" },
++            .prompt_wrong_scale_group => .{ "grp = col4 >> 4;", "grp = 0u;" },
++            .quant_wrong_scale_group => .{ "for (ushort o = 8; o; o >>= 1) {", "for (ushort o = 16; o; o >>= 1) {" },
++            .quant_wrong_clamp => .{ "fmin(precise::divide(gmax, 127.0f), 65504.0f)", "precise::divide(gmax, 127.0f)" },
+         };
+     }
+ };
+ 
+ /// The library production's Runtime.init compiles on this GPU, with a control's one edit (which must hit once).
+-fn library(a: std.mem.Allocator, device: mtl.Device, m: Mutation) !mtl.Library {
++pub fn library(a: std.mem.Allocator, device: mtl.Device, m: Mutation) !mtl.Library {
+     const plain = if (device.tensorUnits()) sources.horizon_kv else sources.horizon_kv_pre_m5;
+     if (m == .none) return mtl.Library.fromSource(device, plain, mtl.CompileOptions.mlx());
+     const e = m.edit();
+@@ -89,6 +103,7 @@ fn coldDepth(s: c.Shape) usize {
+     return depth(.{ .rows = s.rows, .n = s.n, .k = s.k + hotKeys(s) });
+ }
+ fn spec(w: Which) c.Spec {
++    if (w == .quant) return quant.spec();
+     var s: c.Spec = .{ .name = "", .accum = .f32, .depth = depth, .ops = 64, .mids = 8, .out = .bf16, .served = &decode_shapes, .sums = .{ .f16 = 0, .bf16 = 0, .exact = true, .why = "P and outputs have required bf16 roundings" } };
+     switch (w) {
+         .prep_base, .prep_offset => {
+@@ -98,6 +113,7 @@ fn spec(w: Which) c.Spec {
+             s.mids = 2;
+             if (w == .prep_base) s.replaces = "tf_ink2_prep";
+         },
++        .quant => unreachable,
+         .decode, .prompt => {
+             // Rows: 3 query heads a row in 128-pair blocks (42 | 43 rows); keys: 64-key tiles within each slab.
+             const keys: c.Tile = .{ .size = plan.tile_keys };
+@@ -211,6 +227,10 @@ const Cold = struct {
+     gate: []u16 = &.{},
+     kc: []u16 = &.{},
+     vc: []u16 = &.{},
++    /// K and V as the kernels read the slabs: decode int8 x scale in FP32, prompt that rounded to BF16 in its tiles.
++    kc_f32: []f32 = &.{},
++    vc_f32: []f32 = &.{},
++    stress: bool = false,
+     pos: []usize = &.{},
+     /// Per side (0 cold, 1 hot): slab bytes, descriptors, partials and their (max, sum), slab and chunk counts.
+     slabs: [2]rig_.Ref = undefined,
+@@ -236,7 +256,7 @@ const Cold = struct {
+         p.* = .{ .a = a, .rig = .{ .a = a, .device = device, .queue = queue }, .which = w, .mutation = m, .lib = lib, .cold = cold, .merge = merge };
+     }
+     fn hostFree(p: *Cold) void {
+-        inline for (.{ "q", "rel", "proj", "sink", "gate", "kc", "vc", "pos" }) |f| {
++        inline for (.{ "q", "rel", "proj", "sink", "gate", "kc", "vc", "kc_f32", "vc_f32", "pos" }) |f| {
+             p.a.free(@field(p, f));
+             @field(p, f) = &.{};
+         }
+@@ -271,13 +291,16 @@ const Cold = struct {
+         for (p.pos, 0..) |*v, r| v.* = s.k - s.rows + r;
+         const lens = [_]usize{ rh * D, rh * R, R * ref.EXTENT, rh, rh * D, KV * s.k * D, KV * s.k * D };
+         inline for (.{ "q", "rel", "proj", "sink", "gate", "kc", "vc" }, 0..) |f, i| @field(p, f) = try p.a.alloc(u16, lens[i]);
++        p.kc_f32 = try p.a.alloc(f32, lens[5]);
++        p.vc_f32 = try p.a.alloc(f32, lens[6]);
+         var prng = std.Random.DefaultPrng.init(seed);
+         const rng = prng.random();
+         const stress = fill == .stress;
+-        // Gate 4: zero scores, integer mirrored V times 64 (exact in BF16): fp16 overflows, bf16 loses, fp32 exact
++        p.stress = stress;
++        // Gate 4: zero scores, mirrored int8 V codes at scale 128 (exact everywhere): fp16 overflows, bf16 loses
+         for (p.q) |*v| v.* = ref.bits(if (stress) 0 else rng.floatNorm(f64) * 0.3);
+         for (p.kc) |*v| v.* = ref.bits(if (stress) 0 else rng.floatNorm(f64) * 0.3);
+-        for (p.vc, 0..) |*v, i| v.* = ref.bits(if (stress) 64 * ref.periodic(i / D % s.k, i % D) else rng.floatNorm(f64));
++        for (p.vc, 0..) |*v, i| v.* = ref.bits(if (stress) 128 * @as(f64, @floatFromInt(stressCode(i / D % s.k, i % D))) else rng.floatNorm(f64));
+         for (p.sink) |*v| v.* = ref.bits(if (stress) -std.math.inf(f64) else 2 + 4 * rng.float(f64));
+         for (p.gate) |*v| v.* = ref.bits(if (stress) 32 else rng.floatNorm(f64));
+         for (p.rel) |*v| v.* = ref.bits(if (stress) 0 else rng.floatNorm(f64));
+@@ -327,10 +350,32 @@ const Cold = struct {
+         p.out = try p.rig.output(p.count() * 2);
+     }
+     fn kvBytes(n: usize) usize {
+-        return visits * 2 * KV * n * D * 2;
++        return visits * 2 * KV * n * D;
++    }
++    fn scaleBytes(n: usize) usize {
++        return visits * 2 * KV * n * hkv.groups_per_head * 2;
+     }
+     fn slabBytes(n: usize) usize {
+-        return std.mem.alignForward(usize, kvBytes(n) + n * 4, 16);
++        return std.mem.alignForward(usize, kvBytes(n) + scaleBytes(n) + n * 4, 16);
++    }
++    /// Key `kp`'s K or V row of head `h` as slab vector `vec`: the reference quantizer's codes (gate 4: fixed ones).
++    fn pack(p: *Cold, bytes: []u8, scales: []align(1) u16, vec: usize, kv_side: usize, h: usize, kp: usize) void {
++        const at = (h * p.shape.k + kp) * D;
++        var q: [D]i8 = undefined;
++        var sc: [hkv.groups_per_head]u16 = .{ 0x5800, 0x5800 }; // 128.0
++        if (p.stress and kv_side == 1) {
++            for (&q, 0..) |*o, d| o.* = stressCode(kp, d);
++        } else {
++            var x: [D]f32 = undefined;
++            for (&x, (if (kv_side == 0) p.kc else p.vc)[at..][0..D]) |*o, b| o.* = c.fromBf16(b);
++            hkv.quantizeRow(&x, &q, &sc);
++        }
++        @memcpy(bytes[vec * D ..][0..D], std.mem.asBytes(&q));
++        @memcpy(scales[vec * 2 ..][0..2], &sc);
++        for ((if (kv_side == 0) p.kc_f32 else p.vc_f32)[at..][0..D], q, 0..) |*o, code, d| {
++            const v = hkv.dequant(code, sc[d / hkv.group_size]);
++            o.* = if (p.which == .prompt) c.fromBf16(c.toBf16(v)) else v;
++        }
+     }
+     /// One side's slabs over logical keys [first, first + n), laid out as hkv.stage seals them, and their descriptors.
+     fn slabSide(p: *Cold, side: usize, first: usize, n: usize) !void {
+@@ -345,7 +390,7 @@ const Cold = struct {
+         }
+         const bytes = try p.a.alloc(u8, total);
+         defer p.a.free(bytes);
+-        @memset(bytes, 0xff); // NaN in every BF16 the kernels must not read (visit 0)
++        @memset(bytes, 0xff); // code -1 and NaN scales wherever the kernels must not read (visit 0)
+         const descs = try p.a.alloc(hkv.ColdSlabDesc, cuts.items.len);
+         defer p.a.free(descs);
+         const shift = if (side == 0) 0 else p.archived; // hot keys carry physical positions
+@@ -353,24 +398,23 @@ const Cold = struct {
+         for (cuts.items, descs, 0..) |cut, *d, si| {
+             const len = cut[1];
+             try p.runs.append(p.a, .{ side, p.order.items.len, len });
+-            const kv = std.mem.bytesAsSlice(u16, bytes[off..][0..kvBytes(len)]);
+-            const pos = std.mem.bytesAsSlice(u32, bytes[off + kvBytes(len) ..][0 .. len * 4]);
++            const codes = bytes[off..][0..kvBytes(len)];
++            const scales = std.mem.bytesAsSlice(u16, bytes[off + kvBytes(len) ..][0..scaleBytes(len)]);
++            const pos = std.mem.bytesAsSlice(u32, bytes[off + kvBytes(len) + scaleBytes(len) ..][0 .. len * 4]);
+             for (0..len) |t| {
+                 const kp = first + cut[0] + if (side == 0 and si % 2 == 1) len - 1 - t else t;
+                 pos[t] = @intCast(kp - shift);
+                 try p.order.append(p.a, kp);
+-                for (0..2) |kv_side| for (0..KV) |h| {
+-                    const src = (if (kv_side == 0) p.kc else p.vc)[(h * p.shape.k + kp) * D ..][0..D];
+-                    @memcpy(kv[(((visit * 2 + kv_side) * KV + h) * len + t) * D ..][0..D], src);
+-                };
++                for (0..2) |kv_side| for (0..KV) |h| p.pack(codes, scales, ((visit * 2 + kv_side) * KV + h) * len + t, kv_side, h, kp);
+             }
+-            d.* = .{ .kv_addr = off, .pos_addr = off + kvBytes(len), .count = @intCast(len), .max_pos = @intCast(first + cut[0] + len - 1 - shift), .visit_elems = @intCast(2 * KV * len * D), .head_elems = @intCast(len * D) };
++            d.* = .{ .kv_addr = off, .scales_addr = off + kvBytes(len), .pos_addr = off + kvBytes(len) + scaleBytes(len), .count = @intCast(len), .max_pos = @intCast(first + cut[0] + len - 1 - shift), .visit_elems = @intCast(2 * KV * len * D), .head_elems = @intCast(len * D) };
+             off += slabBytes(len);
+         }
+         p.slabs[side] = try p.rig.input(bytes);
+         const base = p.slabs[side].buf.gpuAddress() + p.slabs[side].off;
+         for (descs) |*d| {
+             d.kv_addr += base;
++            d.scales_addr += base;
+             d.pos_addr += base;
+         }
+         p.descs[side] = try p.rig.input(std.mem.sliceAsBytes(descs));
+@@ -403,7 +447,7 @@ const Cold = struct {
+     }
+     fn inputs(p: *const Cold) ref.Inputs {
+         const prompt = p.which == .prompt; // the prompt kernel rounds P per tile: the reference follows its tiles
+-        return .{ .which = if (prompt) .prompt_m5 else .decode_global, .shape = p.shape, .layer = p.layer, .q = p.q, .kc = p.kc, .vc = p.vc, .sink = p.sink, .gate = p.gate, .rel = p.rel, .proj = p.proj, .qs = &.{}, .rs = &.{}, .pos = p.pos, .sizes = .{ 0, 0, 0, 0 }, .cold_order = if (prompt) p.order.items else &.{}, .cold_tiles = if (prompt) p.tiles.items else &.{} };
++        return .{ .which = if (prompt) .prompt_m5 else .decode_global, .shape = p.shape, .layer = p.layer, .q = p.q, .kc = p.kc, .vc = p.vc, .sink = p.sink, .gate = p.gate, .rel = p.rel, .proj = p.proj, .qs = &.{}, .rs = &.{}, .pos = p.pos, .sizes = .{ 0, 0, 0, 0 }, .cold_order = if (prompt) p.order.items else &.{}, .cold_tiles = if (prompt) p.tiles.items else &.{}, .kc_f32 = p.kc_f32, .vc_f32 = p.vc_f32 };
+     }
+     pub fn reference(p: *Cold, want: []f64, mag: []f64) !void {
+         return ref.attentionRef(p.a, p.inputs(), null, want, mag);
+@@ -415,7 +459,15 @@ const Cold = struct {
+     }
+ };
+ 
+-fn named(k: g.Kernel, m: Mutation) g.Kernel {
++/// Gate 4's V codes in [-126, 126]: halves of each 1,024 keys cancel but one, so code x 128 sums exactly only in fp32.
++fn stressCode(p: usize, col: usize) i8 {
++    const i = p % 1024;
++    if (i < 512) return @intCast(63 + (i * 73 + col * 31) % 64);
++    const j = i - 512;
++    return @intCast(@as(i32, if (j == 0) 1 else 0) - @as(i32, @intCast(63 + ((j + 1) * 73 + col * 31) % 64)));
++}
++
++pub fn named(k: g.Kernel, m: Mutation) g.Kernel {
+     var x = k;
+     if (m != .none) {
+         x.spec.name = m.name();
+@@ -431,6 +483,7 @@ pub const Suite = struct {
+     kernels: *std.ArrayList(g.Kernel),
+     preps: std.ArrayList(*Prep) = .empty,
+     colds: std.ArrayList(*Cold) = .empty,
++    quants: std.ArrayList(*quant.Quant) = .empty,
+ 
+     pub fn collect(s: *Suite, only: ?[]const u8) !void {
+         for (std.enums.values(Which)) |w| if (wanted(only, spec(w).name)) try s.add(w, .none);
+@@ -441,6 +494,7 @@ pub const Suite = struct {
+     }
+     fn add(s: *Suite, w: Which, m: Mutation) !void {
+         if (w == .prep_base or w == .prep_offset) return s.addTo(Prep, &s.preps, w, m);
++        if (w == .quant) return s.addTo(quant.Quant, &s.quants, w, m);
+         return s.addTo(Cold, &s.colds, w, m);
+     }
+     fn addTo(s: *Suite, comptime T: type, list: *std.ArrayList(*T), w: Which, m: Mutation) !void {
+@@ -456,7 +510,7 @@ pub const Suite = struct {
+         try contract.register(s.a, list, s.kernels, p, p.kernel());
+     }
+     pub fn deinit(s: *Suite) void {
+-        inline for (.{ &s.preps, &s.colds }) |list| {
++        inline for (.{ &s.preps, &s.colds, &s.quants }) |list| {
+             for (list.items) |p| {
+                 p.deinit();
+                 s.a.destroy(p);
+diff --git a/zig/tests/contract/metal_inkling2_horizon_quant.zig b/zig/tests/contract/metal_inkling2_horizon_quant.zig
+new file mode 100644
+index 000000000..4c011d5b1
+--- /dev/null
++++ b/zig/tests/contract/metal_inkling2_horizon_quant.zig
+@@ -0,0 +1,146 @@
++//! --horizon-kv's slab quantizer, gates 1-4: tf_ink2_horizon_quantize_slab's bytes against horizon_kv.quantizeRow.
++const std = @import("std");
++const mtl = @import("metal");
++const contract = @import("contract");
++const rig_ = @import("rig.zig");
++const horizon = @import("metal_inkling2_horizon.zig");
++const hkv = @import("tensorfold").inkling2_metal_host.horizon_kv;
++const c = contract.spec;
++const g = contract.gates;
++const D = hkv.head_dim;
++const KV = hkv.kv_heads;
++/// K and V rows of every global visit a token: the rows one run quantizes.
++const units = hkv.global_visits * 2 * KV;
++/// rows: tokens in one run; n: values a token; k: the 64 values each scale is the maximum of.
++const served = [_]c.Shape{ .{ .rows = 37, .n = units * D, .k = hkv.group_size }, .{ .rows = 1, .n = units * D, .k = hkv.group_size }, .{ .rows = 1024, .n = units * D, .k = hkv.group_size }, .{ .rows = 517, .n = units * D, .k = hkv.group_size } };
++
++fn depth(_: c.Shape) usize {
++    return 0;
++}
++
++pub fn spec() c.Spec {
++    return .{
++        .name = "metal inkling2 horizon quantize tf_ink2_horizon_quantize_slab",
++        .accum = .none,
++        .depth = depth,
++        .out = .raw,
++        .nan = .{ .stated = "a 64-value group holding a NaN stores a NaN scale and zero codes; infinities clamp it to 65504" },
++        .served = &served,
++        .tiles = .{ .{ .size = 32 }, .{}, .{} },
++        .sums = .{ .f16 = 0, .bf16 = 0, .why = "a maximum and a correctly rounded divide: no sums" },
++    };
++}
++
++/// Value `d` of slab vector `vec`: planted edges (zeros, underflow, ties, outlier, huge, both Inf, NaN), else random.
++fn value(rnd: std.Random, fill: g.Fill, vec: usize, d: usize) f32 {
++    const normal = rnd.floatNorm(f32);
++    return switch (vec % 13) {
++        0 => 0,
++        1 => if (d == 7) 1000 else normal * 0.01,
++        2 => if (d == 3) 3e30 else normal,
++        3 => if (d == 9) std.math.inf(f32) else if (d == 100) -std.math.inf(f32) else normal,
++        4 => normal * 1e-5,
++        5 => if (d % 2 == 0) 1e-10 else -0.0,
++        6 => if (d % 64 == 0) 127 else @as(f32, @floatFromInt(@as(i32, @intCast(d % 120)) - 60)) + 0.5,
++        7 => if (fill == .nonfinite and d == 90) std.math.nan(f32) else normal,
++        else => normal * std.math.pow(f32, 2, @as(f32, @floatFromInt(vec % 9)) - 4),
++    };
++}
++
++/// One run into the middle of a slab: poisoned rows before and after it must stay poisoned.
++pub const Quant = struct {
++    rig: rig_.Rig,
++    lib: mtl.Library,
++    pipe: mtl.Pipeline,
++    mutation: horizon.Mutation,
++    args: hkv.QuantArgs = undefined,
++    desc: hkv.ColdSlabDesc = undefined,
++    src: rig_.Ref = undefined,
++    out: rig_.Ref = undefined,
++    want: std.ArrayList(u8) = .empty,
++
++    pub fn init(q: *Quant, a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, _: horizon.Which, m: horizon.Mutation) !void {
++        var lib = try horizon.library(a, device, m);
++        errdefer lib.deinit();
++        const pipe = try mtl.Pipeline.init(device, lib, "tf_ink2_horizon_quantize_slab", false);
++        q.* = .{ .rig = .{ .a = a, .device = device, .queue = queue }, .lib = lib, .pipe = pipe, .mutation = m };
++    }
++    pub fn deinit(q: *Quant) void {
++        q.want.deinit(q.rig.a);
++        q.rig.deinit();
++        q.pipe.deinit();
++        q.lib.deinit();
++    }
++    const vt = g.hooks(Quant);
++    pub fn kernel(q: *Quant) g.Kernel {
++        return horizon.named(.{ .spec = spec(), .ctx = q, .vt = &vt }, q.mutation);
++    }
++    pub fn count(q: *const Quant) usize {
++        return q.want.items.len;
++    }
++    pub fn prepare(q: *Quant, s: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (s.rows == 0 or s.rows > hkv.max_slab_tokens or s.n != units * D or s.k != hkv.group_size) return false;
++        q.rig.reset();
++        const a = q.rig.a;
++        const lead = @min(3, hkv.max_slab_tokens - s.rows);
++        const slab = lead + s.rows + @min(2, hkv.max_slab_tokens - s.rows - lead);
++        const row0 = 7;
++        const ring = row0 + s.rows + 5;
++        // Visits and sides sit in the cache in reverse order, so a wrong visit or K/V offset reads other rows.
++        const vals = try a.alloc(u16, units * ring * D);
++        defer a.free(vals);
++        var prng = std.Random.DefaultPrng.init(seed);
++        for (vals, 0..) |*v, i| v.* = c.toBf16(value(prng.random(), fill, i / D, i % D));
++        q.args = undefined;
++        for (0..hkv.global_visits) |v| for (0..2) |side| {
++            const at: u64 = ((hkv.global_visits - 1 - v) * 2 + 1 - side) * KV * ring * D * 2;
++            if (side == 0) q.args.key_at[v] = at else q.args.value_at[v] = at;
++        };
++        q.args.ring = @intCast(ring);
++        q.args.src_row0 = row0;
++        q.args.dst_tok0 = @intCast(lead);
++        q.args.run_len = @intCast(s.rows);
++        q.desc = .{ .kv_addr = 0, .scales_addr = 0, .pos_addr = 0, .count = @intCast(slab), .max_pos = 0, .visit_elems = @intCast(2 * KV * slab * D), .head_elems = @intCast(slab * D) };
++        q.src = try q.rig.input(std.mem.sliceAsBytes(vals));
++        const bytes = slab * (hkv.kv_bytes_per_token + hkv.scale_bytes_per_token);
++        q.out = try q.rig.output(bytes);
++        try q.want.resize(a, bytes);
++        @memset(q.want.items, 0xff);
++        const scales = std.mem.bytesAsSlice(u16, q.want.items[hkv.scalesAt(slab)..]);
++        for (0..hkv.global_visits) |v| for (0..2) |side| for (0..KV) |h| for (0..s.rows) |t| {
++            const from = (if (side == 0) q.args.key_at[v] else q.args.value_at[v]) / 2 + (h * ring + row0 + t) * D;
++            var x: [D]f32 = undefined;
++            for (&x, vals[from..][0..D]) |*o, b| o.* = c.fromBf16(b);
++            var codes: [D]i8 = undefined;
++            var sc: [hkv.groups_per_head]u16 = undefined;
++            hkv.quantizeRow(&x, &codes, &sc);
++            const vec = ((v * 2 + side) * KV + h) * slab + lead + t;
++            @memcpy(q.want.items[vec * D ..][0..D], std.mem.asBytes(&codes));
++            @memcpy(scales[vec * 2 ..][0..2], &sc);
++        };
++        return true;
++    }
++    pub fn run(q: *Quant) !void {
++        const pass = q.rig.begin();
++        hkv.quantize(q.pipe, pass.e, .{ .buf = q.src.buf, .off = q.src.off }, .{ .buf = q.out.buf, .off = q.out.off }, q.desc, q.args);
++        try q.rig.finish(pass);
++    }
++    /// Codes byte for byte; scales bit for bit, any NaN matching any NaN.
++    pub fn check(q: *Quant, _: c.Gate) !?[]const u8 {
++        const got = try q.rig.outputBytes();
++        const split = hkv.scalesAt(q.desc.count);
++        if (!std.mem.eql(u8, got[0..split], q.want.items[0..split])) return "int8 codes differ from horizon_kv.quantizeRow's";
++        const want_s = std.mem.bytesAsSlice(u16, q.want.items[split..]);
++        for (want_s, std.mem.bytesAsSlice(u16, got[split..])) |w, x| {
++            const nan = std.math.isNan(@as(f16, @bitCast(w))) and std.math.isNan(@as(f16, @bitCast(x)));
++            if (w != x and !nan) return "FP16 scales differ from horizon_kv.quantizeRow's";
++        }
++        return null;
++    }
++    pub fn reference(q: *Quant, want: []f64, mag: []f64) !void {
++        for (want, mag, q.want.items) |*w, *m, byte| {
++            w.* = @floatFromInt(byte);
++            m.* = @floatFromInt(byte);
++        }
++    }
++};

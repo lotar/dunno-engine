@@ -1,4 +1,4 @@
-# DUNNO Engine `1.1.0` — Recommended Environment Configuration
+# DUNNO Engine `1.2.0` — Recommended Environment Configuration
 
 Empirically verified, copy-pasteable configurations for our winning default **DUNNO Minimal (`max`, `210K`)**: **DUNNO Engine `1.1.0`** ([`patches/`](patches/), ordered SM120 + DUNNO patches `0062`–`0087` excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0006` on `ashhart/TensorFold@40c4595f9`) + **`proxy/dunno_proxy.py`** (`PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, `DUNNO_COMPACT_STRUCTURED=1`, `DUNNO_SMALL_CAP_THINK_GUARD=1`, `MIN_P_BV_GUARD=1`, `BV_SAFE_TOP_K=64`, `PRESUBMIT_SPEC_CRITIQUE=0`, `BG_DETACH_PENALTY=0`, `DISABLE_STUCK_QUORUM=1`) + **`0069` OFF** (uniform `T=1.0`) + **`REASONING_EFFORT=max`** + **`--prompt-cache-disk` OFF** (`0 B` inference SSD writes).
 

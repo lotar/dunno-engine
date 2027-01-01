@@ -4,7 +4,7 @@
 # Built on upstream TensorFold (by Ash Hart & Jürgen Schmied) + MiaAI-Lab patches (0001..0050)
 # + DUNNO SM120 optimization, branding, v1.0.1 & v1.1.0 patch stack (0054..0087).
 #
-# Reads the single-source SemVer from root VERSION (default: 1.1.0).
+# Reads the single-source SemVer from root VERSION (default: 1.2.0).
 # Assembles:
 #   1. Upstream TensorFold (PR #4441 C4, pinned commit dc2ca8a1785df6ee5c8489ee7cd18e29cf7b4568)
 #   2. Upstream MiaAI-Lab patches 0001..0050 (pinned UPSTREAM_RECIPE_REF=43aa991 unless --upstream-patches-dir is set)
@@ -22,16 +22,18 @@
 #      dual-fit same-turn KV anchor pinning (findSameTurnAnchor in lane_cache_queue.zig keepDecoded) +
 #      dunno_env.zig prefix wildcard cleanup (0085), v1.1.0 base: shared host-prefix VMM, boot VRAM packer,
 #      Gumbel clamp + opt-in DUNNO_MOE_TOP_K / DUNNO_MOE_EQ4_RESCALE (0086), and the v1.1.0 RTX 5090 opt-c41
-#      SM120 stack incl. the MIT 32K Basalt hot-vocab + LICENSES/basalt-MIT.txt (0087)
+#      SM120 stack incl. the MIT 32K Basalt hot-vocab + LICENSES/basalt-MIT.txt (0087).
+#      v1.2.0 leaves this CUDA SM120 stack unchanged: the opt-in CUDA --kv-compress / --horizon-kv code lives in
+#      patches/metal/0011 on the unified ashhart/TensorFold 40c4595f9 tree and is NOT applied by this script.
 #   5. Vision codecs (libjpeg-turbo 3.1.4.1 + libwebp 1.6.0) and xgrammar v0.2.8.
 #      For portable builds (--cpu x86_64_v3 or --export-tarball), pins glibc 2.34 via Zig target
 #      `${ZIG_ARCH}-linux-gnu.2.34` and enforces automated 0-zmm & GLIBC<=2.34 gates across all shipped ELFs.
 #
 # Usage:
 #   ./scripts/build_cuda.sh                                        # local native build -> dunno-engine:<VERSION>
-#   ./scripts/build_cuda.sh --cpu native --tag dunno-engine:1.1.0
+#   ./scripts/build_cuda.sh --cpu native --tag dunno-engine:1.2.0
 #   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball       # portable build + ./dunno-engine-sm120-<VERSION>.tar.gz
-#   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.1.0.tar.gz
+#   ./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.2.0.tar.gz
 #
 # Options:
 #   --cpu <target>               Zig CPU target (default: native; use x86_64_v3 for portable/Colab binaries)
@@ -46,7 +48,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOCAL_PATCHES_DIR="$REPO_ROOT/patches"
-RELEASE_VERSION="1.1.0"
+RELEASE_VERSION="1.2.0"
 if [[ -f "$REPO_ROOT/VERSION" ]]; then
   _v="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
   [[ -n "$_v" ]] && RELEASE_VERSION="$_v"
@@ -309,7 +311,7 @@ ARG NATIVE_FP_DECODE=1
 ARG ZIG_CPU=native
 ARG ZIG_ARCH=x86_64
 ARG PORTABLE_BUILD=0
-ARG RELEASE_VERSION=1.1.0
+ARG RELEASE_VERSION=1.2.0
 RUN --mount=type=cache,id=dunno-zig-global,target=/root/.cache/zig \
     cd /src && \
     NFP_FLAG=""; if [ "${NATIVE_FP_DECODE}" = "1" ]; then NFP_FLAG="-Dnative-fp-decode=true"; fi && \
@@ -401,7 +403,7 @@ RUN ln -sf /opt/dunno/native/bin/dunno /usr/local/bin/dunno && \
     dunno --version
 ARG PATCHES_HASH
 ARG SM=120
-ARG RELEASE_VERSION=1.1.0
+ARG RELEASE_VERSION=1.2.0
 LABEL org.opencontainers.image.title="DUNNO" \
       org.opencontainers.image.description="Deep Unified Neural Network Optimizer — CUDA SM120 inference engine (forked from TensorFold)" \
       org.opencontainers.image.version="${RELEASE_VERSION}" \

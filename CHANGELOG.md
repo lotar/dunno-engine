@@ -2,6 +2,27 @@
 
 All notable changes to **DUNNO** (**Deep Unified Neural Network Optimizer**) are documented in this file.
 
+## [1.2.0] — 2027-01-01
+
+Minor feature release (`VERSION=1.2.0`) that adds opt-in, default-OFF `O(1)` KV compaction (`--kv-compress`) and the HorizonKV RAM cold archive (`--horizon-kv`) for Inkling 2 Mini. Both live on the unified `ashhart/TensorFold@40c4595f9` tree (Apple Silicon Metal 4 plus that tree's CUDA backend) as `patches/metal/0007`–`0011`. Defaults are unchanged: `--kv-compress=off`, no `--horizon-kv`, `--prompt-cache-disk` OFF, and `0 B` inference SSD writes. The production CUDA SM120 image stack (`patches/0054`–`0087` on `jschmied/TensorFold@dc2ca8a1` + MiaAI-Lab `0001`–`0050`) is byte-identical to `v1.1.0`.
+
+### Added — Unified TensorFold tree (`patches/metal/0007`–`0011`, all opt-in, default OFF)
+- **`0007` `[T130]` `--kv-compress {off,noise-shed,budget-splice}` + `--kv-budget N`:** in-flight delete-only Zero-RoPE KV compaction. `budget-splice` holds physical KV at a fixed budget and `noise-shed` sheds noise spans. Both are guarded by `kv_evict_guard`, which Bloom-indexes evictions. The prompt cache is disabled while `--kv-compress` is on. `budget-splice` on its own drops evicted middle context by design.
+- **`0008` `[T132]` `--horizon-kv` Phase 0–1 (requires `--kv-compress=budget-splice`):** a RAM-only cold archive of budget-splice's clean global-visit evictions, attended to through an FP32 merge. `--horizon-kv-ram-mib` (default 16 GiB) caps the archive. When full it fails closed with `HorizonKvRamFull` and the server keeps serving.
+- **`0009` `[T133]` Phase 2A:** a per-64 `int8` + FP16-scale cold archive, `1.9385×` smaller than the Phase 0–1 BF16 archive.
+- **`0010` `[T136]` Phase 2B:** a 4-simdgroup, 2-tokens/step `uint2` Metal cold-decode kernel, plus fixes for live-NaN merge propagation, FP32 `P`, and the 8-key decode contract tile.
+- **`0011` CUDA backend:** `--kv-compress` + `--horizon-kv int8` for CUDA Inkling 2 Mini on the same unified tree: shared `kv_compress_core.zig` / `horizon_format.zig`, CUDA prep/quantize/cold/merge kernels, and `nvcc 13.3` `ptxas` contract records. `scripts/build_cuda.sh` does **not** apply it (see Notes).
+- **Not bit-exact when engaged:** the `int8` archive is lossy by design. Verified results, and the exact trees they were measured on, are in [`BENCHMARKS.md`](BENCHMARKS.md) §0A.
+
+### Changed
+- `scripts/build_metal.sh` now requires `0005`–`0011` for `1.2.0+` and checks that the built binary carries the `--kv-compress` / `--horizon-kv` flags. `patches/metal/PATCH_ORDER.txt` and `SHA256SUMS.txt` are updated. `0001`–`0006` are byte-identical to `v1.1.0`.
+- Version synced to `1.2.0` in the compose/env image tags, proxy release, Colab, mac-metal, benchmark headers, and build-script fallbacks.
+- `NOTICE` / `CREDITS.md`: the `v1.2.0` license boundary for `0007`–`0011`, credit for `@KGoldenboy` PR `#12`, and `Symbolia-Assurance/hybrid-cls-v2` as an architectural inspiration (no code copied).
+
+### Notes — Rebase & Verification Provenance
+- `0007`–`0011` are the 10 source commits `620845e93`..`4b570f4f5`. Their original base, `90cb2ec36`, was `0001`–`0003` plus only the `#6663` half of `0004`, without `0005`/`0006`. They were rebased onto the `v1.1.0` `0001`–`0006` tree. The single conflict was resolved by adding `[T130]`'s new `.trim = M.snapTrim` vtable entry to `[T127]`'s static `snapshotVTable`. Apart from that, the rebased diff is line-identical to the source range.
+- The CUDA backend targets the unified tree. About 30 of the files it modifies do not exist in the `dc2ca8a1` + MiaAI + `0054`–`0087` CUDA tree, so landing it there is a port, not a rebase. That port is deferred. The Docker/Colab CUDA image therefore has no new flags in `1.2.0`.
+
 ## [1.1.0] — 2026-12-28
 
 Minor feature release (`VERSION=1.1.0`) adding the RTX 5090 `opt-c41` CUDA SM120 stack (`patches/0086`–`0087`), two Apple Silicon Metal 4 stability fixes (`patches/metal/0005`–`0006`), and a full 2-lane audited attribution, legal notice & distribution-compliance pass. Default exact serving is unchanged (`ATTN_FP8=0`, `PREFILL_TC=0`, `FOUROVERSIX=0`, `--prompt-cache-disk` OFF, `0 B` inference SSD writes).

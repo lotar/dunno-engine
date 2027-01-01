@@ -99,7 +99,7 @@ def _read_release_version() -> str:
                     return val
         except Exception:
             pass
-    return "1.1.0"
+    return "1.2.0"
 
 
 def _read_git_sha() -> Optional[str]:

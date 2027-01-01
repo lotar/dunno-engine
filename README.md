@@ -4,7 +4,7 @@
 
 > **Core Thesis — Intelligence Through Inference:** DUNNO Engine unlocks higher real-world intelligence strictly through **inference-time engineering** — decoding, KV-preserving long-horizon memory, speculative execution, and serving optimization — **regardless of the underlying weights** (zero fine-tuning, zero LoRA, zero benchmaxing).
 
-**DUNNO Engine** (**Release [`1.1.0`](./VERSION)** — see [`VERSIONING.md`](./VERSIONING.md)) is a mixed-license inference engine and deployment stack — built on open-source Apache-2.0 upstream TensorFold and DUNNO's pre-December 19, 2026 Apache-2.0 code plus MIT third-party components, with new original contributions by Mladen Lotar from December 19, 2026 onward under the source-available [`MITNC-1.0`](LICENSE-MITNC) (see [Credits & License](#credits--license)) — built around our verified winning default **DUNNO Minimal (`max`, `210K`)** (CUDA SM120 engine patches `0054`–`0087` excluding omitted `0064` + Apple Silicon Metal 4 patches `0001`–`0006` on `ashhart/TensorFold@40c4595f9` + **`proxy/dunno_proxy.py`** `PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, `DUNNO_COMPACT_STRUCTURED=1`, `DUNNO_SMALL_CAP_THINK_GUARD=1`, `MIN_P_BV_GUARD=1`, uniform `T=1.0`, `REASONING_EFFORT=max`, KL-proven Blackwell defaults — `B_ring` on RTX 5090 & `R`/`B_both` all-BF16 on RTX PRO 6000 — and `--prompt-cache-disk` OFF) for **single-weight `Inkling-2-Mini-Derisked`** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 + Suffix-Lookup hybrid speculative decoding) plus multi-model Apple Silicon Metal support (`Qwen4-35B-A3B-NVFP4` & `Cyber-Frost-35B-NVFP4`).
+**DUNNO Engine** (**Release [`1.2.0`](./VERSION)** — see [`VERSIONING.md`](./VERSIONING.md)) is a mixed-license inference engine and deployment stack — built on open-source Apache-2.0 upstream TensorFold and DUNNO's pre-December 19, 2026 Apache-2.0 code plus MIT third-party components, with new original contributions by Mladen Lotar from December 19, 2026 onward under the source-available [`MITNC-1.0`](LICENSE-MITNC) (see [Credits & License](#credits--license)) — built around our verified winning default **DUNNO Minimal (`max`, `210K`)** (CUDA SM120 engine patches `0054`–`0087` excluding omitted `0064` + Apple Silicon Metal 4 patches `0001`–`0006` on `ashhart/TensorFold@40c4595f9` + **`proxy/dunno_proxy.py`** `PROXY_MINIMAL_MODE=1`, `CONTEXT_COMPACT_TOKEN_LIMIT=210000`, `DUNNO_COMPACT_MIN_YIELD_CHARS=24000`, `DUNNO_COMPACT_STRUCTURED=1`, `DUNNO_SMALL_CAP_THINK_GUARD=1`, `MIN_P_BV_GUARD=1`, uniform `T=1.0`, `REASONING_EFFORT=max`, KL-proven Blackwell defaults — `B_ring` on RTX 5090 & `R`/`B_both` all-BF16 on RTX PRO 6000 — and `--prompt-cache-disk` OFF) for **single-weight `Inkling-2-Mini-Derisked`** (`17.6B` total / `5.4B` active NVFP4 looped MoE, 262,144-token context, DFlash2 + Suffix-Lookup hybrid speculative decoding) plus multi-model Apple Silicon Metal support (`Qwen4-35B-A3B-NVFP4` & `Cyber-Frost-35B-NVFP4`).
 
 > **Credits & Inspiration — Standing on the Shoulders of Open-Source Giants:**
 > **DUNNO Engine** is proudly forked from and built directly upon:
@@ -18,7 +18,7 @@
 
 ![DUNNO Engine v1.0.2 — Verified 5-Baseline Progression (41/51 on 1× RTX 5090)](docs/assets/dunno-hard51-vs-sonnet55.png)
 
-### Headline Verified Results (DUNNO Engine `1.1.0` — DUNNO Minimal `max`, `210K`)
+### Headline Verified Results (DUNNO Engine `1.2.0` — DUNNO Minimal `max`, `210K`)
 
 **Single-weight `Inkling-2-Mini-Derisked` ONLY** across **1× RTX 5090 (32 GB)**, **1× RTX PRO 6000 (96 GB) / Colab G4**, and **Apple Silicon M5 Max Metal** — full tables, telemetry, disclosures, reproduction commands, and rejected optimizations are documented in **[`BENCHMARKS.md`](BENCHMARKS.md)**, **[`RECOMMENDED_ENV.md`](RECOMMENDED_ENV.md)**, and **[`VERSIONING.md`](VERSIONING.md)**:
 
@@ -26,7 +26,8 @@
   - **Measured setup:** dedicated native RTX 5090 `ink_bench.py` benchmark — direct engine (no proxy hop), `--parallel 8`, `B_ring` KV, `PACK_VRAM=1`, `SHARE_HOST_PREFIX=1`, automatic SM120 costs & PDL. This is distinct from the default `--parallel 4` Proxy Mode Compose recipe. Tier 1 keeps the target trunk in BF16; the DFlash2 drafter uses FP8 layers/ingest + an NVFP4 head + the 32K shortlist + TC attention, and its drafts are verified by the BF16 target.
   - **Tier 1 — Default Exact BF16 trunk (no extra precision flags):** **`29/29`** wins vs upstream TensorFold `48f873a12` (`+131%` short C=1 decode, `+112%` 64K C=1 decode, `+161%` short C=8 agg `1,265.77 tok/s`, `+132%` 64K prefill, `2.14s` warm boot, `23,838 MiB` peak VRAM); **`29/29`** vs fork baseline `93eb47e` (`1,005/1,005` exact greedy tokens, `0.000000000` `mean_|d_sgPPL|`, `5/5` token & text SHA); **`24/29`** vs `jesdga95/basalt@2fefceb` BF16 (wins 7/7 C=1+think, 12/12 multi-stream, 2/2 boot, 2/2 VRAM, 1/1 prefix; loses the 5 prefill lengths — Basalt `--trunk bf16` uses Q8_0 prefill projections).
   - **Tier 2 — Opt-In `DUNNO_INKLING2_ATTN_FP8=1 DUNNO_INKLING2_ATTN_FP8_TC=1 DUNNO_INKLING2_PREFILL_TC=2`:** **`28/28`** (`losses=[]`) across all 28 populated cells vs `jesdga95/basalt@2fefceb` Q8_0 (`397.34` short C=1, `348.76` 64K C=1, `727.44` think, `1,332.85` short C=8 agg, `22,977.81` 16K prefill tok/s, `1.98s` warm boot, `23,466 MiB` peak VRAM, `17.26×` prefix speedup), closer to `93eb47e` than Basalt Q8_0 on matched prefix (`292` vs `277 / 1,005`) and `mean_|d_sgPPL|` (`0.033107` vs `0.064412`; Basalt Q8_0 has `362` vs `316` exact-position matches and `3/5` vs `2/5` text-SHA matches), `compat=6/6`, `needle_16k=PASS`.
-- **`v1.1.0` Apple Silicon Metal 4 Stability Fixes (`0005`–`0006`):** `[T127]` static comptime prompt-cache snapshot vtable lifetime fix (`0005`) and `[T128]` `--vision + --idle-unload` UAF / drain-count / audio locator fix (`0006`). Apple Silicon M5 `O(1)` KV compression is tracked for `v1.2.0`.
+- **`v1.1.0` Apple Silicon Metal 4 Stability Fixes (`0005`–`0006`):** `[T127]` static comptime prompt-cache snapshot vtable lifetime fix (`0005`) and `[T128]` `--vision + --idle-unload` UAF / drain-count / audio locator fix (`0006`).
+- **`v1.2.0` Opt-In `O(1)` KV — `--kv-compress` + `--horizon-kv` (`patches/metal/0007`–`0011`, default OFF; [`BENCHMARKS.md` §0A](BENCHMARKS.md#0a-release-120-opt-in-o1-kv---kv-compress----horizon-kv-patchesmetal00070011)):** On Apple M5 Max, `Cache.kv` stays flat at `448 MiB` from `3.5K` to `256K`, with `26/27` clean needle recall and a `4.09 GiB` RAM `int8` archive at `256K`. On RTX 5090 (unified tree), device memory stays flat at `23,000 MiB` from `32K` to `1,048,576` configured context, where uncompressed KV OOMs at `524K`. Needle recall there is `3/3` with `--horizon-kv` vs `0/3` with `budget-splice` alone. The archive is lossy `int8` and slower (decode `14.8–40.4 tok/s` vs `78.7–92.3` uncompressed at `32K`–`120K` on 5090). `0 B` SSD writes throughout.
 - **SWE-bench Pro V2 `HARD-51` Record (`DUNNO Engine v1.0.2` `B_ring` + `dunno-proxy/1.0.2` + `v1.0.2` harness, 1× RTX 5090 32 GB, `n=4`, Fresh-Sandbox `PatchReplayAgent`):**
   - **`41 / 51 (80.39% raw K=1)`** (`95%` Wilson CI `[67.54%, 88.98%]`; **`+5` tasks / `+9.80 pp`** above Cloud **Claude Sonnet 5.5 `xhigh`** `36/51 = 70.59%`, **`+2` tasks / `+3.92 pp`** above `v1.0.0` `39/51 = 76.47%` on 1× RTX PRO 6000 96 GB; `5W / 3L`, exact two-sided McNemar `p=0.7266`).
   - **`51 / 51` (`100%`) `shared == fresh` strict parity** (`swebench/verify_regrade.py --strict-parity` exit `0`; **`0`** infra exceptions, **`0`** retries, **`0`** stray containers), **`51 / 51` `Submitted` (`0` `TimeExceeded`** vs `7` in `v1.0.0`), **`5h 52m 00s` total** (`5h 10m 08s` main + `41m 52s` fresh regrade — **`2.42×` faster end-to-end** local `n=4` vs `v1.0.0`'s `14h 12m 02s` 17-wave G4 `n=3`, and **`1.23×` faster mean trial** `1,687.1s → 1,366.3s`), **`97.30%` KV cache hit ratio** (`+1.16 pp` vs `96.14%`), **`-60%` compactions** (`36` vs `90`), **`470` silent pipe failures unmasked** by `$PIPESTATUS[0]`, **`0 B` inference SSD writes**.
@@ -78,16 +79,16 @@ hf download Blackfrost-AI/Inkling-2-Mini-Derisked --local-dir ./models/Inkling-2
 hf download incoai/Inkling-2-Mini-DFlash2         --local-dir ./models/Inkling-2-Mini-DFlash2
 ```
 
-### Step 1 — Build the `DUNNO Engine 1.1.0` Container Image
+### Step 1 — Build the `DUNNO Engine 1.2.0` Container Image
 
-Builds `dunno-engine:1.1.0` (derived from root [`VERSION`](./VERSION)) by compiling upstream TensorFold (`dc2ca8a1`) with pinned MiaAI-Lab patches (`0001`–`0050` @ `43aa991`), our foundation patches (`0054`–`0061`), and the ordered SM120 + DUNNO patch stack (`patches/0062`–`0087`, excluding omitted `0064`; verified against [`patches/SHA256SUMS.txt`](patches/SHA256SUMS.txt)) plus portable `x86_64_v3` `xgrammar` / vision codecs and automated `0-zmm` & `GLIBC<=2.34` gates on portable builds:
+Builds `dunno-engine:1.2.0` (derived from root [`VERSION`](./VERSION)) by compiling upstream TensorFold (`dc2ca8a1`) with pinned MiaAI-Lab patches (`0001`–`0050` @ `43aa991`), our foundation patches (`0054`–`0061`), and the ordered SM120 + DUNNO patch stack (`patches/0062`–`0087`, excluding omitted `0064`; verified against [`patches/SHA256SUMS.txt`](patches/SHA256SUMS.txt)) plus portable `x86_64_v3` `xgrammar` / vision codecs and automated `0-zmm` & `GLIBC<=2.34` gates on portable builds:
 
 ```bash
-# Native SM120 build on your RTX 5090 / RTX PRO 6000 host -> dunno-engine:1.1.0
+# Native SM120 build on your RTX 5090 / RTX PRO 6000 host -> dunno-engine:1.2.0
 ./scripts/build_cuda.sh
 
-# Portable build (x86_64_v3, glibc<=2.34) + tarball export -> dunno-engine-sm120-1.1.0.tar.gz
-./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.1.0.tar.gz
+# Portable build (x86_64_v3, glibc<=2.34) + tarball export -> dunno-engine-sm120-1.2.0.tar.gz
+./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.2.0.tar.gz
 ```
 
 ### Step 2A — Launch on RTX 5090 (32 GB) — Proxy Mode (Default)
@@ -116,7 +117,7 @@ docker compose logs -f
 
 ### Step 2C — Build & Launch on Apple Silicon Mac (Metal 4, Native macOS, `0 B` SSD Writes)
 
-Builds **`dunno` (Metal 4)** from pinned upstream TensorFold (`40c4595f9`) + [`patches/metal/`](patches/metal/) (`0001`–`0006`, including chip-aware Qwen4 Metal projection `DUNNO_QWEN4_METAL_PROJECTION=auto`: `Ultra=wide`, `Base/Pro/Max=scalar`, plus the `v1.1.0` `0005`/`0006` stability fixes) into `mac-metal/bin/dunno` (license/notice files under `mac-metal/bin/share/doc/dunno/`), then starts `dunno` on `:8890` + **`dunno-proxy`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
+Builds **`dunno` (Metal 4)** from pinned upstream TensorFold (`40c4595f9`) + [`patches/metal/`](patches/metal/) (`0001`–`0011`, including chip-aware Qwen4 Metal projection `DUNNO_QWEN4_METAL_PROJECTION=auto`: `Ultra=wide`, `Base/Pro/Max=scalar`, plus the `v1.1.0` `0005`/`0006` stability fixes and the `v1.2.0` opt-in default-OFF `0007`–`0011` `--kv-compress` / `--horizon-kv`) into `mac-metal/bin/dunno` (license/notice files under `mac-metal/bin/share/doc/dunno/`), then starts `dunno` on `:8890` + **`dunno-proxy`** on `:8891` (`PROXY_MINIMAL_MODE=1`, `210K` compaction, `--prompt-cache-disk` OFF):
 
 ```bash
 ./scripts/build_metal.sh
@@ -125,6 +126,21 @@ MODEL_ROOT=/path/to/models ./mac-metal/serve_metal.sh start inkling2-mini-derisk
 ```
 
 *(See [`mac-metal/README.md`](mac-metal/README.md) for `cyber-frost-35b` and `qwen4-35b-a3b-base` profiles and macOS Memory Preflight details.)*
+
+### Optional — `v1.2.0` Opt-In `O(1)` KV (`--kv-compress` / `--horizon-kv`, Default OFF)
+
+Both flags are **off by default**, so serving is exactly what it is without them. They only matter for Inkling 2 Mini (`inkling2_loop`) on the Metal engine, or on the CUDA engine built from the unified `40c4595f9` tree. The `scripts/build_cuda.sh` image does not include them. Pass them straight to the `dunno` engine:
+
+```bash
+# Fixed-size physical KV (O(1) device memory). Evicted middle context is dropped.
+dunno serve <model_dir> --kv-compress budget-splice --kv-budget 4096
+# Also keep the evicted global-visit KV in a RAM-only int8 archive (capped, fails closed when full)
+dunno serve <model_dir> --kv-compress budget-splice --kv-budget 4096 --horizon-kv --horizon-kv-ram-mib 16384
+```
+
+- **Lossy when engaged:** the archive stores `int8` + FP16 scales, so output is not bit-exact with uncompressed KV once eviction starts. With no eviction (prompt under the budget), `--horizon-kv` ON and OFF produced matching token fingerprints on M5 Max (`3/3`).
+- **Costs:** the prompt cache is disabled while `--kv-compress` is on, and the archive uses host RAM (about `16.9 KB` per archived token on CUDA). Long-context TTFT and decode are slower than uncompressed KV. See [`BENCHMARKS.md` §0A](BENCHMARKS.md#0a-release-120-opt-in-o1-kv---kv-compress----horizon-kv-patchesmetal00070011).
+- **`0 B` SSD writes:** nothing is spilled to disk. `--horizon-kv-ram-mib` (default `16384`) returns `HorizonKvRamFull` for the affected request and the server keeps serving.
 
 ### Optional — Direct Mode or Opt-In Multi-Sample Consensus Mode (`PROXY_MINIMAL_MODE=0`)
 
@@ -176,13 +192,13 @@ curl -s http://127.0.0.1:8897/v1/chat/completions \
 
 ---
 
-## Architecture — DUNNO Engine `1.1.0` + DUNNO Proxy
+## Architecture — DUNNO Engine `1.2.0` + DUNNO Proxy
 
 ```text
 OpenAI Clients (Claude Code / Pi / Codex / mini-swe-agent / OpenHands / curl)
    │
    ▼  Default Proxy Mode (:8897 on 5090 / :8888 on 6000 / :8891 on Apple Silicon Metal)
-proxy/dunno_proxy.py (dunno-proxy/1.1.0 — PROXY_MINIMAL_MODE=1 default, PROXY_MINIMAL_MODE=0 opt-in consensus)
+proxy/dunno_proxy.py (dunno-proxy/1.2.0 — PROXY_MINIMAL_MODE=1 default, PROXY_MINIMAL_MODE=0 opt-in consensus)
    │  • Default DUNNO Minimal (max, 210K): 1-stream transparent pass-through + attempt-isolated 210K
    │    watermark-quantized stale-reasoning compaction (X-Dunno-Attempt-Id, atomic rollback, JSON-safe
    │    DUNNO_COMPACT_STRUCTURED=1, opt-in DUNNO_COMPACT_DELETE_ONLY=0, DUNNO_COMPACT_MIN_YIELD_CHARS=24000)
@@ -192,10 +208,11 @@ proxy/dunno_proxy.py (dunno-proxy/1.1.0 — PROXY_MINIMAL_MODE=1 default, PROXY_
    │    Quorum-2 bash consensus, ALLOW_ARBITER=0, multi-model BackendCapabilities (inkling2 + qwen4_moe)
    │
    ▼  Internal Docker Network / Localhost (:8899 on 5090 / :8889 on 6000 / :8890 on Metal)
-DUNNO Engine 1.1.0 (`dunno` binary — CUDA SM120 + Apple Silicon Metal 4; forked from TensorFold)
+DUNNO Engine 1.2.0 (`dunno` binary — CUDA SM120 + Apple Silicon Metal 4; forked from TensorFold)
       • v1.1.0 RTX 5090 opt-c41 (0086+0087): Tier 1 exact BF16 default + opt-in Tier 2 FP8 Attn/TC2, BF16X trunk,
         PDL/DFlash2 TC ring attention, GPU BootPack, 32K Basalt hot-vocab (MIT), opt-in DUNNO_MOE_TOP_K / EQ4 (OFF)
       • v1.1.0 Metal stability: T127 prompt-cache vtable lifetime (0005) + T128 --vision/--idle-unload UAF fix (0006)
+      • v1.2.0 opt-in O(1) KV (unified tree, default OFF): --kv-compress budget-splice + --horizon-kv RAM int8 cold archive (Metal 0007-0010, CUDA backend 0011)
       • Single-weight Inkling-2-Mini-Derisked + DFlash2 + Suffix-Lookup Hybrid Spec (0062+0072)
       • KL-proven Blackwell defaults: B_ring (RING_KV_BF16=1) on 5090, R/B_both (FULL+RING BF16) on 6000; opt-in FAST_FP8 (C_ring)
       • Apple Silicon Metal 4 @ ashhart/TensorFold 40c4595f9 + 0004 chip-aware Qwen4 projection (Ultra=wide, Max/Pro/Base=scalar)
@@ -222,9 +239,9 @@ See [`patches/PATCH_ORDER.txt`](patches/PATCH_ORDER.txt) for the full ordered pa
 
 ```text
 dunno-engine/
-├── VERSION                         # Single-source SemVer (1.1.0) driving tags, Docker image, tarball & proxy /health
+├── VERSION                         # Single-source SemVer (1.2.0) driving tags, Docker image, tarball & proxy /health
 ├── VERSIONING.md                   # SemVer 2.0.0 policy, artifact derivation & release checklist
-├── README.md                       # Overview & Quick Start (DUNNO Engine 1.1.0: DUNNO Minimal max, 210K)
+├── README.md                       # Overview & Quick Start (DUNNO Engine 1.2.0: DUNNO Minimal max, 210K)
 ├── BENCHMARKS.md                   # Verified throughput, 8-config KL + 5-seed pi20, Mia Suite 12, General-72, HARD-51 & Metal proofs
 ├── RECOMMENDED_ENV.md              # Copy-pasteable DUNNO_* .env configs (RTX 5090, RTX PRO 6000 & Apple Silicon Metal)
 ├── CHANGELOG.md                    # Release history
@@ -237,16 +254,16 @@ dunno-engine/
 │   ├── docker-compose.direct.yml   # Optional Direct Mode override (:8889 dunno-engine only)
 │   └── .env.example                # Ready-to-copy DUNNO_* env template
 ├── scripts/
-│   ├── build_cuda.sh               # Reproducible DUNNO Engine 1.1.0 CUDA SM120 builder (+ portable 0-zmm/GLIBC<=2.34 gates, required notices)
-│   └── build_metal.sh              # Reproducible DUNNO Engine 1.1.0 Apple Silicon Metal 4 builder (pinned 40c4595f9, required notices)
+│   ├── build_cuda.sh               # Reproducible DUNNO Engine 1.2.0 CUDA SM120 builder (+ portable 0-zmm/GLIBC<=2.34 gates, required notices)
+│   └── build_metal.sh              # Reproducible DUNNO Engine 1.2.0 Apple Silicon Metal 4 builder (pinned 40c4595f9, required notices)
 ├── patches/
 │   ├── PATCH_ORDER.txt             # Exact sequential apply order for the ordered SM120 + DUNNO patch stack (0062..0087)
 │   ├── SHA256SUMS.txt              # SHA-256 manifest for foundation + ordered CUDA patches + PATCH_ORDER.txt
 │   ├── 0054..0061-*.patch          # Foundation Shared-KV, Paged Host KV, BF16 Full-Attn, Async DMA, SM120 cost curves
 │   ├── 0062..0087-*.patch          # Ordered SM120 + DUNNO patches (Suffix spec, NVMe KV, SM120 kernels, 0075..0085, v1.1.0 0086..0087)
-│   └── metal/                      # Apple Silicon Metal 4 patch stack (0001..0006, PATCH_ORDER.txt, SHA256SUMS.txt)
+│   └── metal/                      # Apple Silicon Metal 4 patch stack (0001..0011 incl. v1.2.0 opt-in --kv-compress/--horizon-kv, PATCH_ORDER.txt, SHA256SUMS.txt)
 ├── proxy/
-│   ├── dunno_proxy.py              # DUNNO Proxy 1.1.0 (5090, 6000, colab & mac-metal; Minimal 210K default + opt-in consensus)
+│   ├── dunno_proxy.py              # DUNNO Proxy 1.2.0 (5090, 6000, colab & mac-metal; Minimal 210K default + opt-in consensus)
 │   └── test_dunno_proxy.py         # Offline unit & E2E tests for dunno_proxy.py
 ├── mac-metal/                      # Native Apple Silicon Metal 4 stack (serve_metal.sh, memory preflight, 3 profiles, plist)
 ├── benchmarks/
@@ -278,10 +295,10 @@ Model weights and speculative drafters are **not** included in this repository a
 
 ## Agent / AI Reproduction Guide
 
-*Copy this section (or point an AI coding agent such as Claude Code, Codex, Antigravity, or Cursor at `README.md`) to reproduce **DUNNO Engine `1.1.0`** end-to-end with zero benchmaxing and `0 B` default inference SSD writes.*
+*Copy this section (or point an AI coding agent such as Claude Code, Codex, Antigravity, or Cursor at `README.md`) to reproduce **DUNNO Engine `1.2.0`** end-to-end with zero benchmaxing and `0 B` default inference SSD writes.*
 
 ### 0. Non-Negotiable Invariants (Verify Before & After)
-1. **Single-Source Version:** Read root [`VERSION`](VERSION) (`1.1.0`). Every built binary (`dunno --version`), Docker image (`dunno-engine:1.1.0`), portable tarball (`dunno-engine-sm120-1.1.0.tar.gz`), and proxy `/health` (`"release": "1.1.0"`) must match `VERSION`.
+1. **Single-Source Version:** Read root [`VERSION`](VERSION) (`1.2.0`). Every built binary (`dunno --version`), Docker image (`dunno-engine:1.2.0`), portable tarball (`dunno-engine-sm120-1.2.0.tar.gz`), and proxy `/health` (`"release": "1.2.0"`) must match `VERSION`.
 2. **Zero Inference SSD Writes:** Keep `--prompt-cache-disk` OFF and `DUNNO_INKLING2_KV_DISK_DIR` / `TF_INKLING2_KV_DISK_DIR` UNSET by default on every platform.
 3. **Uniform Sampling (`0069` OFF):** Keep `DUNNO_INKLING2_ANSWER_TEMP` and `TF_INKLING2_ANSWER_TEMP` UNSET (uniform `T=1.0`, `top_p=1.0`, `top_k=0`).
 4. **Patch Integrity First:** Verify both SHA-256 manifests before building:
@@ -293,7 +310,7 @@ Model weights and speculative drafters are **not** included in this repository a
    - **RTX 5090 (32 GB):** Defaults to **`B_ring`** (`RING_KV_BF16=1`, `FULL_KV_BF16=0`, `ATTN_FP8=0`, `ATTN_FP8_TC=0`, `PREFILL_TC=0`, `FOUROVERSIX=0`). For opt-in `FAST_FP8` (**`C_ring`**), set `ATTN_FP8=1`, `ATTN_FP8_TC=1`, `PREFILL_TC=1` while keeping `RING_KV_BF16=1`, `FULL_KV_BF16=0`, and `FOUROVERSIX=0`.
    - **RTX PRO 6000 (96 GB) / Colab G4:** Defaults to **`R` / `B_both`** all-BF16 (`FULL_KV_BF16=1`, `RING_KV_BF16=1`, `ATTN_FP8=0`, `ATTN_FP8_TC=0`, `PREFILL_TC=0`, `FOUROVERSIX=0`).
    - **RTX 5090 `v1.1.0` `opt-c41` (`0086`–`0087`):** Tier 1 exact BF16 is the default (no extra precision flags; measured natively with `--parallel 8`, `B_ring` KV, `PACK_VRAM=1`, `SHARE_HOST_PREFIX=1`, and auto SM120 costs/PDL — see [`BENCHMARKS.md`](BENCHMARKS.md) §0); opt-in Tier 2 sets `DUNNO_INKLING2_ATTN_FP8=1`, `DUNNO_INKLING2_ATTN_FP8_TC=1`, `DUNNO_INKLING2_PREFILL_TC=2`. `DUNNO_MOE_TOP_K` / `DUNNO_MOE_EQ4_RESCALE` stay `0` (OFF); `TF_INKLING2_DFLASH2_HOTVOCAB_32K=0` restores the 64K hot vocabulary.
-   - **Apple Silicon Metal (`40c4595f9` + `0001`–`0006`):** Defaults to chip-aware `DUNNO_QWEN4_METAL_PROJECTION=auto` (`Ultra=wide`, `Base/Pro/Max=scalar`; override with `scalar|wide|auto`).
+   - **Apple Silicon Metal (`40c4595f9` + `0001`–`0011`):** Defaults to chip-aware `DUNNO_QWEN4_METAL_PROJECTION=auto` (`Ultra=wide`, `Base/Pro/Max=scalar`; override with `scalar|wide|auto`).
 
 ### 1. Download Identical Model Weights (Not Bundled)
 Download into a local directory `$MODEL_ROOT` (using `huggingface-cli` or `hf download`):
@@ -317,7 +334,7 @@ docker compose up -d
 #### B. Google Colab G4 (RTX PRO 6000)
 ```bash
 # 1. Build portable x86_64_v3 tarball (enforces 0 AVX-512 zmm instructions & GLIBC <= 2.34)
-./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.1.0.tar.gz
+./scripts/build_cuda.sh --cpu x86_64_v3 --export-tarball colab/cache/dunno-engine-sm120-1.2.0.tar.gz
 
 # 2. Provision, upload, and verify via SSH tunnel on localhost:8888
 ./colab/dunno-colab start
@@ -326,7 +343,7 @@ docker compose up -d
 
 #### C. Apple Silicon Mac (M-series, Native macOS Metal 4)
 ```bash
-# 1. Requires Xcode Metal Toolchain + Zig 0.17.x; clones pinned ashhart/TensorFold (40c4595f9) + patches/metal/0001..0006
+# 1. Requires Xcode Metal Toolchain + Zig 0.17.x; clones pinned ashhart/TensorFold (40c4595f9) + patches/metal/0001..0011
 ./scripts/build_metal.sh
 
 # 2. Start native Metal engine (:8890) + DUNNO Proxy (:8891) with macOS memory preflight & 0 B SSD writes

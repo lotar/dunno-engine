@@ -1,6 +1,6 @@
 # Apple Silicon Metal Serving Stack (`mac-metal/`)
 
-Native macOS Metal 4 launcher for **DUNNO Engine `1.1.0`** (`dunno`) + **DUNNO Proxy** (`proxy/dunno_proxy.py --profile mac-metal`).
+Native macOS Metal 4 launcher for **DUNNO Engine `1.2.0`** (`dunno`) + **DUNNO Proxy** (`proxy/dunno_proxy.py --profile mac-metal`).
 
 > **Default Configuration (DUNNO Minimal `max`, `210K`, `0 B` SSD writes):** `REASONING_EFFORT="max"`, `ENGINE_HAS_0079="1"`, `PROXY_MINIMAL_MODE="1"`, `CONTEXT_COMPACT_TOKEN_LIMIT="210000"`, `0069` `DUNNO_INKLING2_ANSWER_TEMP` UNSET (uniform `T=1.0`), and `--prompt-cache-disk` OFF by default (`0 B` inference SSD writes). Set `PROXY_MINIMAL_MODE=0` to opt in to serial consensus mode.
 
