@@ -1246,9 +1246,14 @@ def validate_mkkv_page_fast(
     max_blob = _resolve_sdk_max_blob_bytes(mk)
     hdr_bytes = int(mk.MKKV_HEADER_BYTES)
     if total_len > max_blob:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if total_len > hard_max
+            else f"set MONGRELKV_MAX_BLOB_BYTES to at least {total_len} to override"
+        )
         raise mk.MongrelKVValidationError(
-            f"MKKV blob length {total_len} exceeds {max_blob} bytes "
-            f"(set MONGRELKV_MAX_BLOB_BYTES to override)"
+            f"MKKV blob length {total_len} exceeds {max_blob} bytes ({hint})"
         )
     if total_len < hdr_bytes:
         raise mk.MongrelKVValidationError(
@@ -1443,10 +1448,6 @@ def validate_mkkv_page_fast(
                 f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
             )
         total_decoded_bytes += n_el * 2 * 4
-        if total_decoded_bytes > max_decoded:
-            raise mk.MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes"
-            )
         k_start = pos
         v_start = k_start + k_len
         ks_start = v_start + v_len
@@ -1459,6 +1460,16 @@ def validate_mkkv_page_fast(
     if pos != total_len:
         raise mk.MongrelKVValidationError(
             f"MKKV trailing bytes after payload: {total_len - pos} unexpected byte(s)"
+        )
+    if total_decoded_bytes > max_decoded:
+        hard_max = int(getattr(mk, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        hint = (
+            f"exceeds hard maximum {hard_max} bytes"
+            if total_decoded_bytes > hard_max
+            else f"set MONGRELKV_MAX_DECODED_BYTES to at least {total_decoded_bytes} to override"
+        )
+        raise mk.MongrelKVValidationError(
+            f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {max_decoded} bytes ({hint})"
         )
 
     # Pass 2: vectorized finiteness & canonical-encoding validation directly on raw payload slices.
